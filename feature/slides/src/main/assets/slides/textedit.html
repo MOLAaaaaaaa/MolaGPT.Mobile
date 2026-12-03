@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+  #page { position: relative; }
+  #svg svg { display: block; }
+  #overlay { position: absolute; inset: 0; }
+  .se-textedit { position: absolute; display: flex; flex-direction: column; outline: 1.5px solid #BE727F; outline-offset: 2px; white-space: pre-wrap; overflow-wrap: anywhere; cursor: text; user-select: text; -webkit-user-select: text; font-kerning: none; }
+  .se-textedit > div { min-width: 0; }
+  .se-textedit:focus { outline: 1.5px solid #BE727F; }
+  ::selection { background: rgb(190 114 127 / 30%); }
+</style>
+</head>
+<body>
+<div id="page"><div id="svg"></div><div id="overlay"></div></div>
+<script src="textedit.js"></script>
+</body>
+</html>

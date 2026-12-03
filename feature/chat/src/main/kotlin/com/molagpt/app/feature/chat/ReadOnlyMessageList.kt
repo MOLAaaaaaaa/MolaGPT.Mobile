@@ -30,6 +30,7 @@ fun ReadOnlyMessageList(
         canEdit = false,
         canEditAssistant = false,
         canRegenerate = false,
+        allowSlidesCards = false,
         header = header,
         listState = listState,
     )

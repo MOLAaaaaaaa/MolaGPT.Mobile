@@ -55,5 +55,6 @@ sealed interface StreamEvent {
         val action: String? = null,
         val retryAfter: Int? = null,
         val requestError: kotlinx.serialization.json.JsonObject? = null,
+        val rawDetails: String? = null,
     ) : StreamEvent
 }

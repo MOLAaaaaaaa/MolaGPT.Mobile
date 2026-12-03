@@ -111,9 +111,13 @@ sealed interface MessageFragment {
         val action: String? = null,
         val retryAt: Long? = null,
         val requestError: kotlinx.serialization.json.JsonObject? = null,
+        val rawDetails: String? = null,
+        val providerId: String? = null,
     ) : MessageFragment {
+        val summary: String get() = message.substringBefore(ChatErrorDetails.LEGACY_SEPARATOR)
+
         fun retryBlock(currentModel: String?, previousModel: String?, now: Long = System.currentTimeMillis()): String? {
-            if (type == "request_already_accepted") return message
+            if (type == "request_already_accepted") return summary
             val seconds = ((retryAt ?: 0L) - now + 999L) / 1000L
             if (seconds > 0) return "$seconds 秒后重试"
             if (action == "switch_model" && currentModel == previousModel) return "请切换模型后重试。"

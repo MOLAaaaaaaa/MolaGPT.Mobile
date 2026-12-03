@@ -19,13 +19,22 @@ object HostUrl {
         return h == d || h.endsWith(".$d")
     }
 
-    fun isOfficialOpenAiResponses(baseUrl: String, chatPath: String): Boolean = try {
+    fun isOfficialOpenAiResponses(baseUrl: String, chatPath: String): Boolean =
+        isHttpsEndpoint(baseUrl, chatPath, "api.openai.com", "/v1/responses")
+
+    fun isOfficialOpenAiChatCompletions(baseUrl: String, chatPath: String): Boolean =
+        isHttpsEndpoint(baseUrl, chatPath, "api.openai.com", "/v1/chat/completions")
+
+    fun isMistralChatCompletions(baseUrl: String, chatPath: String): Boolean =
+        isHttpsEndpoint(baseUrl, chatPath, "api.mistral.ai", "/v1/chat/completions")
+
+    private fun isHttpsEndpoint(baseUrl: String, chatPath: String, host: String, path: String): Boolean = try {
         val url = URI(baseUrl.trimEnd('/') + "/" + chatPath.trimStart('/'))
         url.scheme.equals("https", ignoreCase = true) &&
-            url.host.equals("api.openai.com", ignoreCase = true) &&
+            url.host.equals(host, ignoreCase = true) &&
             url.userInfo == null &&
             (url.port == -1 || url.port == 443) &&
-            (url.rawPath == "/v1/responses" || url.rawPath == "/v1/responses/")
+            (url.rawPath == path || url.rawPath == "$path/")
     } catch (_: URISyntaxException) {
         false
     }

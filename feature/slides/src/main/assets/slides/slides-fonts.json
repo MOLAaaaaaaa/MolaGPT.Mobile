@@ -1,0 +1,61 @@
+{
+  "version": "c24bf6c15c20",
+  "files": [
+    {
+      "family": "MolaSlides Noto Sans SC",
+      "bold": false,
+      "file": "noto-sans-sc-400.ttf",
+      "bytes": 10595948,
+      "sha256": "8edaf34ef3a2369fd67db3dd1aec577ba702aa5516e1b1c4a742d993d382ee01"
+    },
+    {
+      "family": "MolaSlides Noto Sans SC",
+      "bold": true,
+      "file": "noto-sans-sc-700.ttf",
+      "bytes": 10585504,
+      "sha256": "6154b7e8d0dfc2840bd0d27ee7b70867f657a69d7cdd565dffc71e900f4bc712"
+    },
+    {
+      "family": "MolaSlides Noto Serif SC",
+      "bold": false,
+      "file": "noto-serif-sc-400.ttf",
+      "bytes": 14854772,
+      "sha256": "e83db2f68e198bcae8fcda5aeab07b0318f7997d1dca5254531d2ed3770753dd"
+    },
+    {
+      "family": "MolaSlides Noto Serif SC",
+      "bold": true,
+      "file": "noto-serif-sc-700.ttf",
+      "bytes": 14853784,
+      "sha256": "5c0216ccd50f76345810db9423b1f0cce9ed590b1131ca21b555fee5405e613d"
+    },
+    {
+      "family": "MolaSlides LXGW WenKai",
+      "bold": false,
+      "file": "lxgw-wenkai-400.ttf",
+      "bytes": 25928940,
+      "sha256": "2d73eea94ad808999d90c0000c239a84a33b09d4bc6ab6c5b8bbf1eda8a7fc8b"
+    },
+    {
+      "family": "MolaSlides LXGW WenKai",
+      "bold": true,
+      "file": "lxgw-wenkai-500.ttf",
+      "bytes": 25800076,
+      "sha256": "f4b8a34d1f838fe411540cb7c97b1c384ac9738a876c4104500bc42508b2312a"
+    },
+    {
+      "family": "MolaSlides Inter",
+      "bold": false,
+      "file": "inter-400.ttf",
+      "bytes": 307540,
+      "sha256": "7294e65186cbbdfc476a5625d0613d10e3e32dabf687943ab470eb1e308e736e"
+    },
+    {
+      "family": "MolaSlides Inter",
+      "bold": true,
+      "file": "inter-700.ttf",
+      "bytes": 309240,
+      "sha256": "3d148ca909458d3655f98ea4e2748ea54a72b6571809889bfdfd70decad3ef8f"
+    }
+  ]
+}

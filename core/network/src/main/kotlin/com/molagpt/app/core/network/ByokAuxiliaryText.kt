@@ -3,11 +3,15 @@ package com.molagpt.app.core.network
 import com.molagpt.app.core.model.ByokProvider
 import com.molagpt.app.core.model.ByokProviderType
 import com.molagpt.app.core.model.CustomBodyParam
+import com.molagpt.app.core.model.HostUrl
+import com.molagpt.app.core.model.ModelCapabilityCatalog
+import com.molagpt.app.core.model.ThinkingKinds
 import com.molagpt.app.core.model.ThinkingParamKind
 import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -94,8 +98,37 @@ internal fun buildByokPostRequest(
             if (stream) header("Accept", "text/event-stream")
             provider.applyAuthHeaders { name, value -> header(name, value) }
         }
-        .post(http.json.encodeToString(JsonObject.serializer(), body).toRequestBody(BYOK_JSON_MEDIA))
+        .post(http.json.encodeToString(JsonObject.serializer(), adaptByokRequestBody(provider, modelId, body))
+            .toRequestBody(BYOK_JSON_MEDIA))
         .build()
+}
+
+internal fun adaptByokRequestBody(provider: ByokProvider, modelId: String, body: JsonObject): JsonObject {
+    if (provider.isMistralChatCompletions) {
+        val unsupported = if (ThinkingKinds.inferFromModelId(modelId) == ThinkingParamKind.DEEPSEEK_THINKING)
+            setOf("store", "stream_options", "thinking") else setOf("store", "stream_options")
+        return JsonObject(body - unsupported)
+    }
+    val responses = provider.isOfficialOpenAiResponses
+    if (!responses && !(provider.type == ByokProviderType.OPENAI_COMPAT &&
+            HostUrl.isOfficialOpenAiChatCompletions(provider.baseUrl, provider.chatPath))) return body
+    val canonicalId = ModelCapabilityCatalog.find(modelId)?.canonicalId
+    val mandatory = canonicalId in setOf("openai/gpt-6.2-astra", "openai/gpt-6.2-sol")
+    if (!mandatory) {
+        if (canonicalId !in setOf("openai/gpt-6.1-terra", "openai/gpt-6-luna")) return body
+        val effort = if (responses) (body["reasoning"] as? JsonObject)?.get("effort") else body["reasoning_effort"]
+        if ((effort as? JsonPrimitive)?.contentOrNull == "none") return body
+    }
+    val filtered = (body - setOf("temperature", "top_p", "top_logprobs")).toMutableMap()
+    if (responses) {
+        val include = body["include"] as? JsonArray
+        if (include != null) {
+            val supported = include.filterNot { it == JsonPrimitive("message.output_text.logprobs") }
+            if (supported.isEmpty()) filtered.remove("include")
+            else filtered["include"] = JsonArray(supported)
+        }
+    } else filtered.remove("logprobs")
+    return JsonObject(filtered)
 }
 
 private fun usesGeminiDefaultSampling(provider: ByokProvider, modelId: String): Boolean =

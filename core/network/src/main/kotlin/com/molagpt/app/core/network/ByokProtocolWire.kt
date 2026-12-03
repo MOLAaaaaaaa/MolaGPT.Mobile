@@ -52,6 +52,7 @@ internal fun buildOpenAiMessages(json: Json, provider: ByokProvider, request: Ch
     val imageOrdinal = AtomicInteger(0)
     val replayDeepSeekReasoning =
         provider.type == ByokProviderType.OPENAI_COMPAT &&
+            !provider.isMistralChatCompletions &&
             effectiveByokThinkingKind(provider, request.modelId) == ThinkingParamKind.DEEPSEEK_THINKING
     val expectedWireApi = if (provider.type == ByokProviderType.OPENAI_RESPONSE) {
         OpenAiWireHistory.RESPONSES
@@ -108,7 +109,7 @@ internal fun buildOpenAiChatBody(
 ): JsonObject = buildJsonObject {
     put("model", request.modelId)
     put("stream", stream)
-    if (stream && provider.host != "api.mistral.ai") {
+    if (stream && !provider.isMistralChatCompletions) {
         putJsonObject("stream_options") { put("include_usage", true) }
     }
     putJsonArray("messages") { messages.forEach { add(it) } }
@@ -137,6 +138,7 @@ internal fun buildOpenAiResponseBody(
         .joinToString("\n\n")
         .takeIf { it.isNotBlank() }
     val inputItems = messages.drop(leadingSystem.size).map(::toOpenAiResponseInputItem)
+        .filterNot(::isEmptyResponsesAssistantItem)
     return buildJsonObject {
         put("model", request.modelId)
         put("stream", true)
@@ -724,7 +726,23 @@ internal fun responsesStreamUsage(json: Json, data: String): Usage? {
 }
 
 internal fun isResponsesMessageItem(item: JsonObject): Boolean =
-    item["type"]?.jsonPrimitive?.contentOrNull == "message"
+    item["type"]?.jsonPrimitive?.contentOrNull == "message" && !isEmptyResponsesAssistantItem(item)
+
+private fun isEmptyResponsesAssistantItem(item: JsonObject): Boolean {
+    if ((item["role"] as? JsonPrimitive)?.contentOrNull != "assistant" || item.containsKey("tool_calls")) return false
+    if ((item["type"] as? JsonPrimitive)?.contentOrNull !in listOf(null, "message")) return false
+    return when (val content = item["content"]) {
+        null -> true
+        is JsonPrimitive -> content.contentOrNull.isNullOrBlank()
+        is JsonArray -> content.all { part ->
+            part is JsonObject &&
+                (part["type"] as? JsonPrimitive)?.contentOrNull == "output_text" &&
+                (part["text"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank() &&
+                (part["annotations"] as? JsonArray).orEmpty().isEmpty()
+        }
+        else -> false
+    }
+}
 
 internal fun syntheticResponsesMessage(text: String): JsonObject = buildJsonObject {
     put("type", "message")

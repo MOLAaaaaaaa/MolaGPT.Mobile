@@ -97,6 +97,7 @@ object ViewModelFactories {
             credentialStore = container.credentialStore,
             dispatchers = container.dispatchers,
             molaLoginState = container.authService.account.map { it.loggedIn },
+            authApi = container.authApi,
         )
     }
 
@@ -185,6 +186,7 @@ object ViewModelFactories {
                 contextCompactor = container.contextCompactor,
                 persistAutoCompaction = { enabled -> container.settingsStore.setContextCompactionEnabled(enabled) },
                 draftStore = container.sessionDraftStore,
+                slidesSummaryStore = container.slidesSummaryStore,
                 savedState = createSavedStateHandle(),
             )
         }

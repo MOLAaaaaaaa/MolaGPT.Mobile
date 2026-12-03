@@ -14,16 +14,21 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.draw.clip
@@ -37,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import com.molagpt.app.core.model.ChatErrorDetails
 import com.molagpt.app.core.model.MessageFragment
 import com.molagpt.app.core.model.ToolStatus
 import com.molagpt.app.core.render.CodeBlockView
@@ -174,6 +180,12 @@ fun FragmentRenderer(
             modifier = modifier,
         )
         is MessageFragment.Error -> {
+            val detail = remember(fragment.id, fragment.rawDetails, fragment.message) {
+                fragment.rawDetails ?: ChatErrorDetails.sanitize(
+                    fragment.message.substringAfter(ChatErrorDetails.LEGACY_SEPARATOR, ""),
+                )
+            }
+            var showDetail by remember(fragment.id, detail) { mutableStateOf(false) }
             val label = when (fragment.action) {
                 "account_security" -> "查看详情"
                 "sign_in" -> "重新登录"
@@ -205,13 +217,29 @@ fun FragmentRenderer(
             ) {
                 Icon(Icons.Filled.Info, contentDescription = null, tint = errorColor, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(fragment.message, Modifier.weight(1f),
-                    color = errorColor, style = MaterialTheme.typography.bodyMedium)
+                Column(Modifier.weight(1f)) {
+                    Text(fragment.summary, color = errorColor, style = MaterialTheme.typography.bodyMedium)
+                    if (detail != null) {
+                        TextButton(onClick = { showDetail = true }) { Text("查看原始错误") }
+                    }
+                }
                 if (label != null && onRequestErrorAction != null) {
                     androidx.compose.material3.TextButton(onClick = onRequestErrorAction, enabled = remaining == 0L) {
                         Text(if (remaining > 0L) "$remaining 秒后重试" else label)
                     }
                 }
+            }
+            if (showDetail && detail != null) {
+                AlertDialog(
+                    onDismissRequest = { showDetail = false },
+                    title = { Text("原始错误") },
+                    text = {
+                        SelectionContainer(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
+                            Text(detail, style = MaterialTheme.typography.bodySmall)
+                        }
+                    },
+                    confirmButton = { TextButton(onClick = { showDetail = false }) { Text("关闭") } },
+                )
             }
         }
     }

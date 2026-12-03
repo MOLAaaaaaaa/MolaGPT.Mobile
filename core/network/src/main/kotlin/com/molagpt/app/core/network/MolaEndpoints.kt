@@ -26,6 +26,8 @@ object MolaEndpoints {
     const val STOP_STREAM = "api/auth/stop_stream.php"
     const val CHECK_STREAM_STATUS = "api/auth/check_stream_status.php"
     const val FETCH_COMPLETED_STREAM = "api/auth/fetch_completed_stream.php"
+    const val STREAM_RUNS = "api/auth/stream_runs.php"
+    const val SLIDES = "api/auth/slides.php"
     const val GENERATE_TITLE = "api/auth/generateTitle.php"
     const val BATCH_UPLOAD = "api/=imgtemp/batchUpload.php"
     const val SANDBOX_UPLOAD = "api/auth/sandboxUploader.php"

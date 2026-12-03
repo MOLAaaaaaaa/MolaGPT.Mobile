@@ -31,6 +31,7 @@ dependencies {
     implementation(project(":core:render"))
     implementation(project(":core:markdown"))
     implementation(project(":feature:webview"))
+    implementation(project(":feature:slides"))
     implementation(project(":feature:file"))
 
     implementation(libs.bundles.compose)

@@ -165,10 +165,11 @@ fun MessageActionBar(
     onEdit: (() -> Unit)? = null,
     /** 长按「重新生成」可换模型重试（对齐 Web 的重试模型下拉）；为空则只保留普通重试。 */
     regenerateModels: List<ProviderModel> = emptyList(),
-    onRegenerateWithModel: ((String) -> Unit)? = null,
+    onRegenerateWithModel: ((ProviderModel) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var modelMenuOpen by remember { mutableStateOf(false) }
+    val names = remember(regenerateModels) { regenerateModels.groupingBy { it.displayName }.eachCount() }
     Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         ActionChip("复制", onCopy)
         if (onSelect != null) ActionChip("选择", onSelect)
@@ -190,10 +191,15 @@ fun MessageActionBar(
                 ) {
                     regenerateModels.forEach { model ->
                         DropdownMenuItem(
-                            text = { Text(model.displayName) },
+                            text = {
+                                val label = if ((names[model.displayName] ?: 0) > 1) {
+                                    "${model.displayName} · ${model.providerName}"
+                                } else model.displayName
+                                Text(label)
+                            },
                             onClick = {
                                 modelMenuOpen = false
-                                onRegenerateWithModel?.invoke(model.id)
+                                onRegenerateWithModel?.invoke(model)
                             },
                         )
                     }

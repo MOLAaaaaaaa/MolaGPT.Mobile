@@ -212,9 +212,10 @@ class AppContainer(
         accountTokenProvider = { credentialStore.sessionTokens()?.accessToken },
     )
     val serverToolApi = com.molagpt.app.core.network.ServerToolApi(http) { credentialStore.sessionTokens()?.accessToken }
+    val slidesSummaryStore = com.molagpt.app.feature.chat.SlidesSummaryStore()
     private val molaModelLoadMutex = Mutex()
-    val byokModelApi = ByokModelApi(http)
     val modelsDevCatalog = com.molagpt.app.core.network.ModelsDevCatalog(http, java.io.File(context.cacheDir, "models-dev.json"))
+    val byokModelApi = ByokModelApi(http, modelsDevCatalog)
     val byokImageApi = ByokImageApi(http)
     val mcpToolListApi = McpToolListApi(http)
 
@@ -854,6 +855,7 @@ class AppContainer(
         }
         applicationScope.launch {
             credentialStore.historyIdentity.collectLatest { expected ->
+                slidesSummaryStore.clear()
                 backgroundStreamManager.cancelStaleOfficialTasks(expected).joinAll()
                 if (expected.resetPending) {
                     while (credentialStore.historyIdentity.value == expected) {

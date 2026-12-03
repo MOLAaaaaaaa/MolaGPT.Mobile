@@ -64,14 +64,20 @@ class MolaGptChatService(
     private val shortTokenManager: ShortTokenManager,
     private val dispatchers: DispatcherProvider,
     private val accountTokenProvider: () -> String?,
+    private val streamHttpClient: okhttp3.OkHttpClient = http.accountOkHttp,
+    private val endpointResolver: (String) -> String = MolaEndpoints::absolute,
+    private val initialResumeDelayMs: Long = INITIAL_RESUME_DELAY_MS,
+    private val ambiguousRecheckDelayMs: Long = AMBIGUOUS_RECHECK_DELAY_MS,
+    private val streamStatusOverride: (suspend (String) -> StreamStatus?)? = null,
+    private val freshShortToken: suspend () -> String = shortTokenManager::freshToken,
 ) : ChatService {
-    private val streamClient = http.accountOkHttp.newBuilder()
+    private val streamClient = streamHttpClient.newBuilder()
         .readTimeout(90, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.SECONDS)
         .build()
 
     override fun sendMessage(request: ChatRequest): Flow<StreamEvent> = flow {
-        val jwt = shortTokenManager.freshToken()
+        val jwt = freshShortToken()
         var apiUrl = registry.apiUrlFor(request.modelId)
         var body = buildBody(request)
         if (isAutoRouteEndpoint(apiUrl, request.modelId)) {
@@ -81,7 +87,7 @@ class MolaGptChatService(
             apiUrl = route.apiUrl
             emit(StreamEvent.Pending("已选择模型", route.displayName ?: route.modelName, routes = true))
         }
-        val url = MolaEndpoints.absolute(apiUrl)
+        val url = endpointResolver(apiUrl)
         val bodyJson = http.json.encodeToString(ChatRequestBody.serializer(), body)
         val lastMessage = body.messages.lastOrNull()
         val lastPreview = lastMessage?.content?.let { content ->
@@ -114,6 +120,11 @@ class MolaGptChatService(
             emit(StreamEvent.Failed("登录状态已失效，请重新登录。", "auth_expired", "sign_in"))
         } catch (e: MolaChatRejectedException) {
             if (!resumeUntilFinished(apiUrl, body.sessionId, offset, parser, e, waitForRun = true)) emit(e.failure)
+        } catch (e: MolaAmbiguousResponseException) {
+            if (currentCoroutineContext().isActive) {
+                val restored = recoverAmbiguousRun(apiUrl, body.sessionId, offset, parser, e)
+                if (!restored) emit(e.failure)
+            }
         } catch (e: IOException) {
             if (currentCoroutineContext().isActive) {
                 val restored = resumeUntilFinished(apiUrl, body.sessionId, offset, parser, e)
@@ -296,11 +307,11 @@ class MolaGptChatService(
             deepResearch = false,
         ),
         privacyMode = req.privacyMode,
-        clientFeatures = mapOf("subagents" to 1),
+        clientFeatures = mapOf("subagents" to 1, "slides" to 1),
     )
 
     private suspend fun resolveAutoRoute(apiUrl: String, body: ChatRequestBody, jwt: String): AutoRouteResult {
-        val url = MolaEndpoints.absolute(apiUrl)
+        val url = endpointResolver(apiUrl)
         val bodyJson = http.json.encodeToString(ChatRequestBody.serializer(), body)
         val req = Request.Builder()
             .url(url)
@@ -406,7 +417,151 @@ class MolaGptChatService(
         const val MAX_RESUME_ATTEMPTS = 8
         const val INITIAL_RESUME_DELAY_MS = 3_000L
         const val MAX_RESUME_DELAY_MS = 30_000L
+        const val AMBIGUOUS_RECHECK_DELAY_MS = 1_500L
     }
+
+    private class MolaAmbiguousResponseException(val failure: StreamEvent.Failed) : IOException(failure.message)
+
+    /**
+     * 收到 HTTP 520 等无法判断服务端是否已开始执行的错误时，不重发生成请求，
+     * 而是用同一 streamSessionId 先查询服务端状态再续收：
+     * - completed/streaming：立即按原 Run 续收，把结果补回原助手消息；
+     * - stopped/cancelled：明确结束；
+     * - missing：复查一次仍不存在即尽快返回 false，保留原始 520 错误并让上层解锁；
+     * - 状态查询本身失败：退回 resume 轮询兜底，失败仍保留原始 520 错误。
+     */
+    private suspend fun FlowCollector<StreamEvent>.recoverAmbiguousRun(
+        apiUrl: String,
+        streamSessionId: String,
+        offset: ResumeOffset,
+        parser: StreamParser,
+        cause: MolaAmbiguousResponseException,
+    ): Boolean {
+        Logger.w("MolaChat", "ambiguous response (${cause.message}), probing run=$streamSessionId", cause)
+        emit(StreamEvent.Pending("正在恢复回答", recovery = true))
+        var status = queryStreamStatus(streamSessionId)
+        if (status?.status == "missing") {
+            delay(ambiguousRecheckDelayMs)
+            status = queryStreamStatus(streamSessionId)
+        }
+        return when (status?.status) {
+            "completed" -> {
+                if (fetchCompletedStreamAndReplay(streamSessionId, offset, parser)) {
+                    true
+                } else {
+                    resumeUntilFinished(
+                        apiUrl = apiUrl,
+                        streamSessionId = streamSessionId,
+                        offset = offset,
+                        parser = parser,
+                        firstError = cause,
+                        waitForRun = false,
+                        firstDelayMs = 0L,
+                    )
+                }
+            }
+            "streaming" -> resumeUntilFinished(
+                apiUrl = apiUrl,
+                streamSessionId = streamSessionId,
+                offset = offset,
+                parser = parser,
+                firstError = cause,
+                waitForRun = false,
+                firstDelayMs = 0L,
+            )
+            "stopped", "cancelled" -> {
+                emit(StreamEvent.Failed("生成已停止", "stream_stopped"))
+                true
+            }
+            "missing" -> false
+            else -> resumeUntilFinished(
+                apiUrl = apiUrl,
+                streamSessionId = streamSessionId,
+                offset = offset,
+                parser = parser,
+                firstError = cause,
+                waitForRun = true,
+            )
+        }
+    }
+
+    /**
+     * 通过独立的 `fetch_completed_stream.php` 按同一 Run 取回已完成的 `raw_sse` 并回填到原助手消息。
+     * 即使原聊天代理持续返回 520，只要服务端已完成缓存，仍能完整恢复且绝不重发生成请求。
+     */
+    private suspend fun FlowCollector<StreamEvent>.fetchCompletedStreamAndReplay(
+        streamSessionId: String,
+        offset: ResumeOffset,
+        parser: StreamParser,
+    ): Boolean {
+        val jwt = runCatching { freshShortToken() }
+            .getOrElse { if (it is CancellationException) throw it else null }
+            ?: return false
+        val body = buildJsonObject {
+            put("session_id", streamSessionId)
+            put("cleanup", false)
+        }
+        val req = Request.Builder()
+            .url(endpointResolver(MolaEndpoints.FETCH_COMPLETED_STREAM))
+            .header("Authorization", "Bearer $jwt")
+            .post(http.json.encodeToString(JsonObject.serializer(), body).toRequestBody(JSON_MEDIA))
+            .build()
+        val root = try {
+            streamClient.newCall(req).useCancellable { resp ->
+                if (resp.code == 401) throw MolaAuthExpiredException()
+                if (!resp.isSuccessful) return false
+                val text = resp.body?.string().orEmpty()
+                runCatching { http.json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+            }
+        } catch (e: MolaAuthExpiredException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.w("MolaChat", "fetch_completed_stream failed for run=$streamSessionId", e)
+            null
+        } ?: return false
+
+        if (root["success"] != JsonPrimitive(true)) return false
+        val rawSse = root["raw_sse"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return false
+        val runStatus = root["run_status"]?.jsonPrimitive?.contentOrNull
+        val replayParser = if (offset.value == 0) parser else StreamParser(http.json, serverTurn = true)
+        val lines = rawSse.lineSequence().iterator()
+        var lineCursor = 0
+        var finished = false
+        var emittedFailed = false
+        sseFlow { if (lines.hasNext()) lines.next() else null }.takeWhile { payload ->
+            currentCoroutineContext().ensureActive()
+            val prevCursor = lineCursor
+            lineCursor += payload.resumeLines
+            val events = replayParser.parse(payload)
+            if (prevCursor >= offset.value) {
+                for (event in events) {
+                    emit(event)
+                    if (event is StreamEvent.Failed) emittedFailed = true
+                    if (event is StreamEvent.Finish) finished = true
+                }
+            } else {
+                // 已经发过的片段只同步解析器状态，避免重复向原助手消息追加。
+                if (events.any { it is StreamEvent.Failed }) emittedFailed = true
+                if (events.any { it is StreamEvent.Finish }) finished = true
+            }
+            !payload.isDone && !emittedFailed
+        }.collect { }
+        offset.value = maxOf(offset.value, lineCursor)
+
+        if (!emittedFailed && !finished) {
+            when (runStatus) {
+                "stopped" -> emit(StreamEvent.Failed("生成已停止", "stream_stopped"))
+                "error", "lost" -> emit(StreamEvent.Failed("网络中断，回答没有完成。", "interrupted", "retry"))
+                else -> emit(StreamEvent.Finish("stop"))
+            }
+        }
+        return true
+    }
+
+    private suspend fun queryStreamStatus(streamSessionId: String): StreamStatus? =
+        streamStatusOverride?.invoke(streamSessionId) ?: checkStreamStatus(streamSessionId)
 
     private suspend fun FlowCollector<StreamEvent>.resumeUntilFinished(
         apiUrl: String,
@@ -415,14 +570,16 @@ class MolaGptChatService(
         parser: StreamParser,
         firstError: Exception,
         waitForRun: Boolean = false,
+        firstDelayMs: Long = initialResumeDelayMs,
     ): Boolean {
         Logger.w("MolaChat", "stream interrupted, resume from offset=${offset.value}", firstError)
-        var delayMs = INITIAL_RESUME_DELAY_MS
+        var delayMs = initialResumeDelayMs
         repeat(MAX_RESUME_ATTEMPTS) { index ->
             currentCoroutineContext().ensureActive()
             val attempt = index + 1
             emit(StreamEvent.Pending("正在恢复回答", recovery = true))
-            delay(delayMs)
+            val sleepMs = if (index == 0) firstDelayMs else delayMs
+            if (sleepMs > 0L) delay(sleepMs)
             try {
                 val finished = collectSseRequest(
                     request = buildResumeRequest(apiUrl, streamSessionId, offset.value),
@@ -430,6 +587,7 @@ class MolaGptChatService(
                     parser = parser,
                     offset = offset,
                     waitForRun = waitForRun,
+                    isResume = true,
                 )
                 if (finished) return true
                 Logger.w("MolaChat", "resume stream ended before finish, offset=${offset.value}")
@@ -438,7 +596,15 @@ class MolaGptChatService(
             } catch (e: IOException) {
                 Logger.w("MolaChat", "resume attempt $attempt failed", e)
             }
-            delayMs = min(delayMs * 2, MAX_RESUME_DELAY_MS)
+            // 原聊天代理持续失败（如持续 520）时，一旦查到服务端已完成即转走独立补收接口。
+            when (queryStreamStatus(streamSessionId)?.status) {
+                "completed" -> if (fetchCompletedStreamAndReplay(streamSessionId, offset, parser)) return true
+                "stopped", "cancelled" -> {
+                    emit(StreamEvent.Failed("生成已停止", "stream_stopped"))
+                    return true
+                }
+            }
+            if (index > 0 || firstDelayMs > 0L) delayMs = min(delayMs * 2, MAX_RESUME_DELAY_MS)
         }
         return false
     }
@@ -449,6 +615,7 @@ class MolaGptChatService(
         parser: StreamParser,
         offset: ResumeOffset,
         waitForRun: Boolean = false,
+        isResume: Boolean = false,
     ): Boolean {
         val call = streamClient.newCall(request)
         call.useCancellable { resp ->
@@ -461,6 +628,24 @@ class MolaGptChatService(
                 if (resp.code == 410 && root?.get("stopped") == JsonPrimitive(true)) {
                     emit(StreamEvent.Failed("生成已停止", "stream_stopped"))
                     return true
+                }
+                if (business == null && resp.code == 520) {
+                    if (isResume) throw IOException("恢复连接失败（HTTP ${resp.code}）")
+                    val baseFailure = parseMolaStreamFailure(root, statusCode = resp.code)
+                        ?: providerChatFailure(molaServerErrorMessage(resp.code, raw), resp.code)
+                    val detail = com.molagpt.app.core.model.ChatErrorDetails.sanitize(
+                        buildString {
+                            appendLine("HTTP ${resp.code}")
+                            resp.header("cf-ray")?.takeIf { it.isNotBlank() }?.let { appendLine("CF-Ray: $it") }
+                            if (raw.isNotBlank()) append(raw.take(4096))
+                        },
+                    )
+                    throw MolaAmbiguousResponseException(
+                        baseFailure.copy(
+                            retryAfter = baseFailure.retryAfter ?: resp.header("Retry-After")?.toIntOrNull(),
+                            rawDetails = baseFailure.rawDetails ?: detail,
+                        ),
+                    )
                 }
                 val failure = business ?: parseMolaStreamFailure(root, statusCode = resp.code)
                     ?: providerChatFailure(molaServerErrorMessage(resp.code, raw), resp.code)
@@ -485,7 +670,7 @@ class MolaGptChatService(
     }
 
     private suspend fun buildResumeRequest(apiUrl: String, streamSessionId: String, offset: Int): Request {
-        val jwt = shortTokenManager.freshToken()
+        val jwt = freshShortToken()
         val body = buildJsonObject {
             put("action", "resume")
             put("session_id", streamSessionId)
@@ -493,7 +678,7 @@ class MolaGptChatService(
             put("mola_error_protocol", 1)
         }
         return Request.Builder()
-            .url(MolaEndpoints.absolute(apiUrl))
+            .url(endpointResolver(apiUrl))
             .header("Authorization", "Bearer $jwt")
             .header("Accept", "text/event-stream")
             .post(http.json.encodeToString(JsonObject.serializer(), body).toRequestBody(JSON_MEDIA))

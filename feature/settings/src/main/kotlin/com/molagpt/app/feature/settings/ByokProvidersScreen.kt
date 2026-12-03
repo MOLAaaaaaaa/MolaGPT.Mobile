@@ -78,6 +78,7 @@ fun ByokProvidersScreen(
     val providers = allProviders.filter { purpose == null || it.purpose == purpose }
     val imageOnly = purpose == ByokPurpose.IMAGE
     val status by viewModel.byokStatus.collectAsStateWithLifecycle()
+    val molaApiAvailable by viewModel.molaApiAvailable.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     var showPresetSheet by remember { mutableStateOf(false) }
 
@@ -182,6 +183,21 @@ fun ByokProvidersScreen(
                 )
                 val presets = viewModel.byokPresets.filter { purpose == null || it.purpose == purpose }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    if (molaApiAvailable && !imageOnly) {
+                        Text(
+                            "MolaGPT",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 10.dp, bottom = 4.dp),
+                        )
+                        val molaPreset = com.molagpt.app.core.model.ByokProviderPresets.molagptApi
+                        PresetRow(molaPreset, subtitle = "用 MolaGPT 账号接入") {
+                            showPresetSheet = false
+                            val id = "byok-${molaPreset.id}-" + UUID.randomUUID().toString().replace("-", "").take(6)
+                            viewModel.saveByokProvider(molaPreset.copy(id = id))
+                            onOpenDetail(id)
+                        }
+                    }
                     PresetGroup("OpenAI 格式 API", presets.filter {
                         it.purpose == com.molagpt.app.core.model.ByokPurpose.CHAT &&
                             (it.type == ByokProviderType.OPENAI_COMPAT || it.type == ByokProviderType.OPENAI_RESPONSE)
@@ -369,6 +385,7 @@ private fun ProviderAvatar(provider: ByokProvider) {
         "https://api.x.ai" -> R.raw.provider_xai
         "https://api.together.xyz" -> R.raw.provider_together
         "https://api.anthropic.com" -> R.raw.provider_anthropic
+        "https://chatgpt.wljay.cn" -> R.drawable.molagpt_logo
         "https://generativelanguage.googleapis.com/v1beta" -> R.raw.provider_gemini
         else -> null
     }

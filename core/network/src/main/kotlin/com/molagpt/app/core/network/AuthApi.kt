@@ -13,10 +13,13 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -61,6 +64,69 @@ class AuthApi(private val http: MolaHttp) {
         if (path == null || !path.startsWith(prefix)) throw MolaApiException(null, "API 密钥入口无效。")
         "https://chatgpt.wljay.cn" + path
     } ?: throw MolaApiException(null, "打开 API 密钥管理超时，请重试。")
+
+    /**
+     * 给 BYOK 服务填入账户的 MolaGPT API 密钥。名为 [keyName] 的密钥服务端还能取回时直接复用，
+     * 同一台设备反复填写不会越积越多；否则新建一把。账户不能使用 API 时抛出服务端给的原因。
+     */
+    suspend fun molaApiKey(jwt: String, keyName: String): MolaApiKeyGrant = withTimeoutOrNull(30_000L) {
+        val console = apiKeysRequest(jwt, null)
+        val access = console["access"] as? JsonObject
+        if (access?.string("state") != "enabled") {
+            throw MolaApiException(403, access?.string("reason") ?: "当前账户暂不可使用 API。")
+        }
+        val models = (console["models"] as? JsonArray).orEmpty().mapNotNull { item ->
+            val model = item as? JsonObject ?: return@mapNotNull null
+            val id = model.string("id") ?: return@mapNotNull null
+            MolaApiModel(
+                id = id,
+                name = model.string("name") ?: id,
+                contextWindow = (model["context_window"] as? JsonPrimitive)?.intOrNull,
+                vision = (model["vision"] as? JsonPrimitive)?.booleanOrNull == true,
+                reasoning = (model["reasoning"] as? JsonPrimitive)?.booleanOrNull == true,
+            )
+        }
+        val own = (console["keys"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+            .firstOrNull { it.string("name") == keyName && it.string("status") in setOf("active", "suspended") }
+        if (own != null && (own["can_reveal"] as? JsonPrimitive)?.booleanOrNull == true) {
+            try {
+                val revealed = apiKeysRequest(jwt, buildJsonObject {
+                    put("operation", JsonPrimitive("reveal"))
+                    put("key_id", JsonPrimitive(own.string("id")))
+                })
+                revealed.string("secret")?.let { return@withTimeoutOrNull MolaApiKeyGrant(it, keyName, created = false, models) }
+            } catch (_: MolaApiException) {
+                // 原密钥已不能用（例如改过密码），下面新建一把。
+            }
+        }
+        val name = if (own != null) "$keyName ${java.text.SimpleDateFormat("MMdd-HHmm", java.util.Locale.ROOT).format(java.util.Date())}" else keyName
+        val created = apiKeysRequest(jwt, buildJsonObject {
+            put("operation", JsonPrimitive("create"))
+            put("name", JsonPrimitive(name))
+        })
+        val secret = created.string("secret") ?: throw MolaApiException(null, "服务器没有返回密钥，请稍后重试。")
+        MolaApiKeyGrant(secret, name, created = true, models)
+    } ?: throw MolaApiException(null, "获取 MolaGPT API 密钥超时，请重试。")
+
+    /** 无请求体时 GET，有则 POST；失败时用服务端自己的提示。 */
+    private suspend fun apiKeysRequest(jwt: String, body: JsonObject?): JsonObject {
+        val url = MolaEndpoints.absolute("api/auth/api_keys.php")
+        val response = if (body == null) {
+            http.accountClient.get(url) { header(HttpHeaders.Authorization, "Bearer $jwt") }
+        } else {
+            http.accountClient.post(url) {
+                contentType(ContentType.Application.Json)
+                header(HttpHeaders.Authorization, "Bearer $jwt")
+                setBody(body)
+            }
+        }
+        if (response.status.value == 401) throw MolaAuthExpiredException()
+        val json = runCatching { http.json.parseToJsonElement(response.bodyAsText()) as? JsonObject }.getOrNull()
+        if (response.status.isSuccess() && json != null) return json
+        throw MolaApiException(response.status.value, json?.string("message") ?: "暂时无法获取 MolaGPT API 密钥，请稍后重试。")
+    }
+
+    private fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     suspend fun logout(jwt: String): Boolean {
         val resp = http.accountClient.post(MolaEndpoints.absolute(MolaEndpoints.LOGOUT)) {
@@ -174,3 +240,20 @@ class AuthApi(private val http: MolaHttp) {
     } ?: throw MolaApiException(null, "打开支持页面超时，请重试")
 
 }
+
+/** 填入 BYOK 服务的 MolaGPT API 密钥，以及账户可调用的模型。 */
+data class MolaApiKeyGrant(
+    val secret: String,
+    val keyName: String,
+    val created: Boolean,
+    val models: List<MolaApiModel>,
+)
+
+/** 账户 API 模型目录（api_keys.php）里的一项。 */
+data class MolaApiModel(
+    val id: String,
+    val name: String,
+    val contextWindow: Int?,
+    val vision: Boolean,
+    val reasoning: Boolean,
+)

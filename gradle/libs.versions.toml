@@ -54,6 +54,9 @@ baselineprofile = "1.5.0"
 benchmarkMacro = "1.5.0"
 uiautomator = "2.3.0"
 
+# —— 演示文稿：在 QuickJS 中运行 slides 排版核心 ——
+quickjs = "3.2.3"
+
 # —— 测试 ——
 androidxJunit = "1.2.1"
 espresso = "3.6.1"
@@ -120,6 +123,9 @@ commonmark-ext-gfm-strikethrough = { group = "org.commonmark", name = "commonmar
 androidx-profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "profileinstaller" }
 androidx-benchmark-macro-junit4 = { group = "androidx.benchmark", name = "benchmark-macro-junit4", version.ref = "benchmarkMacro" }
 androidx-test-uiautomator = { group = "androidx.test.uiautomator", name = "uiautomator", version.ref = "uiautomator" }
+
+# 演示文稿
+quickjs-android = { group = "wang.harlon.quickjs", name = "wrapper-android", version.ref = "quickjs" }
 
 # 测试
 androidx-test-ext-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxJunit" }

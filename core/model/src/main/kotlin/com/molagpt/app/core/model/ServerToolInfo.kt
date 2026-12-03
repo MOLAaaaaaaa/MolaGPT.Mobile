@@ -12,4 +12,6 @@ data class ServerToolInfo(
     val retryTicket: String? = null,
     val fileTicket: String? = null,
     val filename: String? = null,
+    val slidesId: String? = null,
+    val slidesRevision: Int? = null,
 )

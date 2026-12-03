@@ -83,6 +83,9 @@ data class ThinkingConfig(
     val detectSource: ThinkingDetectSource? = null,
     val manualOverride: Boolean = false,
     val offIneffective: Boolean = false,
+    val explicitNone: Boolean = false,
+    val budgetMin: Int? = null,
+    val budgetMax: Int? = null,
 )
 
 /** 推理参数推断与档位映射。 */
@@ -271,6 +274,10 @@ object ThinkingKinds {
         ThinkingParamKind.QWEN_THINKING_BUDGET -> when (effort) { LOW -> 4096; HIGH -> 16384; else -> 8192 }
         else -> 0
     }
+
+    fun budgetFor(config: ThinkingConfig, effort: String, kind: ThinkingParamKind = config.kind): Int =
+        budgetFor(kind, effort).coerceAtLeast(config.budgetMin ?: 0)
+            .coerceAtMost(config.budgetMax ?: Int.MAX_VALUE)
 
     /**
      * 把服务商公布的能力覆盖到推断出的配置上。

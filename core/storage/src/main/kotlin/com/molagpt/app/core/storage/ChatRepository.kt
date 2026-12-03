@@ -263,6 +263,7 @@ class ChatRepository(
             // 首 token 到达时头部零变化。pending 字段留给真正有增量信息的场景——重试进度、工具命令标签。
             metadata = mapOf(
                 "modelDisplayName" to (request.modelDisplayName ?: request.modelId),
+                "providerId" to request.providerId,
             ),
         )
         var firstTokenAt: Long? = null
@@ -294,7 +295,7 @@ class ChatRepository(
             // 工具循环中途超长的话，已经执行过的工具不能再跑一遍。
             var overflowRetried = false
             while (true) {
-                var overflow: String? = null
+                var overflow: com.molagpt.app.core.model.StreamEvent.Failed? = null
                 val events = chatService.sendMessage(outgoing)
                 (if (request.providerKind == ProviderKind.BYOK) events else events.flowOn(HistoryRequest { scope == identity.value })).onEach { event ->
                     // 在打字动画排队之前保存用量，停止显示时仍保留上游已完成请求的费用。
@@ -308,14 +309,14 @@ class ChatRepository(
                         event is com.molagpt.app.core.model.StreamEvent.Failed &&
                         compactor != null &&
                         msg.fragments.isEmpty() &&
-                        ContextOverflow.matches(event.message)
+                        (ContextOverflow.matches(event.message) || event.rawDetails?.let(ContextOverflow::matches) == true)
                     ) {
                         if (!overflowRetried) {
-                            overflow = event.message
+                            overflow = event
                             return@collect
                         }
                         controller.toCommands(
-                            com.molagpt.app.core.model.StreamEvent.Failed(OVERFLOW_NOTICE + "\n\n" + event.message),
+                            event.copy(message = OVERFLOW_NOTICE + "\n\n" + event.message),
                         ).forEach { cmd -> msg = applyCommand(msg, cmd) }
                         emit(msg.copy(updatedAt = System.currentTimeMillis()))
                         return@collect
@@ -330,7 +331,7 @@ class ChatRepository(
                 val error = overflow ?: break
                 overflowRetried = true
                 val recovered = try {
-                    compactor?.recoverFromOverflow(request, error)
+                    compactor?.recoverFromOverflow(request, error.rawDetails ?: error.message)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -338,7 +339,7 @@ class ChatRepository(
                 }
                 if (recovered == null) {
                     controller.toCommands(
-                        com.molagpt.app.core.model.StreamEvent.Failed(OVERFLOW_NOTICE + "\n\n" + error),
+                        error.copy(message = OVERFLOW_NOTICE + "\n\n" + error.message),
                     ).forEach { cmd -> msg = applyCommand(msg, cmd) }
                     emit(msg.copy(updatedAt = System.currentTimeMillis()))
                     break
@@ -659,6 +660,8 @@ class ChatRepository(
                     (error.requestError?.get("retry_at") as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull()
                         ?: error.retryAfter?.takeIf { it > 0 }?.let { System.currentTimeMillis() + it * 1000L },
                     error.requestError,
+                    error.rawDetails,
+                    msg.metadata["providerId"],
                 ))
                 meta = meta - setOf("pending", "pendingRecovery")
             }

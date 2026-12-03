@@ -33,13 +33,19 @@ import com.molagpt.app.core.model.RolePromptPlan
 import com.molagpt.app.core.model.RolePromptResult
 import com.molagpt.app.core.model.RetryAttempt
 import com.molagpt.app.core.model.Role
+import com.molagpt.app.core.model.SlidesPresentationSummary
 import com.molagpt.app.core.model.SystemPromptComposer
 import com.molagpt.app.core.model.VisualAnswerPrompt
 import com.molagpt.app.core.model.UploadStatus
 import com.molagpt.app.core.model.titleFallback
 import com.molagpt.app.core.model.enabledSkills
 import com.molagpt.app.core.model.skillCatalogForPrompt
+import com.molagpt.app.core.network.HistoryRequest
+import com.molagpt.app.core.network.MolaAuthExpiredException
+import com.molagpt.app.core.network.ServerToolApi
+import com.molagpt.app.core.network.SlidesDownloadProgress
 import com.molagpt.app.core.network.resolveOpeningModelSelection
+import com.molagpt.app.core.render.visual.VisualExport
 import com.molagpt.app.core.storage.AppSettings
 import com.molagpt.app.core.storage.ByokMemoryConsolidator
 import com.molagpt.app.core.storage.ByokMemoryProjector
@@ -74,7 +80,15 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 聊天页 ViewModel：组织 [ChatUiState]、对流式 token 做时间窗节流、编排发送/停止/重发。
@@ -128,16 +142,256 @@ class ChatViewModel(
     private val persistAutoCompaction: suspend (Boolean) -> Unit = {},
     /** 会话级未发送草稿箱（按 sessionId 隔离保存，切换会话不丢草稿）。 */
     draftStore: SessionDraftStore = SessionDraftStore(),
+    private val slidesSummaryStore: SlidesSummaryStore = SlidesSummaryStore(),
     private val savedState: SavedStateHandle = SavedStateHandle(),
 ) : ViewModel() {
     suspend fun retryServerTool(ticket: String) = serverToolApi.retry(ticket)
 
+    internal val slidesSummaries: StateFlow<Map<String, SlidesPresentationSummary>> = slidesSummaryStore.summaries
+
+    private val openingIdentity = sessionRepository.identity.value
+
+    internal val officialSlidesIdentityValid: StateFlow<Boolean> = sessionRepository.identity
+        .map { it == openingIdentity && it.canReadOfficial }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, openingIdentity.canReadOfficial)
+
+    private val confirmedSlidesRuns: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
+    private val _activeSlidesAiRunId = MutableStateFlow<String?>(null)
+    private val _slidesRunFailure = MutableStateFlow<com.molagpt.app.feature.slides.SlidesEditorRunFailure?>(null)
+    internal val slidesRunFailure: StateFlow<com.molagpt.app.feature.slides.SlidesEditorRunFailure?> =
+        _slidesRunFailure.asStateFlow()
+    private val _liveSlidesRevisions = MutableStateFlow<Map<String, Int>>(emptyMap())
+    internal val liveSlidesRevisions: StateFlow<Map<String, Int>> = _liveSlidesRevisions.asStateFlow()
+
+    private fun requireOfficialSlidesContext(presentationId: String? = null) {
+        if (sessionRepository.identity.value != openingIdentity || !openingIdentity.canReadOfficial) {
+            throw MolaAuthExpiredException("登录状态已变化，请重新打开")
+        }
+        if (_conversationProviderKind.value != ProviderKind.MOLAGPT) {
+            throw IllegalStateException("演示文稿仅支持在 MolaGPT 官方对话中使用")
+        }
+        if (presentationId != null && !ServerToolApi.isPresentationId(presentationId)) {
+            throw IllegalArgumentException("无效的演示文稿")
+        }
+    }
+
+    /** 原生编辑器读写文稿用的接口。 */
+    internal val slidesApi get() = serverToolApi.slides
+
+    /** 打开本对话时的账户；登录账户变化后为 null，编辑器随即停止读写云端。 */
+    internal fun slidesAccount(): String? =
+        openingIdentity.owner?.takeIf { sessionRepository.identity.value == openingIdentity && openingIdentity.canReadOfficial }
+
+    internal fun publishSlidesSummary(summary: SlidesPresentationSummary) {
+        if (sessionRepository.identity.value != openingIdentity || !openingIdentity.canReadOfficial) return
+        if (_conversationProviderKind.value != ProviderKind.MOLAGPT) return
+        slidesSummaryStore.publish(summary)
+    }
+
+    internal suspend fun downloadSlides(
+        id: String,
+        revision: Int?,
+        destination: Uri,
+        onProgress: ((SlidesDownloadProgress) -> Unit)? = null,
+    ) {
+        requireOfficialSlidesContext(id)
+        withContext(HistoryRequest { openingIdentity == sessionRepository.identity.value }) {
+            serverToolApi.downloadSlides(id, revision, onProgress) {
+                appContext.contentResolver.openOutputStream(destination, "wt") ?: error("无法保存演示文稿")
+            }
+        }
+    }
+
+    internal suspend fun shareSlidesPptx(
+        id: String,
+        title: String?,
+        revision: Int?,
+        onProgress: ((SlidesDownloadProgress) -> Unit)? = null,
+    ) {
+        requireOfficialSlidesContext(id)
+        val tempFile = withContext(dispatchers.io) {
+            VisualExport.prepareSharedTempFile(appContext, ".pptx.part")
+        }
+        try {
+            withContext(HistoryRequest { openingIdentity == sessionRepository.identity.value }) {
+                serverToolApi.downloadSlides(id, revision, onProgress) { tempFile.outputStream() }
+            }
+            val safeFileName = "${VisualExport.safeName(title, "演示文稿")}.pptx"
+            withContext(dispatchers.main) {
+                VisualExport.commitAndShareFile(
+                    context = appContext,
+                    tempFile = tempFile,
+                    fileName = safeFileName,
+                    mime = PPTX_MIME,
+                    chooserTitle = "分享演示文稿",
+                )
+            }
+        } catch (error: Throwable) {
+            runCatching { tempFile.delete() }
+            throw error
+        }
+    }
+
+    /**
+     * 编辑器内发起「让 MolaGPT 修改」：校验原对话、账户、模型与当前生成状态，
+     * 不碰用户输入草稿、待发附件和正在编辑的历史消息，直接在原对话落库用户消息并走同一 Run 启动官方流。
+     */
+    internal suspend fun startDirectSlidesPrompt(conversationId: String, text: String): String {
+        requireOfficialSlidesContext()
+        val expectedConversationId = SyncMapper.conversationIdOf(sessionId)
+        require(conversationId == expectedConversationId) { "请在该演示文稿原对话中发起修改" }
+        val content = text.trim()
+        require(content.isNotEmpty() && content.length <= 8000) { "修改要求为空或过长" }
+        if (historyBlocked()) error("原对话正在同步，请稍后再试")
+        if (isSubmitting || backgroundStreams.isStreaming(sessionId)) {
+            error("原对话正在生成回复，请等待当前回复完成后再试")
+        }
+        val visibleModels = modelsFlow.value.filter { it.providerKind == ProviderKind.MOLAGPT && it.supportsChat }
+        val selectedModel = selectedModelFor(_selectedModel.value, _conversationProviderId.value, visibleModels)
+            ?: error("请先选择可用的 MolaGPT 模型")
+        if (selectedModel.loginRequired) {
+            _authExpired.value = true
+            error("请先登录 MolaGPT 账户")
+        }
+        if (selectedModel.quotaBlocked) {
+            val note = selectedModel.quotaMessage?.lineSequence()?.firstOrNull { it.isNotBlank() }
+            error(note ?: "当前模型暂不可用，请切换模型后重试")
+        }
+        val bodyVersion = conversationFlow.value?.bodyVersion
+        isSubmitting = true
+        try {
+            _selectedModel.value = selectedModel.id
+            _error.value = null
+            _slidesRunFailure.value = null
+            val allowed = sessionRepository.ensure(
+                sessionId = sessionId,
+                title = conversationFlow.value?.title?.takeIf { it.isNotBlank() } ?: titleFallback(content),
+                model = selectedModel.id,
+                providerId = selectedModel.providerId,
+                providerKind = ProviderKind.MOLAGPT,
+                personaId = null,
+                scope = openingIdentity,
+            )
+            if (!allowed) error("登录状态已变化，请重试")
+            sessionRepository.updateModel(
+                sessionId,
+                selectedModel.id,
+                selectedModel.providerId,
+                ProviderKind.MOLAGPT,
+                openingIdentity,
+            )
+            val now = System.currentTimeMillis()
+            val userMsg = ChatMessage(
+                messageId = Ids.newMessageId(),
+                sessionId = sessionId,
+                role = Role.USER,
+                status = MessageStatus.COMPLETE,
+                createdAt = now,
+                updatedAt = now,
+                rawText = content,
+                fragments = listOf(MessageFragment.Text(Ids.newFragmentId(), content)),
+                attachments = emptyList(),
+                metadata = emptyMap(),
+            )
+            if (chatRepository.persistUserMessage(userMsg, null, openingIdentity, bodyVersion) == null) {
+                error("对话历史已更新，请重试")
+            }
+            val runId = startStream(
+                modelId = selectedModel.id,
+                latestUserMessage = userMsg,
+                generateTitleOnFinish = false,
+                bodyVersion = bodyVersion,
+                providerModelOverride = selectedModel,
+            ) ?: error("当前对话暂时无法发送，请重试")
+            confirmedSlidesRuns += runId
+            _activeSlidesAiRunId.value = runId
+            return runId
+        } finally {
+            isSubmitting = false
+        }
+    }
+
+    /**
+     * 代理编辑器对 `stream_runs.php` 的查询：严格限制只允许查询当前原会话及已确认归属的 Run。
+     */
+    internal suspend fun querySlidesStreamRuns(payload: JsonObject): JsonObject {
+        requireOfficialSlidesContext()
+        val expectedConversationId = SyncMapper.conversationIdOf(sessionId)
+        val action = payload["action"]?.jsonPrimitive?.contentOrNull
+        return when (action) {
+            "list" -> {
+                val ids = (payload["conversation_ids"] as? JsonArray)
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    .orEmpty()
+                require(ids.isNotEmpty() && ids.all { it == expectedConversationId }) { "无权查询其他对话状态" }
+                val result = withContext(HistoryRequest { openingIdentity == sessionRepository.identity.value }) {
+                    serverToolApi.queryStreamRuns(payload)
+                }
+                val runs = (result["body"] as? JsonObject)?.get("runs") as? JsonArray
+                runs?.forEach { entry ->
+                    val obj = entry as? JsonObject ?: return@forEach
+                    val conv = obj["conversation_id"]?.jsonPrimitive?.contentOrNull
+                    val runId = obj["run_id"]?.jsonPrimitive?.contentOrNull
+                    if ((conv == null || conv == expectedConversationId) && !runId.isNullOrBlank()) {
+                        confirmedSlidesRuns += runId
+                    }
+                }
+                result
+            }
+            "log" -> {
+                val runId = payload["run_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: throw IllegalArgumentException("缺少任务标识")
+                val streamState = backgroundStreams.observe(sessionId).value
+                val owned = runId in confirmedSlidesRuns || streamState.streamSessionId == runId
+                require(owned) { "无权查询该任务的日志" }
+                val result = withContext(HistoryRequest { openingIdentity == sessionRepository.identity.value }) {
+                    serverToolApi.queryStreamRuns(payload)
+                }
+                val statusCode = result["status"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+                if (statusCode == 404) {
+                    val latest = backgroundStreams.observe(sessionId).value
+                    val localFailure = localRunTerminalFailure(latest, runId)
+                    if (localFailure != null) {
+                        _slidesRunFailure.value = com.molagpt.app.feature.slides.SlidesEditorRunFailure(runId, localFailure)
+                        return buildJsonObject {
+                            put("status", 200)
+                            put(
+                                "body",
+                                buildJsonObject {
+                                    put("success", true)
+                                    put("status", "error")
+                                    put("cursor", 0)
+                                    put("size", 0)
+                                    put("data", "")
+                                },
+                            )
+                            put("message", localFailure)
+                        }
+                    }
+                }
+                result
+            }
+            else -> throw IllegalArgumentException("不支持的对话状态操作")
+        }
+    }
+
+    private fun localRunTerminalFailure(state: BackgroundStreamState, runId: String): String? {
+        if (state.streamSessionId != runId || state.active) return null
+        val msg = state.inFlight
+        val errorFragment = msg?.fragments?.filterIsInstance<MessageFragment.Error>()?.lastOrNull()?.summary
+        return when {
+            !state.error.isNullOrBlank() -> state.error
+            errorFragment != null -> errorFragment
+            msg?.status == MessageStatus.STOPPED -> "本次回复已停止"
+            msg?.status == MessageStatus.ERROR -> "修改请求未完成，请在原对话查看"
+            else -> null
+        }
+    }
+
     suspend fun downloadServerTool(ticket: String, destination: Uri) = withContext(dispatchers.io) {
         appContext.contentResolver.openOutputStream(destination)!!.use { serverToolApi.download(ticket, it) }
     }
-
-
-    private val openingIdentity = sessionRepository.identity.value
 
     /** BYOK 附件的本地托管目录与文本抽取器。BYOK 不经服务端，附件字节只在本机流转。 */
     private val attachmentStore = AttachmentStore(appContext)
@@ -222,6 +476,43 @@ class ChatViewModel(
             viewModelScope.launch {
                 compactor.notices.collect { (noticeSessionId, message) ->
                     if (noticeSessionId == sessionId) _error.value = message
+                }
+            }
+        }
+        // 监听本会话官方流：实时提取最新 slides_create/slides_edit 版本通知已打开的编辑器，
+        // 并在明确拒绝且服务端尚未建立 Run 时第一时间通知编辑器解锁。
+        viewModelScope.launch {
+            backgroundStreams.observe(sessionId).collect { streamState ->
+                if (streamState.official && _conversationProviderKind.value == ProviderKind.MOLAGPT) {
+                    val tools = streamState.inFlight?.fragments?.filterIsInstance<MessageFragment.ToolCall>().orEmpty()
+                    for (tool in tools) {
+                        val slidesId = tool.openableSlidesId() ?: continue
+                        val rev = tool.serverTool?.slidesRevision
+                        val (title, count) = SlidesPresentationSummary.parseToolMetadata(tool.serverTool?.metadata)
+                        publishSlidesSummary(
+                            SlidesPresentationSummary(
+                                id = slidesId,
+                                title = title,
+                                slideCount = count,
+                                revision = rev,
+                                conversationId = SyncMapper.conversationIdOf(sessionId),
+                            ),
+                        )
+                        if (rev != null && rev > 0) {
+                            _liveSlidesRevisions.update { current ->
+                                if ((current[slidesId] ?: 0) >= rev) current else current + (slidesId to rev)
+                            }
+                        }
+                    }
+                }
+                val trackedRunId = _activeSlidesAiRunId.value
+                if (trackedRunId != null && streamState.streamSessionId == trackedRunId && !streamState.active) {
+                    val failure = localRunTerminalFailure(streamState, trackedRunId)
+                    if (failure != null) {
+                        _slidesRunFailure.value =
+                            com.molagpt.app.feature.slides.SlidesEditorRunFailure(trackedRunId, failure)
+                    }
+                    _activeSlidesAiRunId.value = null
                 }
             }
         }
@@ -1062,8 +1353,8 @@ class ChatViewModel(
         attachmentAssembler.hydrateByokAttachments(attachments)
 
     /** 重发：保留旧答案为一个版本，重新生成一版并切到新版本（可在版本间切换）。
-     *  [overrideModelId] 非空表示换模型重试（对齐 Web 的 startRegenerate(overrideModelKey)）。 */
-    fun regenerateLast(overrideModelId: String? = null) {
+     *  [overrideModel] 非空表示按菜单选中的提供商和模型重试。 */
+    fun regenerateLast(overrideModel: ProviderModel? = null) {
         if (historyBlocked() || isSubmitting || backgroundStreams.isStreaming(sessionId) || _manualCompacting.value) return
         val msgs = uiState.value.messages
         // MolaGPT 对齐 Web：只有停在最新编辑版本时才能重试（对应 Web 的「只能重试最新一条回答」）。
@@ -1076,9 +1367,14 @@ class ChatViewModel(
         val lastAssistantIdx = msgs.indexOfLast { it.role == Role.ASSISTANT }
         if (lastAssistantIdx < 0) return
         val lastAssistant = msgs[lastAssistantIdx]
-        val modelId = overrideModelId ?: uiState.value.selectedModelId ?: return
+        val selected = overrideModel ?: uiState.value.selectedModel ?: return
+        val modelId = selected.id
         lastAssistant.fragments.filterIsInstance<MessageFragment.Error>().lastOrNull()
-            ?.retryBlock(modelId, lastAssistant.model)?.let { message ->
+            ?.let { error ->
+                val previousProvider = error.providerId ?: conversationFlow.value?.providerId
+                val previousModel = lastAssistant.model.takeIf { previousProvider == null || previousProvider == selected.providerId }
+                error.retryBlock(modelId, previousModel)
+            }?.let { message ->
                 _error.value = message
                 return
             }
@@ -1094,21 +1390,19 @@ class ChatViewModel(
         isSubmitting = true
         viewModelScope.launch {
             try {
-                val selectedModel = uiState.value.models.firstOrNull { it.id == modelId }
-                    ?: uiState.value.selectedModel
                 sessionRepository.updateModel(
                     sessionId,
                     modelId,
-                    selectedModel?.providerId ?: _conversationProviderId.value,
-                    selectedModel?.providerKind ?: _conversationProviderKind.value,
+                    selected.providerId,
+                    selected.providerKind,
                     openingIdentity,
                 )
-                selectedModel?.let {
-                    _conversationProviderId.value = it.providerId
-                    _conversationProviderKind.value = it.providerKind
-                }
+                _conversationProviderId.value = selected.providerId
+                _conversationProviderKind.value = selected.providerKind
+                adaptThinkingStateTo(selected)
                 if (!chatRepository.deleteMessagesFrom(sessionId, lastAssistant.messageId, openingIdentity, bodyVersion)) return@launch
-                startStream(modelId, priorAttempts = prior, historyOverride = historyForRetry, bodyVersion = bodyVersion)
+                startStream(modelId, priorAttempts = prior, historyOverride = historyForRetry, bodyVersion = bodyVersion,
+                    providerModelOverride = selected)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -1320,7 +1614,8 @@ class ChatViewModel(
         priorAttempts: List<RetryAttempt> = emptyList(),
         historyOverride: List<ChatMessage>? = null,
         bodyVersion: Long?,
-    ) {
+        providerModelOverride: ProviderModel? = null,
+    ): String? {
         val storedHistory = if (_conversationProviderKind.value == ProviderKind.MOLAGPT) {
             chatRepository.allMessages(sessionId)
         } else historyOverride ?: uiState.value.messages
@@ -1332,7 +1627,7 @@ class ChatViewModel(
         }
         val assistantId = Ids.newMessageId()
         val streamSessionId = Ids.newSessionId()
-        val providerModel = modelsFlow.value.firstOrNull {
+        val providerModel = providerModelOverride ?: modelsFlow.value.firstOrNull {
             it.id == modelId &&
                 it.providerKind == _conversationProviderKind.value &&
                 (_conversationProviderId.value == null || it.providerId == _conversationProviderId.value)
@@ -1417,7 +1712,9 @@ class ChatViewModel(
         )
         if (!backgroundStreams.start(request, assistantId, throttleMs, priorAttempts, generateTitleOnFinish, openingIdentity, bodyVersion)) {
             _error.value = "当前对话暂时无法发送，请重试"
+            return null
         }
+        return streamSessionId
         // 说明：流正常结束后 manager 保留最终 in-flight 帧；combine 的合并逻辑按 messageId 去重，
         // Room 落库的同一条消息不会与之重复显示，也避免“清空→回灌”的瞬时闪烁。
     }
@@ -1747,3 +2044,6 @@ private data class HistoryState(
     val compacting: com.molagpt.app.core.model.ContextCompactionProgress?,
     val compactionCostUsd: Double,
 )
+
+internal const val PPTX_MIME =
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation"

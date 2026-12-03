@@ -14,9 +14,11 @@ import com.molagpt.app.core.model.ThinkingKinds
 import com.molagpt.app.core.model.webSearchApiKeyKey
 import com.molagpt.app.core.model.withoutToken
 import com.molagpt.app.core.network.AccountStatusCache
+import com.molagpt.app.core.network.AuthApi
 import com.molagpt.app.core.network.ByokModelApi
 import com.molagpt.app.core.network.McpToolListApi
 import com.molagpt.app.core.network.MolaApiException
+import com.molagpt.app.core.network.MolaAuthExpiredException
 import com.molagpt.app.core.storage.ByokProviderRepository
 import com.molagpt.app.core.storage.AppSettings
 import com.molagpt.app.core.storage.CredentialStore
@@ -28,6 +30,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -48,6 +51,8 @@ class SettingsViewModel(
     private val credentialStore: CredentialStore,
     private val dispatchers: DispatcherProvider,
     molaLoginState: Flow<Boolean>,
+    /** 「添加服务」里的 MolaGPT API：用账户会话取回或新建 API 密钥。 */
+    private val authApi: AuthApi,
 ) : ViewModel() {
 
     private val _syncing = MutableStateFlow(false)
@@ -198,6 +203,7 @@ class SettingsViewModel(
     private fun sameDiscoveryEndpoint(current: ByokProvider, requested: ByokProvider): Boolean =
         current.baseUrl.trim().trimEnd('/') == requested.baseUrl.trim().trimEnd('/') &&
             current.modelsPath.trimStart('/') == requested.modelsPath.trimStart('/') &&
+            current.chatPath.trimStart('/') == requested.chatPath.trimStart('/') &&
             current.type == requested.type && current.purpose == requested.purpose &&
             current.apiKey == requested.apiKey && current.customHeaders == requested.customHeaders
 
@@ -486,6 +492,57 @@ class SettingsViewModel(
 
     val byokPresets: List<ByokProvider> get() = ByokProviderPresets.defaults
 
+    /** 账户开通了 API 时，「添加服务」里多一项 MolaGPT API。 */
+    val molaApiAvailable: StateFlow<Boolean> = combine(molaSignedIn, status) { signedIn, current ->
+        signedIn && current?.apiAccessState == "enabled"
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    private val _molaApiConnecting = MutableStateFlow<String?>(null)
+    /** 正在连接 MolaGPT 账号的服务 id。 */
+    val molaApiConnecting: StateFlow<String?> = _molaApiConnecting.asStateFlow()
+
+    /** 用账户的 MolaGPT API 密钥和可用模型填好这个服务。 */
+    fun connectMolaApi(providerId: String) = viewModelScope.launch {
+        if (_molaApiConnecting.value != null) return@launch
+        val session = credentialStore.sessionTokens() ?: run {
+            _byokStatus.value = "请先登录 MolaGPT 账号"
+            return@launch
+        }
+        _molaApiConnecting.value = providerId
+        try {
+            val grant = withContext(dispatchers.io) { authApi.molaApiKey(session.accessToken, MOLA_API_KEY_NAME) }
+            if (credentialStore.sessionTokens()?.generation != session.generation) {
+                _byokStatus.value = "登录账户已变化，请重试"
+                return@launch
+            }
+            val preset = ByokProviderPresets.molagptApi
+            byokProviders.update(providerId) { current ->
+                val endpoint = current.copy(
+                    type = preset.type,
+                    baseUrl = preset.baseUrl,
+                    chatPath = preset.chatPath,
+                    modelsPath = preset.modelsPath,
+                )
+                // 调过参数的模型原样保留；账户已不能调用的模型移除。
+                val kept = current.models.associateBy { it.id }
+                endpoint.copy(
+                    apiKey = grant.secret,
+                    models = byokModelApi.molaApiModels(endpoint, grant.models).map { kept[it.id] ?: it },
+                )
+            }
+            _byokStatus.value = if (grant.created) "已创建密钥「${grant.keyName}」，可用 ${grant.models.size} 个模型"
+            else "已连接，可用 ${grant.models.size} 个模型"
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (_: MolaAuthExpiredException) {
+            _byokStatus.value = "MolaGPT 登录已过期，请重新登录后再试"
+        } catch (error: Exception) {
+            _byokStatus.value = error.message ?: "暂时无法获取 MolaGPT API 密钥"
+        } finally {
+            _molaApiConnecting.value = null
+        }
+    }
+
     /** 立即同步：触发完整双向云同步（成功后引擎会更新 lastSyncAt）。 */
     fun syncNow() = viewModelScope.launch {
         if (_syncing.value) return@launch
@@ -494,3 +551,6 @@ class SettingsViewModel(
         _syncing.value = false
     }
 }
+
+/** 这台设备在账户里使用的 API 密钥名称；重复添加时复用它，不会越积越多。 */
+private const val MOLA_API_KEY_NAME = "MolaGPT Android"

@@ -6,7 +6,9 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import com.molagpt.app.core.model.ChatErrorDetails
 import com.molagpt.app.core.model.StreamEvent
+import okhttp3.Response
 
 /** JWT 失效（401）。聊天界面据此清 token 并提示重新登录，而非反复重试注定失败的请求。 */
 class MolaAuthExpiredException(message: String = "登录状态已失效，请重新登录") : java.io.IOException(message)
@@ -83,6 +85,36 @@ internal fun parseMolaStreamFailure(root: JsonObject?, eventName: String? = null
 
 internal fun serverResponseError(summary: String, statusCode: Int, raw: String): String =
     "$summary：HTTP $statusCode\n\nRaw：\n$raw"
+
+private val chatCredentialHeader = Regex("(?i)authorization|proxy-authorization|cookie|.*(?:key|token|secret|credential)")
+private val chatFailureMetadata = setOf("type", "reauth", "next_action", "retryable", "retry_after", "retry_at")
+
+internal fun byokRequestFailure(
+    summary: String,
+    response: Response,
+    raw: String? = null,
+    event: StreamEvent.Failed? = null,
+): StreamEvent.Failed {
+    val status = response.code
+    val payload = raw ?: response.peekBody(64L * 1024).string()
+    val credentials = response.request.headers.filter { (name, _) -> chatCredentialHeader.matches(name) }
+        .map { (_, value) -> value.removePrefix("Bearer ") } +
+        listOfNotNull(response.request.url.queryParameter("key"))
+    val detail = payload.takeIf(String::isNotBlank)?.let {
+        ChatErrorDetails.sanitize(buildString {
+            appendLine("HTTP $status")
+            response.header("x-request-id")?.let { id -> appendLine("Request ID: $id") }
+            append(it)
+        }, credentials)
+    }
+    val message = if (response.isSuccessful) summary else "$summary（HTTP $status）"
+    return (event ?: StreamEvent.Failed(message)).copy(
+        message = message,
+        type = if (status == 400 || status == 422) "invalid_request" else event?.type,
+        requestError = event?.requestError?.let { JsonObject(it.filterKeys(chatFailureMetadata::contains)) },
+        rawDetails = detail,
+    )
+}
 
 /**
  * MolaGPT 服务端非 2xx 响应里给用户看的那句话；读不出来返回 null，由调用方回落到状态码。

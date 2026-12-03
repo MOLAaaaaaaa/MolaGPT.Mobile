@@ -980,8 +980,8 @@ object SyncMapper {
     private fun errorToJson(fragments: List<MessageFragment>): JsonObject? {
         val error = fragments.filterIsInstance<MessageFragment.Error>().lastOrNull() ?: return null
         return buildJsonObject {
-            error.requestError?.forEach { (key, value) -> put(key, value) }
-            put("message", error.message)
+            error.requestError?.forEach { (key, value) -> if (key != "raw_details") put(key, value) }
+            put("message", error.summary)
             error.type?.let { put("type", it) }
             if (error.requestError == null) {
                 put("retryable", error.action == "retry")
@@ -1029,7 +1029,9 @@ object SyncMapper {
         val safeLabel = escapeHtml(label)
         tool.serverTool?.let { info ->
             val attrs = " data-tool-call=\"${escapeHtml(info.callId)}\" data-tool-name=\"${escapeHtml(tool.name)}\"" +
-                (info.icon?.let { " data-tool-icon=\"${escapeHtml(it)}\"" } ?: "")
+                (info.icon?.let { " data-tool-icon=\"${escapeHtml(it)}\"" } ?: "") +
+                (info.slidesId?.let { " data-slides-id=\"${escapeHtml(it)}\"" } ?: "") +
+                (info.slidesRevision?.let { " data-slides-revision=\"$it\"" } ?: "")
             val details = buildString {
                 info.metadata?.let { append("<div class=\"tool-status-meta\">${escapeHtml(it)}</div>") }
                 info.error?.let { append("<div class=\"tool-status-error\">${escapeHtml(it)}</div>") }

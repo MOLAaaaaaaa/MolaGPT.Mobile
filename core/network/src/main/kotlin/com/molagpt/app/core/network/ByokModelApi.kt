@@ -24,7 +24,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 
-class ByokModelApi(private val http: MolaHttp) {
+class ByokModelApi(private val http: MolaHttp, private val modelsDevCatalog: ModelsDevCatalog? = null) {
     suspend fun fetchModels(provider: ByokProvider): List<ProviderModel> {
         if (provider.purpose == ByokPurpose.IMAGE && provider.isOpenRouter) {
             val images = parseImageModels(
@@ -52,7 +52,9 @@ class ByokModelApi(private val http: MolaHttp) {
                 }
             }
         }
-        return parseByokModels(fetchModelsRoot(provider, provider.modelsEndpoint()), provider)
+        val root = fetchModelsRoot(provider, provider.modelsEndpoint())
+        val catalog = modelsDevCatalog?.capabilities(provider) ?: ModelsDevCapabilities.EMPTY
+        return parseByokModels(root, provider, catalog)
     }
 
     /** 与服务默认一致时记为跟随服务（null）。 */
@@ -94,17 +96,54 @@ class ByokModelApi(private val http: MolaHttp) {
      * 按 purpose 分流解析：image 用途只取图像模型，chat 用途只取聊天模型。
      * 与桌面端模型列表的 purpose 分流语义保持一致。
      */
-    internal fun parseByokModels(root: JsonObject, provider: ByokProvider): List<ProviderModel> {
+    internal fun parseByokModels(
+        root: JsonObject, provider: ByokProvider, catalog: ModelsDevCapabilities = ModelsDevCapabilities.EMPTY,
+    ): List<ProviderModel> {
         if (provider.purpose == ByokPurpose.IMAGE) return parseImageModels(root, provider)
-        return when (provider.type) {
-            ByokProviderType.OPENAI_COMPAT -> parseOpenAiModels(root, provider)
-            ByokProviderType.OPENAI_RESPONSE -> parseOpenAiModels(root, provider)
+        val models = when (provider.type) {
+            ByokProviderType.OPENAI_COMPAT, ByokProviderType.OPENAI_RESPONSE -> parseOpenAiModels(root, provider, catalog)
             ByokProviderType.ANTHROPIC -> parseAnthropicModels(root, provider)
             ByokProviderType.GEMINI -> parseGeminiModels(root, provider)
         }
+        if (catalog === ModelsDevCapabilities.EMPTY) return models
+        val items = ((root["models"] ?: root["data"]) as? JsonArray).orEmpty()
+            .filterIsInstance<JsonObject>().mapNotNull { item ->
+                val idNode = if (provider.type == ByokProviderType.GEMINI) item["name"] ?: item["id"] else item["id"]
+                (idNode as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+                    ?.removePrefix("models/")?.let { it to item }
+            }.toMap()
+        return models.mapNotNull { model ->
+            val item = items[model.id] ?: return@mapNotNull model
+            if (provider.type == ByokProviderType.GEMINI && catalog.isChat(model.id) == false) null
+            else catalog.apply(model, item, provider)
+        }
     }
 
-    private fun parseOpenAiModels(root: JsonObject, provider: ByokProvider): List<ProviderModel> {
+    /**
+     * MolaGPT API 账户目录直接给出名称、上下文窗口与视觉/推理能力，不必再按模型 ID 猜；
+     * 推理参数的方言仍交给 [ByokProvider.thinkingConfigFor] 按 ID 识别。
+     */
+    fun molaApiModels(provider: ByokProvider, catalog: List<MolaApiModel>): List<ProviderModel> = catalog.map { model ->
+        val thinking = if (model.reasoning) provider.thinkingConfigFor(model.id, declared = null, legacySupportsThinking = true)
+        else ThinkingKinds.NONE_CONFIG.copy(detectSource = ThinkingDetectSource.CAPABILITY)
+        ProviderModel(
+            id = model.id,
+            displayName = model.name,
+            apiUrl = provider.chatPath,
+            supportsVision = model.vision,
+            supportsThinking = thinking != null && thinking.kind != ThinkingParamKind.NONE,
+            supportsReasoningEffort = thinking?.let { ThinkingKinds.resolveEffortLevels(it, provider.baseUrl).isNotEmpty() } == true,
+            supportsToolCalling = true,
+            supportsChat = true,
+            providerId = provider.id,
+            providerName = provider.name,
+            providerKind = ProviderKind.BYOK,
+            thinkingConfig = thinking,
+            contextWindow = model.contextWindow,
+        )
+    }
+
+    private fun parseOpenAiModels(root: JsonObject, provider: ByokProvider, catalog: ModelsDevCapabilities): List<ProviderModel> {
         val data = root["data"] as? JsonArray ?: return emptyList()
         return data.mapNotNull { item ->
             val obj = item as? JsonObject ?: return@mapNotNull null
@@ -118,7 +157,7 @@ class ByokModelApi(private val http: MolaHttp) {
             val chat = if (inputModalities != null && outputModalities != null)
                 inputModalities.any { it.jsonPrimitive.contentOrNull == "text" } &&
                     outputModalities.any { it.jsonPrimitive.contentOrNull == "text" }
-            else looksLikeByokChatModel(id)
+            else catalog.isChat(id) ?: looksLikeByokChatModel(id)
             if (!chat) return@mapNotNull null
             val thinkingConfig = thinkingConfigFor(provider, id, supportedParams, parseReasoningCapability(obj))
             val isThinking = thinkingConfig != null && thinkingConfig.kind != ThinkingParamKind.NONE

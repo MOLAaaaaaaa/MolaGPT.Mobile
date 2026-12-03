@@ -290,6 +290,8 @@ class WebToolArtifactSplitter {
             metadata = field("tool-status-meta") ?: field("tool-steel-meta-item") ?: previous?.serverTool?.metadata,
             error = field("tool-status-error"), retryTicket = ticket("tool-download-retry"),
             fileTicket = ticket("tool-retry-file"), filename = attr(raw, "data-filename"),
+            slidesId = attr(raw, "data-slides-id") ?: previous?.serverTool?.slidesId,
+            slidesRevision = attr(raw, "data-slides-revision")?.toIntOrNull() ?: previous?.serverTool?.slidesRevision,
         )
         val name = attr(raw, "data-tool-name") ?: previous?.name ?: "tool"
         val tool = WebToolArtifact.Tool(

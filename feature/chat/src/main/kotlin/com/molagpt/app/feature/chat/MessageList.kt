@@ -49,6 +49,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -72,6 +73,7 @@ import com.molagpt.app.core.model.MessageStats
 import com.molagpt.app.core.model.MessageStatus
 import com.molagpt.app.core.model.ProviderModel
 import com.molagpt.app.core.model.Role
+import com.molagpt.app.core.model.SlidesPresentationSummary
 import com.molagpt.app.core.model.SourceReference
 import com.molagpt.app.core.model.ToolStatus
 import com.molagpt.app.core.storage.EditSnapshots
@@ -81,6 +83,7 @@ import com.molagpt.app.core.render.LocalMarkdownImageRenderer
 import com.molagpt.app.core.render.MarkdownRenderScheduler
 import com.molagpt.app.core.render.MarkdownBlockView
 import com.molagpt.app.core.render.RenderCache
+import com.molagpt.app.core.render.visual.SlidesCardView
 import com.molagpt.app.core.storage.RetryAttempts
 import com.molagpt.app.feature.file.RemoteFavicon
 import com.molagpt.app.feature.file.RemoteImage
@@ -100,7 +103,7 @@ internal fun MessageList(
     onViewUsage: (() -> Unit)? = null,
     onSignIn: () -> Unit = {},
     onSwitchModel: () -> Unit = {},
-    onRegenerateWithModel: (String) -> Unit = {},
+    onRegenerateWithModel: (ProviderModel) -> Unit = {},
     onEditUser: (String) -> Unit = {},
     onEditAssistant: (String) -> Unit = {},
     canEdit: Boolean = true,
@@ -118,6 +121,9 @@ internal fun MessageList(
     reader: AssistantReaderState? = null,
     /** 远程对话页只读：回答由电脑生成，这里不提供重新生成。 */
     canRegenerate: Boolean = true,
+    /** 仅手机本地的官方会话展示演示文稿产物卡（BYOK 与远程电脑页关闭）。 */
+    allowSlidesCards: Boolean = false,
+    pauseAutoFollow: Boolean = false,
     /** 列表最上方的一项（如「加载历史消息」），随内容滚动。 */
     header: (@Composable () -> Unit)? = null,
     listState: LazyListState = rememberLazyListState(),
@@ -154,7 +160,7 @@ internal fun MessageList(
     var autoFollow by remember { mutableStateOf(true) }
     StreamRenderPacingEffect(messages.any(ChatMessage::isStreaming))
     val renderRequests = remember { Channel<MessageRenderRequest>(Channel.CONFLATED) }
-    val renderRequest = MessageRenderRequest(messages, models, canEdit, canEditAssistant, compactions, compacting)
+    val renderRequest = MessageRenderRequest(messages, models, canEdit, canEditAssistant, allowSlidesCards, compactions, compacting)
     SideEffect {
         renderRequests.trySend(renderRequest)
     }
@@ -170,6 +176,7 @@ internal fun MessageList(
             modelDisplayNameOf = initialModelNameOf,
             canEditUser = canEdit,
             canEditAssistant = canEditAssistant,
+            allowSlidesCards = allowSlidesCards,
             compactions = compactions,
             compacting = compacting,
         )
@@ -190,6 +197,7 @@ internal fun MessageList(
                     modelDisplayNameOf = modelNameOf,
                     canEditUser = latest.canEdit,
                     canEditAssistant = latest.canEditAssistant,
+                    allowSlidesCards = latest.allowSlidesCards,
                     compactions = latest.compactions,
                     compacting = latest.compacting,
                 )
@@ -252,11 +260,11 @@ internal fun MessageList(
             }
         }
     }
-    LaunchedEffect(listState) {
+    LaunchedEffect(listState, pauseAutoFollow) {
         snapshotFlow { listState.isScrollInProgress to listState.isAtBottom(bottomThresholdPx) }
             .collect { (scrolling, atBottom) ->
                 if (!userScrolling) return@collect
-                autoFollow = atBottom
+                if (!pauseAutoFollow) autoFollow = atBottom
                 if (!scrolling) userScrolling = false
             }
     }
@@ -269,7 +277,13 @@ internal fun MessageList(
     var pendingAnchor by remember { mutableStateOf<SwitcherAnchor?>(null) }
     // 以排好版的行为准触发跟随：行在后台异步排版，按消息变化去滚，滚到的是还没长高的旧布局，
     // 总慢一拍；电脑对话逐字放出时 updatedAt 不变，按消息签名判断则完全不跟。
-    LaunchedEffect(rows) {
+    LaunchedEffect(rows, pauseAutoFollow) {
+        // 编辑期间保留卡片所在的视口，后台回复继续在原对话更新。
+        if (pauseAutoFollow) {
+            lastSeenMessageId = lastMessage?.messageId
+            autoFollow = false
+            return@LaunchedEffect
+        }
         if (lastMessage == null || rows.isEmpty()) {
             pendingAnchor = null
             return@LaunchedEffect
@@ -396,7 +410,13 @@ internal fun MessageList(
                     else Modifier.onGloballyPositioned {
                         reader.listContentTop = it.positionInRoot().y + listState.layoutInfo.beforeContentPadding
                     },
-                ),
+                )
+                .layout { measurable, constraints ->
+                    // 在滚动开始和结束时刷新列表测量，避免首轮滚动绘制旧的消息行位置。
+                    listState.isScrollInProgress
+                    val placeable = measurable.measure(constraints)
+                    layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+                },
             contentPadding = contentPadding,
             verticalArrangement = Arrangement.Top,
         ) {
@@ -424,6 +444,41 @@ internal fun MessageList(
                             messageStopped = row.messageStopped,
                             modifier = rowModifier,
                         )
+                    }
+                    is MessageListRow.SlidesCard -> {
+                        val actions = LocalServerToolActions.current
+                        val confirmed = actions?.slidesSummaries?.get(row.slidesId)
+                        val merged = remember(row.slidesId, row.title, row.slideCount, row.revision, confirmed) {
+                            val base = SlidesPresentationSummary(
+                                id = row.slidesId,
+                                title = row.title,
+                                slideCount = row.slideCount,
+                                revision = row.revision,
+                            )
+                            confirmed?.let { base.mergeWith(it) } ?: base
+                        }
+                        val openSlides = actions?.openSlides
+                        if (openSlides != null) {
+                            DisposableEffect(actions, row.key) {
+                                onDispose { actions.slidesCardCoordinates.remove(row.key) }
+                            }
+                            Box(rowModifier) {
+                                SlidesCardView(
+                                    title = merged.title,
+                                    slideCount = merged.slideCount,
+                                    exporting = actions.exportingSlidesId == row.slidesId,
+                                    exportLabel = actions.exportProgressLabel,
+                                    onPrepare = actions.prepareSlides,
+                                    onOpen = { openSlides(row.slidesId, row.key) },
+                                    // 聊天卡导出云端最新版（revision = null）。
+                                    onShare = actions.shareSlides?.let { fn -> { fn(row.slidesId, merged.title, null) } },
+                                    onSave = actions.saveSlides?.let { fn -> { fn(row.slidesId, merged.title, null) } },
+                                    modifier = Modifier.onGloballyPositioned {
+                                        actions.slidesCardCoordinates[row.key] = it
+                                    },
+                                )
+                            }
+                        }
                     }
                     is MessageListRow.Fragment -> CompositionLocalProvider(
                         LocalCitationSources provides row.citationSources,
@@ -676,6 +731,7 @@ private data class MessageRenderRequest(
     val models: List<ProviderModel>,
     val canEdit: Boolean,
     val canEditAssistant: Boolean,
+    val allowSlidesCards: Boolean,
     val compactions: List<ContextCompactionMark>,
     val compacting: ContextCompactionProgress?,
 )
@@ -737,6 +793,19 @@ internal sealed interface MessageListRow {
     ) : MessageListRow {
         override val key = "$messageId:timeline:$firstFragmentId"
         override val contentType = "process-timeline"
+    }
+
+    /** 演示文稿产物卡：单条助手回答内同一文稿仅出一张，跟随最后一次成功创建/修改。 */
+    data class SlidesCard(
+        val messageId: String,
+        val slidesId: String,
+        val title: String?,
+        val slideCount: Int?,
+        val revision: Int?,
+        override val topPaddingDp: Int,
+    ) : MessageListRow {
+        override val key = "$messageId:slides:$slidesId"
+        override val contentType = "slides-card"
     }
 
     /** 助手正文：单个 Text fragment 解析出的全部 markdown block，合并渲染以支持跨段选择。 */
@@ -832,6 +901,7 @@ private val MessageListRow.ownerMessageId: String?
         is MessageListRow.Fragment -> messageId
         is MessageListRow.ToolGroup -> messageId
         is MessageListRow.ProcessTimeline -> messageId
+        is MessageListRow.SlidesCard -> messageId
         is MessageListRow.AssistantText -> messageId
         is MessageListRow.StreamingPlaceholder -> messageId
         is MessageListRow.Stats -> messageId
@@ -846,6 +916,7 @@ internal fun List<ChatMessage>.toMessageRows(
     modelDisplayNameOf: (String) -> String,
     canEditUser: Boolean = true,
     canEditAssistant: Boolean = false,
+    allowSlidesCards: Boolean = false,
     compactions: List<ContextCompactionMark> = emptyList(),
     compacting: ContextCompactionProgress? = null,
 ): List<MessageListRow> {
@@ -964,6 +1035,41 @@ internal fun List<ChatMessage>.toMessageRows(
                 previous is MessageFragment.ToolCall && previous.name == "mcp" && previous.status != ToolStatus.RUNNING)
         }
         var fragmentIndex = 0
+        val slidesCardsInMessage = HashMap<String, SlidesPresentationSummary>()
+
+        fun emitSlidesCards(tools: List<MessageFragment.ToolCall>) {
+            if (!allowSlidesCards) return
+            val touchedIds = LinkedHashSet<String>()
+            for (tool in tools) {
+                val slidesId = tool.openableSlidesId() ?: continue
+                val (parsedTitle, parsedCount) = SlidesPresentationSummary.parseToolMetadata(tool.serverTool?.metadata)
+                val incoming = SlidesPresentationSummary(
+                    id = slidesId,
+                    title = parsedTitle,
+                    slideCount = parsedCount,
+                    revision = tool.serverTool?.slidesRevision,
+                )
+                val prev = slidesCardsInMessage[slidesId]
+                val merged = prev?.mergeWith(incoming) ?: incoming
+                slidesCardsInMessage[slidesId] = merged
+                touchedIds += slidesId
+            }
+            for (slidesId in touchedIds) {
+                val summary = slidesCardsInMessage[slidesId] ?: continue
+                rows.removeAll { it is MessageListRow.SlidesCard && it.messageId == message.messageId && it.slidesId == slidesId }
+                addMessageRow { top ->
+                    MessageListRow.SlidesCard(
+                        messageId = message.messageId,
+                        slidesId = slidesId,
+                        title = summary.title,
+                        slideCount = summary.slideCount,
+                        revision = summary.revision,
+                        topPaddingDp = maxOf(top, 6),
+                    )
+                }
+            }
+        }
+
         while (fragmentIndex < bodyFragments.size) {
             val timeline = collectProcessTimeline(bodyFragments, fragmentIndex, message, heldToolId)
             if (timeline != null) {
@@ -980,6 +1086,8 @@ internal fun List<ChatMessage>.toMessageRows(
                             topPaddingDp = top,
                         )
                     }
+                    val timelineTools = timeline.steps.filterIsInstance<ProcessTimelineStep.Tool>().map { it.fragment }
+                    emitSlidesCards(timelineTools)
                 }
                 fragmentIndex = timeline.nextIndex
                 continue
@@ -1025,6 +1133,9 @@ internal fun List<ChatMessage>.toMessageRows(
                         citationSources = citationSources,
                         topPaddingDp = top,
                     )
+                }
+                if (displayFragment is MessageFragment.ToolCall) {
+                    emitSlidesCards(listOf(displayFragment))
                 }
             }
             fragmentIndex += 1

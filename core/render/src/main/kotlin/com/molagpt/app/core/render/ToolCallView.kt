@@ -145,6 +145,7 @@ fun toolIconVector(name: String, icon: String? = null) = when (icon ?: name) {
     "click" -> Icons.Filled.TouchApp
     "list" -> Icons.AutoMirrored.Filled.FormatListBulleted
     "pdf" -> Icons.Filled.PictureAsPdf
+    "slides", "slides_create", "slides_edit", "slides_render", "slides_inspect" -> Icons.Filled.Slideshow
     "web", "steel_browser", "browser", "fetch_url", "web_fetch" -> Icons.Filled.Language
     "mcp", "mcp_call", "mcp_list_tools" -> Icons.Filled.Extension
     "spawn_agent", "wait_agents", "server_subagents" -> Icons.Filled.Groups
@@ -177,6 +178,10 @@ fun readableToolName(name: String): String = when (name) {
     "recall_memory" -> "查找记忆"
     "forget_memories_by_description" -> "删除记忆"
     "molagpt_import_sandbox_to_project" -> "导入项目文件"
+    "slides_create" -> "创建演示文稿"
+    "slides_edit" -> "修改演示文稿"
+    "slides_render" -> "渲染页面预览"
+    "slides_inspect" -> "检查演示文稿"
     else -> name.ifBlank { "工具调用" }
 }
 

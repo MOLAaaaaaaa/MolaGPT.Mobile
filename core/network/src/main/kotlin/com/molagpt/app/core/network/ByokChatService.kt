@@ -281,11 +281,11 @@ class ByokChatService(
         val modelStartedAt = System.nanoTime()
         call.useCancellable { resp ->
             if (!resp.isSuccessful) {
-                emit(StreamEvent.Failed(serverResponseError("OpenAI Compatible 请求失败", resp.code, resp.body?.string().orEmpty())))
+                emit(byokRequestFailure("OpenAI Compatible 请求失败", resp))
                 return@flow
             }
             val source = resp.body?.source()
-                ?: return@flow emit(StreamEvent.Failed(serverResponseError("OpenAI Compatible 响应为空", resp.code, "")))
+                ?: return@flow emit(byokRequestFailure("OpenAI Compatible 响应为空", resp, raw = ""))
             var finished = false
             var usage: Usage? = null
             var failed = false
@@ -323,7 +323,7 @@ class ByokChatService(
                 parser.parse(payload).forEach { event ->
                     if (event is StreamEvent.Failed) {
                         failed = true
-                        emit(event.copy(message = serverResponseError("OpenAI Compatible 流式请求失败（${event.message}）", resp.code, payload.data)))
+                        emit(byokRequestFailure("OpenAI Compatible 流式请求失败", resp, payload.data, event))
                     } else emitParsed(event)
                 }
             }
@@ -357,11 +357,11 @@ class ByokChatService(
         val modelStartedAt = System.nanoTime()
         networkCall.useCancellable { resp ->
             if (!resp.isSuccessful) {
-                emitEvent(StreamEvent.Failed(serverResponseError("OpenAI Compatible 工具请求失败", resp.code, resp.body?.string().orEmpty())))
+                emitEvent(byokRequestFailure("OpenAI Compatible 工具请求失败", resp))
                 return null
             }
             val source = resp.body?.source() ?: run {
-                emitEvent(StreamEvent.Failed(serverResponseError("OpenAI Compatible 工具响应为空", resp.code, "")))
+                emitEvent(byokRequestFailure("OpenAI Compatible 工具响应为空", resp, raw = ""))
                 return null
             }
             suspend fun drain(events: List<StreamEvent>, raw: String) {
@@ -371,7 +371,7 @@ class ByokChatService(
                         is StreamEvent.Finish -> usage = event.usage ?: usage
                         is StreamEvent.Failed -> {
                             failed = true
-                            emitEvent(event.copy(message = serverResponseError("OpenAI Compatible 工具流式请求失败（${event.message}）", resp.code, raw)))
+                            emitEvent(byokRequestFailure("OpenAI Compatible 工具流式请求失败", resp, raw, event))
                         }
                         else -> emitEvent(event)
                     }
@@ -470,11 +470,11 @@ class ByokChatService(
         val modelStartedAt = System.nanoTime()
         call.useCancellable { resp ->
             if (!resp.isSuccessful) {
-                emit(StreamEvent.Failed(serverResponseError("Responses API 请求失败", resp.code, resp.body?.string().orEmpty())))
+                emit(byokRequestFailure("Responses API 请求失败", resp))
                 return@flow
             }
             val source = resp.body?.source()
-                ?: return@flow emit(StreamEvent.Failed(serverResponseError("Responses API 响应为空", resp.code, "")))
+                ?: return@flow emit(byokRequestFailure("Responses API 响应为空", resp, raw = ""))
             val outputItems = mutableListOf<JsonObject>()
             val answer = StringBuilder()
             var finish: StreamEvent.Finish? = null
@@ -508,7 +508,7 @@ class ByokChatService(
                 responsesStreamUsage(http.json, payload.data)?.let { usage = it }
                 val events = parser.parse(payload).map { event ->
                     if (event is StreamEvent.Failed) {
-                        event.copy(message = serverResponseError("Responses API 流式请求失败（${event.message}）", resp.code, payload.data))
+                        byokRequestFailure("Responses API 流式请求失败", resp, payload.data, event)
                     } else event
                 }
                 handle(events)
@@ -559,11 +559,11 @@ class ByokChatService(
         val modelStartedAt = System.nanoTime()
         networkCall.useCancellable { resp ->
             if (!resp.isSuccessful) {
-                emitEvent(StreamEvent.Failed(serverResponseError("Responses API 工具请求失败", resp.code, resp.body?.string().orEmpty())))
+                emitEvent(byokRequestFailure("Responses API 工具请求失败", resp))
                 return null
             }
             val source = resp.body?.source() ?: run {
-                emitEvent(StreamEvent.Failed(serverResponseError("Responses API 工具响应为空", resp.code, "")))
+                emitEvent(byokRequestFailure("Responses API 工具响应为空", resp, raw = ""))
                 return null
             }
             suspend fun drain(events: List<StreamEvent>, raw: String) {
@@ -572,7 +572,7 @@ class ByokChatService(
                         is StreamEvent.Finish -> Unit
                         is StreamEvent.Failed -> {
                             failed = true
-                            emitEvent(event.copy(message = serverResponseError("Responses API 工具流式请求失败（${event.message}）", resp.code, raw)))
+                            emitEvent(byokRequestFailure("Responses API 工具流式请求失败", resp, raw, event))
                         }
                         is StreamEvent.Delta -> {
                             event.text?.let(answer::append)
@@ -638,11 +638,11 @@ class ByokChatService(
         val modelStartedAt = System.nanoTime()
         call.useCancellable { resp ->
             if (!resp.isSuccessful) {
-                emit(StreamEvent.Failed(serverResponseError("Anthropic 请求失败", resp.code, resp.body?.string().orEmpty())))
+                emit(byokRequestFailure("Anthropic 请求失败", resp))
                 return@flow
             }
             val source = resp.body?.source()
-                ?: return@flow emit(StreamEvent.Failed(serverResponseError("Anthropic 响应为空", resp.code, "")))
+                ?: return@flow emit(byokRequestFailure("Anthropic 响应为空", resp, raw = ""))
             var streamUsage: Usage? = null
             var failed = false
             var completed = false
@@ -678,7 +678,7 @@ class ByokChatService(
                         }
                         is StreamEvent.Failed -> {
                             failed = true
-                            emit(event.copy(message = serverResponseError("Anthropic 流式请求失败（${event.message}）", resp.code, payload.data)))
+                            emit(byokRequestFailure("Anthropic 流式请求失败", resp, payload.data, event))
                         }
                         else -> emit(event)
                     }
@@ -771,11 +771,11 @@ class ByokChatService(
         try {
             networkCall.useCancellable { resp ->
                 if (!resp.isSuccessful) {
-                    emitEvent(StreamEvent.Failed(serverResponseError("Anthropic 工具请求失败", resp.code, resp.body?.string().orEmpty())))
+                    emitEvent(byokRequestFailure("Anthropic 工具请求失败", resp))
                     return null
                 }
                 val source = resp.body?.source() ?: run {
-                    emitEvent(StreamEvent.Failed(serverResponseError("Anthropic 工具响应为空", resp.code, "")))
+                    emitEvent(byokRequestFailure("Anthropic 工具响应为空", resp, raw = ""))
                     return null
                 }
                 sseFlow { source.readUtf8Line() }.collect { payload ->
@@ -800,7 +800,7 @@ class ByokChatService(
                             is StreamEvent.Finish -> completed = true
                             is StreamEvent.Failed -> {
                                 failed = true
-                                emitEvent(event.copy(message = serverResponseError("Anthropic 工具流式请求失败（${event.message}）", resp.code, payload.data)))
+                                emitEvent(byokRequestFailure("Anthropic 工具流式请求失败", resp, payload.data, event))
                             }
                             else -> emitEvent(event)
                         }
@@ -844,11 +844,11 @@ class ByokChatService(
         val modelStartedAt = System.nanoTime()
         call.useCancellable { resp ->
             if (!resp.isSuccessful) {
-                emit(StreamEvent.Failed(serverResponseError("Gemini 请求失败", resp.code, resp.body?.string().orEmpty())))
+                emit(byokRequestFailure("Gemini 请求失败", resp))
                 return@flow
             }
             val source = resp.body?.source()
-                ?: return@flow emit(StreamEvent.Failed(serverResponseError("Gemini 响应为空", resp.code, "")))
+                ?: return@flow emit(byokRequestFailure("Gemini 响应为空", resp, raw = ""))
             var emittedFinish = false
             var usage: Usage? = null
             var failed = false
@@ -859,7 +859,7 @@ class ByokChatService(
                 parseGeminiEvent(http.json, payload.data, emittedImages, imageFileSaver).forEach { event ->
                     if (event is StreamEvent.Failed) {
                         failed = true
-                        emit(event.copy(message = serverResponseError("Gemini 流式请求失败（${event.message}）", resp.code, payload.data)))
+                        emit(byokRequestFailure("Gemini 流式请求失败", resp, payload.data, event))
                     } else emit(event)
                     if (event is StreamEvent.Finish) emittedFinish = true
                     if (event is StreamEvent.UsageUpdate) usage = event.usage
@@ -951,11 +951,11 @@ class ByokChatService(
         try {
             networkCall.useCancellable { resp ->
                 if (!resp.isSuccessful) {
-                    emitEvent(StreamEvent.Failed(serverResponseError("Gemini 工具请求失败", resp.code, resp.body?.string().orEmpty())))
+                    emitEvent(byokRequestFailure("Gemini 工具请求失败", resp))
                     return null
                 }
                 val source = resp.body?.source() ?: run {
-                    emitEvent(StreamEvent.Failed(serverResponseError("Gemini 工具响应为空", resp.code, "")))
+                    emitEvent(byokRequestFailure("Gemini 工具响应为空", resp, raw = ""))
                     return null
                 }
                 sseFlow { source.readUtf8Line() }.collect { payload ->
@@ -969,7 +969,7 @@ class ByokChatService(
                             is StreamEvent.UsageUpdate -> usage = event.usage
                             is StreamEvent.Failed -> {
                                 failed = true
-                                emitEvent(event.copy(message = serverResponseError("Gemini 工具流式请求失败（${event.message}）", resp.code, payload.data)))
+                                emitEvent(byokRequestFailure("Gemini 工具流式请求失败", resp, payload.data, event))
                             }
                             else -> emitEvent(event)
                         }

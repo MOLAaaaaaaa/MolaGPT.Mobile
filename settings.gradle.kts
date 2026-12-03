@@ -47,6 +47,7 @@ include(":feature:settings")
 include(":feature:imagegen")
 include(":feature:auth")
 include(":feature:webview")
+include(":feature:slides")
 include(":feature:file")
 include(":feature:share")
 

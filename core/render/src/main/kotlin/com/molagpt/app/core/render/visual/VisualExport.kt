@@ -11,6 +11,7 @@ import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.UUID
 
 /**
  * 组件图片与网页 / 表格文件的导出：存相册、走系统分享。
@@ -83,14 +84,59 @@ object VisualExport {
     }
 
     fun safeName(raw: String?, fallback: String): String {
-        val cleaned = raw.orEmpty().filter { it !in "\\/:*?\"<>|\n\r\t" }.trim().take(48)
+        val cleaned = raw.orEmpty().filter { it !in "\\/:*?\"<>|\n\r\t" && !it.isISOControl() }.trim().trimEnd('.').take(64)
         return cleaned.ifEmpty { fallback }
+    }
+
+    /** 在 cache/shared/ 中准备临时写入文件，写完整后再经 [commitAndShareFile] 原子替换并拉起分享。 */
+    fun prepareSharedTempFile(context: Context, suffix: String = ".part"): File {
+        val dir = File(context.cacheDir, SHARED_DIR).apply { mkdirs() }
+        pruneSharedDir(dir)
+        return File.createTempFile("export_", suffix, dir)
+    }
+
+    /**
+     * 将已完整写完的 [tempFile] 移至独立子目录下的目标文件名，再经现有 FileProvider 唤起系统分享面板。
+     * 每次导出独占子目录，避免连续分享同名文件时 URI 冲突导致先前接收方读串内容，同时保留原始文件名。
+     */
+    fun commitAndShareFile(
+        context: Context,
+        tempFile: File,
+        fileName: String,
+        mime: String,
+        chooserTitle: String = "分享文件",
+    ) {
+        val target = moveToUniqueSharedFile(context, tempFile, fileName)
+        shareFile(context, target, mime, chooserTitle)
+    }
+
+    internal fun moveToUniqueSharedFile(context: Context, tempFile: File, fileName: String): File =
+        moveToUniqueSharedFile(context.cacheDir, tempFile, fileName)
+
+    internal fun moveToUniqueSharedFile(cacheDir: File, tempFile: File, fileName: String): File {
+        val root = File(cacheDir, SHARED_DIR).apply { mkdirs() }
+        pruneSharedDir(root)
+        val batchDir = File(root, "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
+        val target = File(batchDir, fileName)
+        if (!tempFile.renameTo(target)) {
+            tempFile.copyTo(target, overwrite = true)
+            tempFile.delete()
+        }
+        return target
+    }
+
+    private fun pruneSharedDir(dir: File) {
+        val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
+        dir.listFiles()?.forEach { entry ->
+            if (entry.lastModified() < cutoff) {
+                if (entry.isDirectory) entry.deleteRecursively() else entry.delete()
+            }
+        }
     }
 
     private fun sharedFile(context: Context, name: String): File {
         val dir = File(context.cacheDir, SHARED_DIR).apply { mkdirs() }
-        val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
-        dir.listFiles()?.forEach { if (it.lastModified() < cutoff) it.delete() }
+        pruneSharedDir(dir)
         return File(dir, name)
     }
 

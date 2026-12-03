@@ -5,7 +5,12 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.input.pointer.pointerInput
 import com.molagpt.app.core.render.visual.LocalVisualHost
+import com.molagpt.app.core.render.visual.VisualExport
+import com.molagpt.app.core.model.SlidesPresentationSummary
+import com.molagpt.app.core.network.SlidesDownloadProgress
 import com.molagpt.app.feature.webview.HtmlRunner
+import com.molagpt.app.feature.slides.SlidesEditor
+import com.molagpt.app.feature.slides.prepareSlidesEditor
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.BackEventCompat
@@ -85,21 +90,31 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.graphics.graphicsLayer
@@ -168,6 +183,7 @@ fun ChatScreen(
     onOpenImageWorkbench: () -> Unit = {},
     /** 打开 BYOK 当前模型的推理参数编辑页。 */
     onOpenByokModelSettings: (providerId: String, modelId: String) -> Unit = { _, _ -> },
+    onOpenByokProvider: (providerId: String) -> Unit = {},
     drawerOpen: Boolean = false,
     /** 设置「网页以卡片显示」。 */
     htmlAsCard: Boolean = true,
@@ -258,6 +274,77 @@ fun ChatScreen(
     val toolActionScope = rememberCoroutineScope()
     var downloadTicket by remember { mutableStateOf<String?>(null) }
     var downloadError by remember { mutableStateOf<String?>(null) }
+    var slidesId by androidx.compose.runtime.saveable.rememberSaveable(viewModel) { mutableStateOf<String?>(null) }
+    var slidesRowKey by rememberSaveable(viewModel) { mutableStateOf<String?>(null) }
+    var slidesOrigin by remember(viewModel) { mutableStateOf<Rect?>(null) }
+    val slidesCardCoordinates = remember(viewModel) { HashMap<String, LayoutCoordinates>() }
+    var chatCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun slidesCardBounds(rowKey: String): Rect? {
+        val chat = chatCoordinates?.takeIf { it.isAttached } ?: return null
+        val card = slidesCardCoordinates[rowKey]?.takeIf { it.isAttached } ?: return null
+        val bounds = chat.localBoundingBoxOf(card, clipBounds = true)
+        val chatTop = chat.positionInRoot().y
+        val visible = Rect(
+            left = bounds.left,
+            top = maxOf(bounds.top, reader.chromeTop - chatTop),
+            right = bounds.right,
+            bottom = minOf(bounds.bottom, reader.chromeBottom - chatTop),
+        )
+        return visible.takeIf { it.width > 0f && it.height > 0f }
+    }
+
+    suspend fun slidesReturnBounds(): Rect? {
+        val rowKey = slidesRowKey ?: return null
+        val card = slidesCardCoordinates[rowKey]
+        val bounds = slidesCardBounds(rowKey)
+        if (bounds != null && card != null && bounds.height >= card.size.height - 1f) return bounds
+
+        // 流式更新或横竖屏切换可能把原卡片移出视口，先把同一张卡片滚回可见区。
+        val list = reader.listState ?: return bounds
+        val index = reader.rows.indexOfFirst { it.key == rowKey }
+        if (index < 0) return null
+        try {
+            list.scrollToItem(index)
+        } catch (_: CancellationException) {
+            // 其它滚动抢占时仍允许关闭，已经退出页面的协程则正常取消。
+            currentCoroutineContext().ensureActive()
+        }
+        withFrameNanos { }
+        withFrameNanos { }
+        return slidesCardBounds(rowKey)
+    }
+
+    val slidesSummaries by viewModel.slidesSummaries.collectAsStateWithLifecycle()
+    val officialSlidesIdentityValid by viewModel.officialSlidesIdentityValid.collectAsStateWithLifecycle()
+    val liveSlidesRevisions by viewModel.liveSlidesRevisions.collectAsStateWithLifecycle()
+    val slidesRunFailure by viewModel.slidesRunFailure.collectAsStateWithLifecycle()
+    val slidesAllowed = state.providerKind == ProviderKind.MOLAGPT && officialSlidesIdentityValid
+
+    var pendingSlidesSaveTarget by remember { mutableStateOf<CompletableDeferred<Uri?>?>(null) }
+    var editorExportChoice by remember {
+        mutableStateOf<Pair<SlidesExportRequest, CompletableDeferred<SlidesExportAction?>>?>(null)
+    }
+    var activeSlidesExport by remember { mutableStateOf<ActiveSlidesExport?>(null) }
+
+    LaunchedEffect(slidesAllowed) {
+        if (!slidesAllowed) {
+            slidesId = null
+            slidesRowKey = null
+            slidesOrigin = null
+            editorExportChoice?.second?.complete(null)
+            editorExportChoice = null
+            pendingSlidesSaveTarget?.cancel()
+            pendingSlidesSaveTarget = null
+        }
+    }
+    DisposableEffect(viewModel) {
+        onDispose {
+            editorExportChoice?.second?.complete(null)
+            pendingSlidesSaveTarget?.cancel()
+        }
+    }
+
     val saveToolFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val ticket = downloadTicket
         downloadTicket = null
@@ -267,14 +354,99 @@ fun ChatScreen(
             catch (error: Exception) { downloadError = error.message ?: "文件保存失败" }
         }
     }
-    val toolActions = remember(viewModel, saveToolFile) {
-        ServerToolActions(viewModel::retryServerTool) { ticket, filename ->
-            downloadTicket = ticket
-            saveToolFile.launch(filename.ifBlank { "download" })
+    val saveSlidesPptx = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(PPTX_MIME)) { uri ->
+        pendingSlidesSaveTarget?.complete(uri)
+    }
+
+    suspend fun runSlidesExport(
+        id: String,
+        title: String?,
+        revision: Int?,
+        action: SlidesExportAction,
+        fromEditor: Boolean,
+    ) {
+        check(activeSlidesExport == null) { "正在导出另一份演示文稿" }
+        val displayTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: "演示文稿"
+        val fileName = "${VisualExport.safeName(displayTitle, "演示文稿")}.pptx"
+        try {
+            when (action) {
+                SlidesExportAction.SHARE -> {
+                    activeSlidesExport = ActiveSlidesExport(id, displayTitle, SlidesDownloadProgress.Preparing, fromEditor)
+                    viewModel.shareSlidesPptx(id, displayTitle, revision) { progress ->
+                        activeSlidesExport = ActiveSlidesExport(id, displayTitle, progress, fromEditor)
+                    }
+                }
+                SlidesExportAction.SAVE -> {
+                    val target = CompletableDeferred<Uri?>()
+                    pendingSlidesSaveTarget = target
+                    val uri = try {
+                        saveSlidesPptx.launch(fileName)
+                        target.await()
+                    } finally {
+                        pendingSlidesSaveTarget = null
+                    } ?: return
+                    activeSlidesExport = ActiveSlidesExport(id, displayTitle, SlidesDownloadProgress.Preparing, fromEditor)
+                    viewModel.downloadSlides(id, revision, uri) { progress ->
+                        activeSlidesExport = ActiveSlidesExport(id, displayTitle, progress, fromEditor)
+                    }
+                    Toast.makeText(context, "已保存 $fileName", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } finally {
+            activeSlidesExport = null
+        }
+    }
+
+    val toolActions = remember(viewModel, saveToolFile, slidesAllowed) {
+        ServerToolActions(
+            retry = viewModel::retryServerTool,
+            download = { ticket, filename ->
+                downloadTicket = ticket
+                saveToolFile.launch(filename.ifBlank { "download" })
+            },
+            prepareSlides = { prepareSlidesEditor(context) },
+            slidesCardCoordinates = slidesCardCoordinates,
+            openSlides = if (slidesAllowed) ({ id, rowKey ->
+                slidesRowKey = rowKey
+                slidesOrigin = slidesCardBounds(rowKey)
+                textToolbar.hide()
+                focusManager.clearFocus()
+                keyboard?.hide()
+                slidesId = id
+            }) else null,
+            shareSlides = if (slidesAllowed) ({ id, title, revision ->
+                toolActionScope.launch {
+                    try {
+                        runSlidesExport(id, title, revision, SlidesExportAction.SHARE, fromEditor = false)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        downloadError = error.message ?: "演示文稿导出失败"
+                    }
+                }
+            }) else null,
+            saveSlides = if (slidesAllowed) ({ id, title, revision ->
+                toolActionScope.launch {
+                    try {
+                        runSlidesExport(id, title, revision, SlidesExportAction.SAVE, fromEditor = false)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        downloadError = error.message ?: "演示文稿保存失败"
+                    }
+                }
+            }) else null,
+        )
+    }
+    SideEffect {
+        toolActions.slidesSummaries = slidesSummaries
+        toolActions.exportingSlidesId = activeSlidesExport?.takeIf { !it.fromEditor }?.id
+        toolActions.exportProgressLabel = activeSlidesExport?.takeIf { !it.fromEditor }?.let {
+            formatSlidesDownloadProgress(it.progress)
         }
     }
     downloadError?.let { error ->
-        AlertDialog(onDismissRequest = { downloadError = null }, title = { Text("文件保存失败") },
+        AlertDialog(onDismissRequest = { downloadError = null }, title = { Text("文件导出失败") },
             text = { Text(error) }, confirmButton = { TextButton(onClick = { downloadError = null }) { Text("确定") } })
     }
     val startNewChat = {
@@ -320,7 +492,7 @@ fun ChatScreen(
         }
     }
 
-    BackHandler(enabled = !drawerOpen && (imeVisible || modelMenuOpen || isActiveConversation)) {
+    BackHandler(enabled = !drawerOpen && slidesId == null && (imeVisible || modelMenuOpen || isActiveConversation)) {
         if (modelMenuOpen) {
             modelMenuOpen = false
         } else if (imeVisible) {
@@ -391,7 +563,7 @@ fun ChatScreen(
     val currentOnOpenDrawer by rememberUpdatedState(onOpenDrawer)
     val systemGestureInsets = WindowInsets.systemGestures
     val layoutDirection = LocalLayoutDirection.current
-    val drawerSwipeEnabled = !drawerOpen && !visualOverlayVisible && !reader.visible
+    val drawerSwipeEnabled = !drawerOpen && !visualOverlayVisible && !reader.visible && slidesId == null
     val drawerSwipeModifier = Modifier.pointerInput(drawerSwipeEnabled, density, layoutDirection) {
         if (!drawerSwipeEnabled) return@pointerInput
         val minimumDeadZone = 32.dp.toPx()
@@ -427,10 +599,10 @@ fun ChatScreen(
     // 图片预览宿主包在最外层（Scaffold 外），全屏 overlay 才能盖住顶栏和输入框。
     ImagePreviewHost(modifier = modifier.fillMaxSize()) {
         CompositionLocalProvider(LocalVisualHost provides visualHost, LocalSubagentLinks provides subagentLinks, LocalServerToolActions provides toolActions) {
-            Box(modifier = Modifier.fillMaxSize()) {
+            Box(modifier = Modifier.fillMaxSize().onGloballyPositioned { chatCoordinates = it }) {
                 MolaScaffold(
                     modifier = Modifier.fillMaxSize().then(drawerSwipeModifier).then(
-                        if (visualOverlayVisible || reader.visible) Modifier.clearAndSetSemantics { } else Modifier,
+                        if (visualOverlayVisible || reader.visible || slidesId != null) Modifier.clearAndSetSemantics { } else Modifier,
                     ),
                     contentWindowInsets = WindowInsets.systemBars.only(
                         WindowInsetsSides.Top + WindowInsetsSides.Horizontal,
@@ -528,6 +700,10 @@ fun ChatScreen(
                             onRefreshModels = {
                                 if (state.isMolaModelConfigLoaded) viewModel.refreshModels()
                                 else viewModel.ensureMolaModelsLoaded()
+                            },
+                            onOpenProvider = { providerId ->
+                                modelMenuOpen = false
+                                onOpenByokProvider(providerId)
                             },
                         )
                     }
@@ -793,6 +969,8 @@ fun ChatScreen(
                     canEditAssistant = !state.isStreaming && !viewModel.isSubmitting &&
                         state.providerKind == ProviderKind.BYOK,
                     canRegenerate = state.inputEnabled && !viewModel.isSubmitting,
+                    allowSlidesCards = slidesAllowed,
+                    pauseAutoFollow = slidesId != null,
                     onNavVersion = viewModel::navVersion,
                     onNavEditSnapshot = viewModel::navEditSnapshot,
                     compactions = state.compactions,
@@ -898,6 +1076,58 @@ fun ChatScreen(
                 }
                 if (subagentPanelOpen) ServerSubagentSheet(serverAgents, subagentBatch) { subagentPanelOpen = false }
                 AssistantReaderOverlay(reader)
+                val openSlidesId = slidesId?.takeIf { slidesAllowed }
+                val slidesAccount = if (openSlidesId != null) viewModel.slidesAccount() else null
+                if (openSlidesId != null && slidesAccount != null) {
+                    val dismissSlides = {
+                        slidesId = null
+                        slidesRowKey = null
+                        slidesOrigin = null
+                    }
+                    SlidesEditor(
+                        presentationId = openSlidesId,
+                        api = viewModel.slidesApi,
+                        account = slidesAccount,
+                        currentAccount = viewModel::slidesAccount,
+                        remoteRevisionHint = liveSlidesRevisions[openSlidesId],
+                        runFailure = slidesRunFailure,
+                        onExport = { title, revision ->
+                            val decision = CompletableDeferred<SlidesExportAction?>()
+                            val request = SlidesExportRequest(title, revision)
+                            editorExportChoice = request to decision
+                            val action = try {
+                                decision.await()
+                            } finally {
+                                if (editorExportChoice?.second === decision) editorExportChoice = null
+                            } ?: return@SlidesEditor
+                            runSlidesExport(
+                                id = openSlidesId,
+                                title = title,
+                                revision = revision,
+                                action = action,
+                                fromEditor = true,
+                            )
+                        },
+                        onStartAiEdit = { convId, text -> viewModel.startDirectSlidesPrompt(convId, text) },
+                        onQueryStreamRuns = { payload -> viewModel.querySlidesStreamRuns(payload) },
+                        onSummary = viewModel::publishSlidesSummary,
+                        onOpenConversation = dismissSlides,
+                        onDismiss = dismissSlides,
+                        cardOrigin = slidesOrigin,
+                        resolveReturnCard = ::slidesReturnBounds,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                editorExportChoice?.let { (req, decision) ->
+                    SlidesExportActionSheet(
+                        title = req.title?.trim()?.takeIf { it.isNotEmpty() } ?: "演示文稿",
+                        onPick = { action -> decision.complete(action) },
+                        onDismiss = { decision.complete(null) },
+                    )
+                }
+                activeSlidesExport?.takeIf { it.fromEditor }?.let { export ->
+                    SlidesExportProgressDialog(export = export)
+                }
             } // outer Box
         } // CompositionLocalProvider
     } // ImagePreviewHost
@@ -1073,6 +1303,8 @@ fun ModelMenuContent(
     onPickDesktopModel: (DesktopRunTarget, RemoteModelGroup, RemoteModelChoice) -> Unit,
     onPickModel: (ProviderModel) -> Unit,
     onRefreshModels: () -> Unit,
+    /** 点 BYOK 提供商标题，进入该提供商的管理页。 */
+    onOpenProvider: (providerId: String) -> Unit = {},
     /** 本机模型是否标出当前选中项；在电脑对话里打开时不标。 */
     showSelection: Boolean = true,
     isDesktopModelSelected: (machineId: String, providerId: String, modelId: String) -> Boolean = { _, _, _ -> false },
@@ -1120,7 +1352,10 @@ fun ModelMenuContent(
         } else {
             state.modelGroups.forEachIndexed { index, group ->
                 if (index > 0) HorizontalDivider()
-                ModelMenuHeader(group.title)
+                ModelMenuHeader(
+                    group.title,
+                    onClick = group.providerId?.let { id -> { onOpenProvider(id) } },
+                )
                 group.models.forEach { model ->
                     val selected = showSelection && state.selectedModel?.let {
                         it.id == model.id && it.providerId == model.providerId

@@ -30,11 +30,18 @@ data class ByokProvider(
     val isOfficialOpenAiResponses: Boolean
         get() = type == ByokProviderType.OPENAI_RESPONSE && HostUrl.isOfficialOpenAiResponses(baseUrl, chatPath)
 
+    val isMistralChatCompletions: Boolean
+        get() = type == ByokProviderType.OPENAI_COMPAT && HostUrl.isMistralChatCompletions(baseUrl, chatPath)
+
     val host: String?
         get() = HostUrl.parseHttpHost(baseUrl)
 
     val isOpenRouter: Boolean
         get() = HostUrl.matchesDomain(host, "openrouter.ai")
+
+    /** 用 MolaGPT 账号接入的服务：地址和密钥由账号提供，详情页显示账号而不是地址与密钥。 */
+    val isMolaGptApi: Boolean
+        get() = type == ByokProviderType.OPENAI_COMPAT && purpose == ByokPurpose.CHAT && host == "chatgpt.wljay.cn"
 
     val usesNativeGemini: Boolean
         get() = type == ByokProviderType.GEMINI || host == "generativelanguage.googleapis.com"
@@ -74,16 +81,25 @@ data class ByokProvider(
             }
         } ?: return null
         if (config.kind == ThinkingParamKind.NONE) return config
-        val levels = ThinkingKinds.resolveEffortLevels(config, baseUrl)
-        return config.copy(
+        // Old OpenRouter entries can have supported_parameters but no mandatory flag.
+        val resolved = if (isOpenRouter && modelId.equals("openai/gpt-5", ignoreCase = true) &&
+            !config.alwaysOn && !config.manualOverride && !config.explicitNone
+        ) {
+            val catalogLevels = ModelCapabilityCatalog.find(modelId)?.nativeEfforts.orEmpty()
+            config.copy(alwaysOn = true, effortLevels = catalogLevels.ifEmpty { config.effortLevels })
+        } else config
+        val levels = ThinkingKinds.resolveEffortLevels(resolved, baseUrl)
+        return resolved.copy(
             effortLevels = levels,
-            defaultEffort = ThinkingKinds.resolveDefaultEffort(config, baseUrl),
+            defaultEffort = ThinkingKinds.resolveDefaultEffort(resolved, baseUrl),
         )
     }
 
     /** 模型编辑页「自动识别」统一入口：优先原生已知型号与方言，未知模型仍给出可编辑兜底。 */
     fun detectThinkingConfig(modelId: String): ThinkingConfig {
-        val detected = knownNativeThinkingConfig(modelId)
+        val detected = models.firstOrNull { it.id == modelId }?.thinkingConfig
+            ?.takeIf { !it.manualOverride && it.detectSource == ThinkingDetectSource.CAPABILITY }
+            ?: knownNativeThinkingConfig(modelId)
             ?: ThinkingKinds.NONE_CONFIG.takeIf { ModelCapabilityCatalog.find(modelId)?.reasoning == false }
             ?: ThinkingKinds.configFor(
                 ThinkingKinds.inferFromModelId(modelId).takeIf { it != ThinkingParamKind.NONE }
@@ -151,6 +167,9 @@ enum class ByokImageFormat {
 }
 
 object ByokProviderPresets {
+    /** 账户开通 API 时才出现在预设列表里；密钥与模型由账户接口填入。 */
+    val molagptApi: ByokProvider = preset("molagpt-api", "MolaGPT API", "https://chatgpt.wljay.cn/", "v1/chat/completions", "v1/models")
+
     val defaults: List<ByokProvider> = listOf(
         // —— OpenAI 格式 API（兼容 + Response）——
         preset("openrouter", "OpenRouter", "https://openrouter.ai/api/", "v1/chat/completions", "v1/models"),

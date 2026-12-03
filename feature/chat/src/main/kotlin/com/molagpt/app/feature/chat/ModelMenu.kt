@@ -27,9 +27,9 @@ import androidx.compose.ui.unit.dp
 import com.molagpt.app.core.model.RemoteModelChoice
 import com.molagpt.app.core.model.RemoteModelGroup
 
-/** 模型下拉菜单的分组标题（不可点）。 */
+/** 模型下拉菜单的分组标题。传入 [onClick] 时可点（如进入提供商管理页），否则不可点。 */
 @Composable
-fun ModelMenuHeader(title: String) {
+fun ModelMenuHeader(title: String, onClick: (() -> Unit)? = null) {
     DropdownMenuItem(
         text = {
             Text(
@@ -38,8 +38,23 @@ fun ModelMenuHeader(title: String) {
                 color = MaterialTheme.colorScheme.primary,
             )
         },
-        onClick = {},
-        enabled = false,
+        trailingIcon = if (onClick != null) {
+            {
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "管理",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        } else {
+            null
+        },
+        onClick = onClick ?: {},
+        enabled = onClick != null,
+        colors = MenuDefaults.itemColors(
+            disabledTextColor = MaterialTheme.colorScheme.primary,
+        ),
     )
 }
 

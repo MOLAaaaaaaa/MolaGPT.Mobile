@@ -125,8 +125,13 @@ fun ByokProviderDetailScreen(
     /** 非空时进入页面即打开该模型的编辑弹层（推理参数设置深链）。 */
     initialEditModelId: String? = null,
     showPurpose: Boolean = true,
+    /** MolaGPT 账号接入的服务：非支持者去支持页，「管理 API」打开网页控制台。 */
+    onOpenSupport: () -> Unit = {},
+    onOpenApiKeys: () -> Unit = {},
 ) {
     val providers by viewModel.byokProviderList.collectAsStateWithLifecycle()
+    val account by viewModel.status.collectAsStateWithLifecycle()
+    val molaConnecting by viewModel.molaApiConnecting.collectAsStateWithLifecycle()
     val status by viewModel.byokStatus.collectAsStateWithLifecycle()
     val provider = providers.firstOrNull { it.id == providerId }
     val snackbar = remember { SnackbarHostState() }
@@ -248,7 +253,18 @@ fun ByokProviderDetailScreen(
                     .navigationBarsPadding(),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                if (tab == 0) {
+                if (tab == 0 && provider.isMolaGptApi) {
+                    MolaAccountConfig(
+                        provider = provider,
+                        account = account,
+                        connecting = molaConnecting == provider.id,
+                        onConnect = { viewModel.connectMolaApi(provider.id) },
+                        onOpenSupport = onOpenSupport,
+                        onOpenApiKeys = onOpenApiKeys,
+                        onSave = viewModel::saveByokProvider,
+                        onDelete = { showDeleteDialog = true },
+                    )
+                } else if (tab == 0) {
                     ConfigSection(
                         provider = provider,
                         showPurpose = showPurpose,
@@ -409,6 +425,94 @@ fun ByokProviderDetailScreen(
                 fetchResult = null
             },
         )
+    }
+}
+
+/**
+ * 用 MolaGPT 账号接入的服务：账号提供地址和密钥，这里只显示账号与连接状态（与桌面端「MolaGPT 账号」一致）。
+ * 不放退出或切换账号——MolaGPT 账号是整个应用的登录。
+ */
+@Composable
+private fun MolaAccountConfig(
+    provider: ByokProvider,
+    account: com.molagpt.app.core.model.AccountStatus?,
+    connecting: Boolean,
+    onConnect: () -> Unit,
+    onOpenSupport: () -> Unit,
+    onOpenApiKeys: () -> Unit,
+    onSave: (ByokProvider) -> Unit,
+    onDelete: () -> Unit,
+) {
+    var name by remember(provider.id) { mutableStateOf(provider.name) }
+    val key = provider.apiKey.orEmpty()
+    val signedIn = account?.loggedIn == true
+    val state = account?.apiAccessState
+    val user = account?.username ?: "MolaGPT 账号"
+    val tier = account?.membership?.takeIf { it.isMember }?.tierLabel
+        ?: if (account?.isDonor == true) "支持者" else "普通账户"
+
+    var primary: Pair<String, () -> Unit>? = null
+    var reconnect = false
+    val (title, detail) = when {
+        connecting -> "正在连接…" to "正在从账号取回 API 密钥和可用模型。"
+        !signedIn -> "未登录" to "登录 MolaGPT 账号后，可以用账户额度接入 API。"
+        state == "ineligible" -> {
+            primary = "了解支持方案" to onOpenSupport
+            "$user · $tier" to "API 目前向支持者开放。成为支持者后，可以用账户额度在这里和其他应用里调用模型。"
+        }
+        state == "restricted" -> "$user · API 受限" to "账户当前存在使用限制，暂时无法接入 API。"
+        key.startsWith("mola-sk-") -> {
+            reconnect = true
+            "已连接 · $user" to "密钥 ${key.take(12)}… · ${provider.models.size} 个模型"
+        }
+        state == "enabled" -> {
+            primary = "连接" to onConnect
+            "$user · $tier" to "使用账户额度调用 MolaGPT API 的模型，密钥由账号自动生成。"
+        }
+        else -> user to "正在读取账号的 API 权限…"
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        OutlinedTextField(
+            value = name, onValueChange = { name = it },
+            label = { Text("显示名称") }, singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text("MolaGPT 账号", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.30f),
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val action = primary
+                if (connecting || action != null || reconnect) {
+                    Row(modifier = Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        when {
+                            connecting -> Button(onClick = {}, enabled = false) { Text("连接中…") }
+                            action != null -> Button(onClick = action.second) { Text(action.first) }
+                            else -> OutlinedButton(onClick = onConnect) { Text("重新获取") }
+                        }
+                    }
+                }
+            }
+        }
+        if (signedIn && state != "ineligible") {
+            TextButton(onClick = onOpenApiKeys) { Text("管理 API") }
+        }
+        Button(
+            onClick = { onSave(provider.copy(name = name.trim().ifBlank { "MolaGPT API" })) },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("保存") }
+        OutlinedButton(
+            onClick = onDelete,
+            modifier = Modifier.fillMaxWidth(),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+        ) {
+            Text("删除此服务", color = MaterialTheme.colorScheme.error)
+        }
     }
 }
 
@@ -1053,8 +1157,16 @@ private fun ModelEditSheet(
             }
         )
 
+    var detectedThinking by remember { mutableStateOf(draft.detectedThinking) }
+
+    fun markThinkingOverride() {
+        manualOverride = true
+        detectSource = ThinkingDetectSource.OVERRIDE
+    }
+
     fun applyAutoDetect() {
         val auto = provider.detectThinkingConfig(modelId.trim())
+        detectedThinking = auto
         thinkingKind = auto.kind
         alwaysOn = auto.alwaysOn
         detectSource = auto.detectSource
@@ -1332,10 +1444,14 @@ private fun ModelEditSheet(
                                     isDefault = level == defaultEffort,
                                     budgetTokens = if (isBudget) ThinkingKinds.budgetFor(thinkingKind, level) else null,
                                     removable = effortLevels.size > 1,
-                                    onSetDefault = { defaultEffort = level },
+                                    onSetDefault = {
+                                        defaultEffort = level
+                                        markThinkingOverride()
+                                    },
                                     onRemove = {
                                         val next = effortLevels.filter { it != level }
                                         effortLevels = next
+                                        markThinkingOverride()
                                         if (defaultEffort !in next) defaultEffort = next.firstOrNull().orEmpty()
                                     },
                                 )
@@ -1367,6 +1483,7 @@ private fun ModelEditSheet(
                                         )
                                         if (next != effortLevels) {
                                             effortLevels = next
+                                            markThinkingOverride()
                                             if (defaultEffort !in next) {
                                                 defaultEffort = next.firstOrNull().orEmpty()
                                             }
@@ -1491,6 +1608,7 @@ private fun ModelEditSheet(
                                 detectSource = detectSource,
                                 manualOverride = manualOverride,
                                 offIneffective = offIneffective,
+                                detectedThinking = detectedThinking,
                                 tools = tools,
                                 customBody = customBody,
                                 contextWindow = contextWindowText.toIntOrNull()?.takeIf { it > 0 },
@@ -2102,6 +2220,7 @@ private data class ModelDraft(
     val manualOverride: Boolean = false,
     /** 对话里观测到「关了推理仍在思考」。保留在草稿里，编辑其它字段时不会顺手抹掉这个结论。 */
     val offIneffective: Boolean = false,
+    val detectedThinking: ThinkingConfig? = null,
     val tools: Boolean = true,
     val customBody: List<CustomBodyParam> = emptyList(),
     val pricing: com.molagpt.app.core.model.ModelPricing? = null,
@@ -2112,7 +2231,8 @@ private data class ModelDraft(
         val resolvedThinkingConfig = when {
             isImage -> null
             thinking -> {
-                val base = ThinkingConfig(
+                val base = (detectedThinking?.takeIf { it.kind == thinkingKind }
+                    ?: ThinkingConfig()).copy(
                     kind = thinkingKind,
                     effortLevels = ThinkingKinds.normalizeEffortLevels(effortLevels),
                     defaultEffort = defaultEffort,
@@ -2132,6 +2252,7 @@ private data class ModelDraft(
                     detectSource = ThinkingDetectSource.OVERRIDE,
                     manualOverride = true,
                 )
+            detectedThinking?.kind == ThinkingParamKind.NONE -> detectedThinking
             else -> null
         }
         return ProviderModel(
@@ -2175,6 +2296,7 @@ private data class ModelDraft(
                 detectSource = tcfg?.detectSource,
                 manualOverride = tcfg?.manualOverride == true,
                 offIneffective = tcfg?.offIneffective == true,
+                detectedThinking = tcfg,
                 tools = model.supportsToolCalling,
                 customBody = model.customBody,
                 pricing = model.pricing,

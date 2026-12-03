@@ -339,6 +339,9 @@ fun MolaNavHost(
                     val target = "${Routes.BYOK_PROVIDER_DETAIL}/$providerId?editModel=$encodedModel"
                     navController.navigate(target) { launchSingleTop = true }
                 },
+                onOpenByokProvider = { providerId ->
+                    navController.navigate("${Routes.BYOK_PROVIDER_DETAIL}/$providerId") { launchSingleTop = true }
+                },
                 onOpenAgentControl = openDesktops,
                 desktopChatRequests = desktopChatRequests,
                 onOpenImageWorkbench = {
@@ -666,11 +669,22 @@ fun MolaNavHost(
         ) { backStackEntry ->
             val vm: SettingsViewModel = viewModel(factory = ViewModelFactories.settings(container))
             val editModel = backStackEntry.arguments?.getString("editModel").orEmpty()
+            val apiKeysContext = androidx.compose.ui.platform.LocalContext.current
             ByokProviderDetailScreen(
                 providerId = backStackEntry.arguments?.getString("id").orEmpty(),
                 viewModel = vm,
                 initialEditModelId = editModel.ifBlank { null },
                 showPurpose = backStackEntry.arguments?.getBoolean("imageOnly") != true,
+                onOpenSupport = openSupport,
+                onOpenApiKeys = {
+                    navScope.launch {
+                        openApiKeys(container, apiKeysContext) {
+                            if (navController.currentDestination?.route != Routes.REAUTHENTICATE) {
+                                navController.navigate(Routes.REAUTHENTICATE) { launchSingleTop = true }
+                            }
+                        }
+                    }
+                },
                 onBack = {
                     if (!navController.popBackStack()) {
                         navController.navigate(Routes.BYOK_PROVIDERS) { launchSingleTop = true }
@@ -1005,6 +1019,7 @@ private fun ChatHost(
     onOpenSettings: () -> Unit,
     onOpenAccountUsage: () -> Unit,
     onOpenByokModelSettings: (providerId: String, modelId: String) -> Unit,
+    onOpenByokProvider: (providerId: String) -> Unit,
     onOpenAgentControl: () -> Unit,
     /** 从主页以外（「电脑」页、通知）要打开的电脑对话，消费后清空。 */
     desktopChatRequests: MutableStateFlow<DesktopChatTarget?>,
@@ -1423,6 +1438,10 @@ private fun ChatHost(
                                     close()
                                     newChatWithModel(model.id, model.providerId, model.providerKind, null)
                                 },
+                                onOpenProvider = { providerId ->
+                                    close()
+                                    onOpenByokProvider(providerId)
+                                },
                                 onAuthExpired = {
                                     close()
                                     onAuthExpired()
@@ -1466,6 +1485,7 @@ private fun ChatHost(
                     onOpenDrawer = { drawerOpen = true },
                     onOpenSettings = onOpenSettings,
                     onOpenByokModelSettings = onOpenByokModelSettings,
+                    onOpenByokProvider = onOpenByokProvider,
                     onOpenPersonaManagement = onOpenPersonaManagement,
                     onOpenByokMemory = onOpenByokMemory,
                     onAuthExpired = onAuthExpired,
@@ -1661,6 +1681,7 @@ private fun DesktopDraftModelMenu(
     onPickOtherDesktop: (target: DesktopRunTarget, providerId: String, modelId: String) -> Unit,
     onBackToPhone: (sessionId: String) -> Unit,
     onNewChatWithModel: (ProviderModel) -> Unit,
+    onOpenProvider: (providerId: String) -> Unit,
     onAuthExpired: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -1717,6 +1738,7 @@ private fun DesktopDraftModelMenu(
         onRefreshModels = {
             if (localState.isMolaModelConfigLoaded) localVm.refreshModels() else localVm.ensureMolaModelsLoaded()
         },
+        onOpenProvider = onOpenProvider,
         showSelection = false,
         isDesktopModelSelected = { machineId, providerId, modelId ->
             machineId == shownDesktop.machineId &&
