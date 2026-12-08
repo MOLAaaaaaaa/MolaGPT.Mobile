@@ -99,6 +99,8 @@ internal class SlidesEditorModel(
     val ai = SlidesAiTracker(this)
 
     val editable: Boolean get() = !closed && !savingBeforeClose && doc.loaded && doc.canEdit && !doc.locked && accountValid()
+    var aiConversationId: String? = null
+    val canStartAi: Boolean get() = aiConversationId != null && aiConversationId == doc.conversation && !doc.conversationDeleted
     val hasClipboard get() = copied.isNotEmpty()
 
     init {
@@ -171,11 +173,13 @@ internal class SlidesEditorModel(
         canRedo = redoStack.isNotEmpty()
     }
 
-    private fun onReplaced(changed: Set<String>, merged: Boolean) {
-        undoStack.clear(); redoStack.clear(); mergeKey = null
-        syncUndo()
+    private fun onReplaced(changed: Set<String>, merged: Boolean, saveReconciled: Boolean) {
+        if (!saveReconciled) {
+            undoStack.clear(); redoStack.clear(); mergeKey = null
+            syncUndo()
+        }
         index = index.coerceIn(0, max(0, pages.size - 1))
-        if (ai.running || merged) {
+        if (!saveReconciled && (ai.running || merged)) {
             updated = updated + changed
             val first = pages.indexOfFirst { it.id in changed }
             if (ai.running && first >= 0) index = first
@@ -512,7 +516,16 @@ internal class SlidesEditorModel(
         textCommit = null
         canvas.frozen = view
         try {
-            textEditor.start(deck, slide, elementId, view)
+            val editingDeck = deck
+            painter.prepareTextEdit(editingDeck, slide, doc.revision)
+            val layout = layoutOf(editingDeck)
+            val pageJson = slide.toString()
+            val background = if (core.usesExtendedLayout(layout, pageJson)) core.svg(layout, pageJson, elementId) else null
+            if (textEdit !== session) {
+                session.started.complete(false)
+                return@launch
+            }
+            textEditor.start(editingDeck, slide, elementId, view, background)
             if (textEdit === session) session.shown = true
             session.started.complete(true)
         } catch (error: Exception) {

@@ -25,8 +25,8 @@ import kotlinx.serialization.json.longOrNull
  * - 游客：`user.{logged_in:false,type:guest,credits}`（无 usage/limits）+ `model_status{mid:{...}}`。
  *
  * **两套口径**：后端启用点数（`user.credits.enabled`）后，逐模型的 `daily_limit` 全是 -1、
- * `remaining` 干脆不再下发，真正的预算是账号级共享的 [CreditsInfo]（按滚动窗口结算，
- * 见 `window_days` / `recovers_at` / `by_model_tokens`）；此时按 [CreditsInfo] 渲染。
+ * `remaining` 干脆不再下发，真正的预算是账号级共享的 [CreditsInfo]，
+ * 结算方式见 `quota_reset_mode` 和 `window_days`。
  * 后端关掉点数则 `credits` 为 null，回落到下面的逐模型口径：
  * 注册用户 used 取 `user.usage[mid]`（权威，缺省 0）、分母取配置 `daily_limit`；游客 used 取
  * `daily_limit - remaining`。model_status 的 `remaining` 是 anti-abuse 限流后的瞬时额度，
@@ -153,11 +153,11 @@ private fun JsonObject.toCreditsInfo(): CreditsInfo? {
         allowance = this["allowance"]?.prim()?.doubleOrNull ?: 0.0,
         remaining = this["remaining"]?.prim()?.doubleOrNull ?: 0.0,
         baseTokensPerCredit = this["base_tokens_per_credit"]?.prim()?.intOrNull ?: 0,
-        // 下面三个是滚动窗口引入的。旧版 status.php 不下发，缺省值正好等于
-        // 那些版本真实的「每日 0 点清零」行为。
+        // 旧版 status.php 未提供窗口天数时，按每日额度显示。
         windowDays = this["window_days"]?.prim()?.intOrNull?.coerceAtLeast(1) ?: 1,
         recoversAt = this["recovers_at"]?.prim()?.contentOrNull,
         nextRefreshAt = this["next_refresh_at"]?.prim()?.longOrNull,
+        resetMode = this["quota_reset_mode"]?.prim()?.contentOrNull,
         byModelTokens = (this["by_model_tokens"] as? JsonObject)?.mapNotNull { (mid, v) ->
             v.prim()?.intOrNull?.let { mid to it }
         }?.toMap(),

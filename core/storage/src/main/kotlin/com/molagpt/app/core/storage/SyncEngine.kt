@@ -7,8 +7,11 @@ import com.molagpt.app.core.model.Ids
 import com.molagpt.app.core.network.CloudConversationDetail
 import com.molagpt.app.core.network.ConversationSyncApi
 import com.molagpt.app.core.storage.entity.ConversationEntity
+import com.molagpt.app.core.storage.entity.MessageEntity
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -46,12 +49,25 @@ class SyncEngine(
     private val streamTasks = database.streamTaskDao()
     private val mutex = Mutex()
     private val pushDebounce = ConcurrentHashMap<String, Job>()
+    private var lastSync: Pair<HistoryIdentity, TimeSource.Monotonic.ValueTimeMark>? = null
+
+    suspend fun syncIfStale(expected: HistoryIdentity = identity.value): Boolean =
+        sync(expected, foreground = true)
 
     suspend fun syncNow(expected: HistoryIdentity = identity.value): Boolean =
+        sync(expected, foreground = false)
+
+    private suspend fun sync(expected: HistoryIdentity, foreground: Boolean): Boolean =
         whileCurrent(expected, false) { session ->
             mutex.withLock {
                 checkCurrent(expected)
-                if (settingsStore.cloudSyncEnabled()) doSync(session) else false
+                if (!settingsStore.cloudSyncEnabled()) return@withLock false
+                val previous = lastSync
+                if (foreground && previous?.first == expected && previous.second.elapsedNow() < 15.seconds)
+                    return@withLock true
+                val synced = doSync(session)
+                if (synced) lastSync = expected to TimeSource.Monotonic.markNow()
+                synced
             }
         }
 
@@ -111,20 +127,290 @@ class SyncEngine(
 
     enum class HistoryLoad { CURRENT, UPDATED, UNAVAILABLE, CONFLICT }
 
+    enum class PushStatus { OK, UNCHANGED_SAME_BODY, DELETED, CONFLICT, SKIPPED, FAILED }
+
+    data class PushOutcome(val status: PushStatus, val contentRev: String? = null) {
+        val confirmed: Boolean
+            get() = status == PushStatus.OK || status == PushStatus.UNCHANGED_SAME_BODY || status == PushStatus.DELETED
+    }
+
+    /** 已有本地历史时，只更新对应终态 Run。空会话可以导入云端历史。 */
+    suspend fun refreshConversationRun(
+        sessionId: String,
+        runId: String,
+        expected: HistoryIdentity = identity.value,
+    ): Boolean = whileCurrent(expected, false) { session ->
+        if (!settingsStore.cloudSyncEnabled()) return@whileCurrent false
+        val before = transaction(expected) { conversations.officialById(sessionId) }
+        val detail = fetch(session, sessionId)?.let { parseDetail(sessionId, it) }
+            ?: return@whileCurrent false
+        val imported = SyncMapper.jsonToMessages(sessionId, detail.messages)
+        val incoming = imported.lastOrNull { SyncMapper.parseStreamRunId(it.metadataJson) == runId }
+            ?: return@whileCurrent false
+        if (!isTerminalRun(SyncMapper.parseStreamRunStatus(incoming.metadataJson))) return@whileCurrent false
+        val fingerprint = fingerprint(detail.messages)
+        transaction(expected) {
+            val current = conversations.officialById(sessionId)
+            if (current != before || current?.deletedAt != null) return@transaction false
+            val local = messages.getAllBySession(sessionId, true)
+            if (local.isNotEmpty()) {
+                val existing = local.lastOrNull { SyncMapper.parseStreamRunId(it.metadataJson) == runId }
+                    ?: return@transaction false
+                updateRunMessage(existing, incoming)
+                val revision = detail.meta.contentRev
+                if (current != null && revision != null && detail.messages ==
+                    JsonArray(messages.getAllBySession(sessionId, true).map(SyncMapper::messageToJson))
+                ) {
+                    conversations.update(current.copy(
+                        syncChanges = current.syncChanges and CloudChange.BODY.inv(),
+                        bodyVersion = detail.meta.version,
+                        remoteVersion = detail.meta.version,
+                        bodyFingerprint = fingerprint,
+                        contentRev = revision,
+                        remoteContentRev = revision,
+                    ))
+                }
+                return@transaction true
+            }
+            if (current?.hasBodyChanges == true) return@transaction false
+            if (current == null) {
+                conversations.insert(
+                    ConversationEntity(
+                        sessionId = sessionId,
+                        title = detail.meta.title,
+                        model = detail.meta.model,
+                        createdAt = detail.meta.createdAt,
+                        updatedAt = detail.meta.version,
+                        pinned = detail.meta.pinned ?: false,
+                        messageCount = imported.size,
+                        visibleInList = imported.isNotEmpty(),
+                        placeholder = false,
+                        lastMessagePreview = imported.lastOrNull()?.rawText?.take(60),
+                        remoteVersion = detail.meta.version,
+                        bodyVersion = detail.meta.version,
+                        bodyFingerprint = fingerprint,
+                        contentRev = detail.meta.contentRev,
+                        remoteContentRev = detail.meta.contentRev,
+                    ),
+                )
+            } else {
+                conversations.update(
+                    merge(current, detail.meta).copy(
+                        placeholder = false,
+                        bodyVersion = detail.meta.version,
+                        remoteVersion = detail.meta.version,
+                        bodyFingerprint = fingerprint,
+                        contentRev = detail.meta.contentRev ?: current.contentRev,
+                        remoteContentRev = detail.meta.contentRev ?: current.remoteContentRev,
+                        messageCount = imported.size,
+                        visibleInList = imported.isNotEmpty(),
+                        lastMessagePreview = imported.lastOrNull()?.rawText?.take(60),
+                    ),
+                )
+            }
+            messages.replaceAll(sessionId, imported)
+            true
+        }
+    }
+
+    private suspend fun updateRunMessage(existing: MessageEntity, incoming: MessageEntity) {
+        val updated = incoming.copy(
+            messageId = existing.messageId,
+            createdAt = existing.createdAt,
+            updatedAt = maxOf(existing.updatedAt, incoming.updatedAt),
+        )
+        if (updated != existing) messages.upsert(updated)
+    }
+
+    /**
+     * 立即推送单个会话并依据服务端 `sync_results` 返回确认结果。
+     * - `allowStreaming = true` 用于发送前把首条用户消息与流式占位异步推云，不阻塞模型请求。
+     * - 发生 `conflict` 时拉取服务端最新正文，只合并匹配 `targetRunId`（或终态 stream_run）的消息并重试一次。
+     */
+    suspend fun pushConversationNow(
+        sessionId: String,
+        targetRunId: String? = null,
+        allowStreaming: Boolean = false,
+        expected: HistoryIdentity = identity.value,
+    ): PushOutcome = whileCurrent(expected, PushOutcome(PushStatus.FAILED)) { session ->
+        mutex.withLock {
+            checkCurrent(expected)
+            if (!settingsStore.cloudSyncEnabled()) return@withLock PushOutcome(PushStatus.SKIPPED)
+            val convId = SyncMapper.conversationIdOf(sessionId)
+            if (!SyncMapper.validConversationId(convId)) return@withLock PushOutcome(PushStatus.SKIPPED)
+            val cursor = settingsStore.syncCursorIso()
+
+            val snapshot = transaction(expected) {
+                val row = conversations.officialById(sessionId) ?: return@transaction null
+                if (row.deletedAt != null || row.placeholder) return@transaction null
+                if (!allowStreaming && hasActiveStream(sessionId)) return@transaction null
+                val body = JsonArray(messages.getAllBySession(sessionId, true).map(SyncMapper::messageToJson))
+                if (body.isEmpty()) return@transaction null
+                row to body
+            } ?: return@withLock PushOutcome(PushStatus.SKIPPED)
+            val (row, originalBody) = snapshot
+            var body = originalBody
+            var metadata = SyncMapper.conversationMetadata(row.copy(updatedAt = maxOf(row.updatedAt, System.currentTimeMillis())))
+            var baseRev: String? = row.contentRev ?: if (row.remoteVersion == null) "" else null
+            repeat(2) { attempt ->
+                if (attempt > 0 && !transaction(expected) { matches(row) })
+                    return@withLock PushOutcome(PushStatus.CONFLICT)
+                val item = buildJsonObject {
+                    put("metadata", metadata)
+                    put("messages", body)
+                    if (baseRev != null) put("base_content_rev", baseRev)
+                }
+
+                val sent = syncApi.fullSync(session.jwt, payload(cursor, JsonArray(listOf(item))))
+                    ?: return@withLock PushOutcome(PushStatus.FAILED)
+                if (sent["success"] != JsonPrimitive(true)) return@withLock PushOutcome(PushStatus.FAILED)
+
+                val syncResults = sent["sync_results"] as? JsonObject
+                val itemResult = syncResults?.get(convId) as? JsonObject
+                val itemStatus = itemResult?.string("status")
+                val itemRev = itemResult?.string("content_rev")
+
+                when (itemStatus) {
+                    "ok", "unchanged_same_body" -> {
+                        val remoteMeta = parseMetadata(metadata)?.copy(contentRev = itemRev ?: row.contentRev)
+                        val bodyFp = fingerprint(body)
+                        if (remoteMeta != null && body == originalBody) {
+                            confirm(expected, row, remoteMeta, bodyFp, allowDuringStream = allowStreaming)
+                        }
+                        if (itemStatus == "ok") settingsStore.clearSyncListEtag()
+                        if (targetRunId != null && !isTerminalRun(findCloudRun(body, targetRunId)?.let(::runStatusOf)))
+                            return@withLock PushOutcome(PushStatus.FAILED, itemRev)
+                        return@withLock PushOutcome(
+                            if (itemStatus == "ok") PushStatus.OK else PushStatus.UNCHANGED_SAME_BODY,
+                            itemRev,
+                        )
+                    }
+                    "deleted" -> {
+                        purgeDeletedFromServer(expected, sessionId)
+                        settingsStore.clearSyncListEtag()
+                        return@withLock PushOutcome(PushStatus.DELETED)
+                    }
+                    "conflict" -> {
+                        val latest = fetch(session, sessionId)?.let { parseDetail(sessionId, it) }
+                        if (latest == null) return@withLock PushOutcome(PushStatus.FAILED)
+                        if (targetRunId == null) return@withLock PushOutcome(PushStatus.CONFLICT, latest.meta.contentRev)
+                        val remoteRun = findCloudRun(latest.messages, targetRunId)
+                        if (remoteRun != null && isTerminalRun(runStatusOf(remoteRun))) {
+                            val incoming = SyncMapper.jsonToMessages(sessionId, JsonArray(listOf(remoteRun))).single()
+                            transaction(expected) {
+                                if (!matches(row)) return@transaction
+                                val existing = messages.getAllBySession(sessionId, true).lastOrNull {
+                                    SyncMapper.parseStreamRunId(it.metadataJson) == targetRunId
+                                } ?: return@transaction
+                                updateRunMessage(existing, incoming)
+                            }
+                            return@withLock PushOutcome(PushStatus.OK, latest.meta.contentRev)
+                        }
+                        val (mergedJson, needsReupload) = mergeConflictMessages(latest.messages, body, targetRunId)
+                        baseRev = latest.meta.contentRev ?: itemRev
+                        if (!needsReupload || baseRev.isNullOrEmpty()) return@withLock PushOutcome(PushStatus.CONFLICT)
+                        metadata = latest.meta.raw
+                        body = mergedJson
+                    }
+                    else -> {
+                        Logger.w("SyncEngine", "pushConversationNow rejected conv=$convId status=${itemStatus ?: "missing_sync_results"}")
+                        return@withLock PushOutcome(PushStatus.FAILED, itemRev)
+                    }
+                }
+            }
+            PushOutcome(PushStatus.CONFLICT)
+        }
+    }
+
+    private suspend fun purgeDeletedFromServer(expected: HistoryIdentity, sessionId: String) {
+        val removed = transaction(expected) {
+            conversations.officialById(sessionId) ?: return@transaction false
+            messages.deleteBySession(sessionId)
+            streamTasks.deleteBySession(sessionId)
+            database.contextCheckpointDao().deleteBySession(sessionId)
+            database.contextCheckpointDao().deleteUsageBySession(sessionId)
+            conversations.deleteById(sessionId)
+            true
+        }
+        if (removed) wireHistoryStore?.deleteSession(sessionId)
+    }
+
+    private fun isTerminalRun(status: String?): Boolean =
+        status == "completed" || status == "stopped" || status == "error" || status == "lost"
+
+    private fun runIdOf(obj: JsonObject): String? =
+        ((obj["meta"] as? JsonObject)?.get("stream_run") as? JsonObject)?.string("id")
+
+    private fun runStatusOf(obj: JsonObject): String? =
+        ((obj["meta"] as? JsonObject)?.get("stream_run") as? JsonObject)?.string("status")
+
+    private fun findCloudRun(body: JsonArray, runId: String): JsonObject? =
+        body.filterIsInstance<JsonObject>().lastOrNull { it.string("role") == "assistant" && runIdOf(it) == runId }
+
+    private fun mergeConflictMessages(
+        serverMessages: JsonArray,
+        localMessages: JsonArray,
+        targetRunId: String?,
+    ): Pair<JsonArray, Boolean> {
+        val merged = serverMessages.toMutableList()
+        var needsReupload = false
+        for (i in localMessages.indices) {
+            val localObj = localMessages[i] as? JsonObject ?: continue
+            val runId = runIdOf(localObj) ?: continue
+            if (!isTerminalRun(runStatusOf(localObj))) continue
+            if (targetRunId != null && runId != targetRunId) continue
+
+            val serverIndex = merged.indexOfLast { (it as? JsonObject)?.let(::runIdOf) == runId }
+            if (serverIndex >= 0) {
+                val serverObj = merged[serverIndex] as? JsonObject ?: continue
+                if (runStatusOf(serverObj) == "streaming") {
+                    merged[serverIndex] = localObj
+                    needsReupload = true
+                }
+                continue
+            }
+
+            // Local finished a turn whose placeholder never reached cloud; append if prior history tail matches.
+            val userObj = localMessages.getOrNull(i - 1) as? JsonObject
+            if (i >= 1 && i - 1 == merged.size && userObj?.string("role") == "user") {
+                val tailMatches = merged.isEmpty() || run {
+                    val localPrev = localMessages.getOrNull(i - 2) as? JsonObject ?: return@run false
+                    val remotePrev = merged.lastOrNull() as? JsonObject ?: return@run false
+                    anchorMatches(localPrev, remotePrev)
+                }
+                if (tailMatches) {
+                    merged.add(userObj)
+                    merged.add(localObj)
+                    needsReupload = true
+                }
+            }
+        }
+        return JsonArray(merged) to needsReupload
+    }
+
+    private fun anchorMatches(localMsg: JsonObject, remoteMsg: JsonObject): Boolean {
+        val localRun = runIdOf(localMsg)
+        val remoteRun = runIdOf(remoteMsg)
+        if (!localRun.isNullOrBlank() || !remoteRun.isNullOrBlank()) return localRun == remoteRun
+        return localMsg.string("role") == remoteMsg.string("role") && localMsg["content"] == remoteMsg["content"]
+    }
+
     suspend fun loadConversationIfNeeded(
         sessionId: String,
         expected: HistoryIdentity = identity.value,
         keepLocalCopy: Boolean = false,
+        forceRefresh: Boolean = false,
     ): HistoryLoad = whileCurrent(expected, HistoryLoad.UNAVAILABLE) { session ->
         val local = transaction(expected) {
             conversations.officialById(sessionId)?.takeIf {
                 it.deletedAt == null && !hasActiveStream(sessionId)
             }
         } ?: return@whileCurrent HistoryLoad.UNAVAILABLE
-        if (!local.needsCloudBody) return@whileCurrent HistoryLoad.CURRENT
+        if (!local.needsCloudBody && !forceRefresh) return@whileCurrent HistoryLoad.CURRENT
         val detail = fetch(session, sessionId)?.let { parseDetail(sessionId, it) }
             ?: return@whileCurrent HistoryLoad.UNAVAILABLE
-        if (local.remoteVersion != null && detail.meta.version < local.remoteVersion) return@whileCurrent HistoryLoad.UNAVAILABLE
+        if (detail.meta.version < maxOf(local.remoteVersion ?: 0L, local.bodyVersion ?: 0L))
+            return@whileCurrent HistoryLoad.UNAVAILABLE
         val imported = SyncMapper.jsonToMessages(sessionId, detail.messages)
         val fingerprint = fingerprint(detail.messages)
         transaction(expected) {
@@ -147,6 +433,8 @@ class SyncEngine(
                     remoteVersion = null,
                     bodyVersion = null,
                     bodyFingerprint = null,
+                    contentRev = null,
+                    remoteContentRev = null,
                     localRevision = 0,
                 )) != -1L)
                 messages.insertAll(old.map { row ->
@@ -164,6 +452,8 @@ class SyncEngine(
                 conversations.update(merge(current, detail.meta).copy(
                     bodyVersion = detail.meta.version,
                     bodyFingerprint = fingerprint,
+                    contentRev = detail.meta.contentRev ?: current.contentRev,
+                    remoteContentRev = detail.meta.contentRev ?: current.remoteContentRev,
                     syncChanges = pending,
                     dirty = false,
                 ))
@@ -186,6 +476,8 @@ class SyncEngine(
                     placeholder = false,
                     bodyVersion = detail.meta.version,
                     bodyFingerprint = fingerprint,
+                    contentRev = detail.meta.contentRev ?: current.contentRev,
+                    remoteContentRev = detail.meta.contentRev ?: current.remoteContentRev,
                     messageCount = reconciled.size,
                     visibleInList = reconciled.isNotEmpty(),
                     lastMessagePreview = reconciled.lastOrNull()?.rawText?.take(60),
@@ -197,8 +489,18 @@ class SyncEngine(
 
     private suspend fun doSync(session: SyncSession): Boolean {
         val cursor = settingsStore.syncCursorIso()
+        val hasLocalPending = transaction(session.identity) {
+            conversations.getDeleted().isNotEmpty() || conversations.getDirty().isNotEmpty()
+        }
+        val requestEtag = if (hasLocalPending) "" else (settingsStore.syncListEtag() ?: "")
         // The push fast path returns an empty list. Only the pull-only response is a complete list.
-        val pull = pull(session, cursor) ?: return false
+        val pull = pull(session, cursor, requestEtag) ?: return false
+        if (pull.unchanged) {
+            settingsStore.recordSync(pull.cursor, pull.listEtag) { identity.value == session.identity }
+            checkCurrent(session.identity)
+            return true
+        }
+        var deferred = false
         val missing = transaction(session.identity) {
             for ((id, meta) in pull.rows) {
                 val local = conversations.officialById(id)
@@ -209,15 +511,28 @@ class SyncEngine(
                             createdAt = meta.createdAt, updatedAt = meta.version,
                             pinned = meta.pinned ?: false, visibleInList = true, placeholder = true,
                             remoteVersion = meta.version,
+                            remoteContentRev = meta.contentRev,
                         ),
                     )
-                } else if (local.deletedAt == null && !hasActiveStream(id) &&
-                    (local.remoteVersion == null || meta.version > local.remoteVersion)
+                } else if (local.deletedAt == null &&
+                    (local.remoteVersion == null || meta.version > local.remoteVersion ||
+                        (meta.contentRev != null && local.contentRev != meta.contentRev))
                 ) {
-                    conversations.update(if (local.hasBodyChanges) local.copy(remoteVersion = meta.version) else merge(local, meta))
+                    if (hasActiveStream(id)) {
+                        deferred = true
+                        continue
+                    }
+                    conversations.update(
+                        if (local.hasBodyChanges) local.copy(remoteVersion = meta.version, remoteContentRev = meta.contentRev ?: local.remoteContentRev)
+                        else merge(local, meta),
+                    )
                 }
             }
-            conversations.getConfirmed().filter { it.sessionId !in pull.rows && !hasActiveStream(it.sessionId) }
+            val (active, absent) = conversations.getConfirmed()
+                .filter { it.sessionId !in pull.rows }
+                .partition { hasActiveStream(it.sessionId) }
+            if (active.isNotEmpty()) deferred = true
+            absent
         }
 
         for (row in missing) {
@@ -239,6 +554,7 @@ class SyncEngine(
                 true
             }
             if (removed) wireHistoryStore?.deleteSession(row.sessionId)
+            else deferred = true
         }
 
         val deleted = transaction(session.identity) {
@@ -250,6 +566,7 @@ class SyncEngine(
         }
 
         var valid = true
+        var pushedChanges = deleted.isNotEmpty()
         val dirty = transaction(session.identity) { conversations.getDirty().map { it.sessionId } }
         for (id in dirty) {
             val remote = pull.rows[id]
@@ -287,29 +604,49 @@ class SyncEngine(
                 }
             }
             val now = System.currentTimeMillis()
-            // PHP accepts only a strictly newer whole second. Choosing the next second makes
-            // every intervening accepted update at least as new as this write.
-            val version = if (remote == null) row.updatedAt else (remote.version / 1_000 + 1) * 1_000
-            if (version > now) continue
+            val baseRev: String? = row.contentRev ?: if (remote == null && row.remoteVersion == null) "" else null
+            // With base_content_rev, server checks body hash CAS directly (allows same-second updates).
+            val version = if (baseRev != null) maxOf(row.updatedAt, now)
+                else if (remote == null) row.updatedAt else (remote.version / 1_000 + 1) * 1_000
+            if (baseRev == null && version > now) continue
             val metadata = outgoingMeta(row, remote, version)
             if (!transaction(session.identity) { matches(row) }) continue
+            val convId = SyncMapper.conversationIdOf(id)
             val sent = syncApi.fullSync(session.jwt, payload(cursor, JsonArray(listOf(buildJsonObject {
                 put("metadata", metadata)
                 put("messages", body ?: JsonArray(emptyList()))
+                if (body != null && baseRev != null) put("base_content_rev", baseRev)
             }))))
             if (sent?.get("success") != JsonPrimitive(true)) {
                 valid = false
                 continue
             }
-            // List writes and body writes can fail independently on the server, even on HTTP success.
-            val confirmed = fetch(session, id)?.let { parseDetail(id, it) }
-            if (confirmed?.meta?.raw == metadata && (body == null || confirmed.messages == body)) {
-                val verified = fingerprint(confirmed.messages).takeIf { body != null || it == row.bodyFingerprint }
-                confirm(session.identity, row, confirmed.meta, verified)
-            } else valid = false
+            val itemResult = (sent["sync_results"] as? JsonObject)?.get(convId) as? JsonObject
+            val itemStatus = itemResult?.string("status")
+            val itemRev = itemResult?.string("content_rev")
+            when (itemStatus) {
+                "ok", "unchanged_same_body" -> {
+                    val parsedMeta = parseMetadata(metadata)?.copy(contentRev = itemRev ?: row.contentRev)
+                    val verified = body?.let(::fingerprint) ?: row.bodyFingerprint
+                    if (parsedMeta != null) confirm(session.identity, row, parsedMeta, verified)
+                    if (itemStatus == "ok") pushedChanges = true
+                }
+                "deleted" -> {
+                    purgeDeletedFromServer(session.identity, id)
+                    pushedChanges = true
+                }
+                "conflict" -> valid = false
+                else -> {
+                    Logger.w("SyncEngine", "doSync rejected conv=$convId status=${itemStatus ?: "missing_sync_results"}")
+                    valid = false
+                }
+            }
         }
 
-        if (valid) settingsStore.recordSync(pull.cursor) { identity.value == session.identity }
+        if (valid) {
+            val nextEtag = if (pushedChanges || deferred) null else pull.listEtag
+            settingsStore.recordSync(pull.cursor, nextEtag) { identity.value == session.identity }
+        }
         checkCurrent(session.identity)
         return valid
     }
@@ -322,17 +659,25 @@ class SyncEngine(
             current.remoteVersion == row.remoteVersion && current.bodyVersion == row.bodyVersion && !hasActiveStream(row.sessionId)
     }
 
-    private suspend fun confirm(identity: HistoryIdentity, sent: ConversationEntity, meta: RemoteMeta, verifiedFingerprint: String?) {
+    private suspend fun confirm(
+        identity: HistoryIdentity,
+        sent: ConversationEntity,
+        meta: RemoteMeta,
+        verifiedFingerprint: String?,
+        allowDuringStream: Boolean = false,
+    ) {
         transaction(identity) {
             val current = conversations.officialById(sent.sessionId) ?: return@transaction
             if (current.deletedAt != null || current.remoteVersion != sent.remoteVersion || current.bodyVersion != sent.bodyVersion) return@transaction
-            val unchanged = current.localRevision == sent.localRevision && !hasActiveStream(sent.sessionId)
+            val unchanged = current.localRevision == sent.localRevision && (allowDuringStream || !hasActiveStream(sent.sessionId))
             val row = if (unchanged) {
                 merge(current.copy(syncChanges = 0, dirty = false), meta).copy(updatedAt = maxOf(current.updatedAt, meta.version))
-            } else current.copy(remoteVersion = meta.version)
+            } else current.copy(remoteVersion = meta.version, remoteContentRev = meta.contentRev ?: current.remoteContentRev)
             conversations.update(row.copy(
                 bodyVersion = if (verifiedFingerprint != null) meta.version else current.bodyVersion,
                 bodyFingerprint = verifiedFingerprint ?: current.bodyFingerprint,
+                contentRev = if (verifiedFingerprint != null && meta.contentRev != null) meta.contentRev else current.contentRev,
+                remoteContentRev = meta.contentRev ?: current.remoteContentRev,
             ))
         }
     }
@@ -345,6 +690,7 @@ class SyncEngine(
                 cloud.pinned ?: (local.pinned && (local.remoteVersion == null || local.remoteVersion == cloud.version)),
             updatedAt = if (local.syncChanges != 0) local.updatedAt else cloud.version,
             remoteVersion = cloud.version,
+            remoteContentRev = cloud.contentRev ?: local.remoteContentRev,
         )
 
     private fun outgoingMeta(row: ConversationEntity, remote: RemoteMeta?, version: Long): JsonObject =
@@ -370,25 +716,31 @@ class SyncEngine(
         (syncApi.fetchConversation(session.jwt, SyncMapper.conversationIdOf(id)) as? CloudConversationDetail.Found)?.conversation
 
     private fun parseDetail(id: String, value: JsonObject): Detail? {
-        val meta = (value["metadata"] as? JsonObject)?.let(::parseMetadata)?.takeIf { it.id == id } ?: return null
+        val rawMeta = (value["metadata"] as? JsonObject)?.let(::parseMetadata)?.takeIf { it.id == id } ?: return null
+        val topRev = value.string("content_rev") ?: rawMeta.contentRev
         val body = value["messages"] as? JsonArray ?: return null
         if (body.isEmpty() || body.any { it !is JsonObject || it.string("role").isNullOrBlank() || "content" !in it }) return null
-        return Detail(meta, body)
+        return Detail(rawMeta.copy(contentRev = topRev), body)
     }
 
-    private suspend fun pull(session: SyncSession, cursor: String): Pull? {
-        val result = syncApi.fullSync(session.jwt, payload(cursor, JsonArray(emptyList()))) ?: return null
+    private suspend fun pull(session: SyncSession, cursor: String, listEtag: String): Pull? {
+        val result = syncApi.fullSync(session.jwt, payload(cursor, JsonArray(emptyList()), listEtag)) ?: return null
         if (result["success"] != JsonPrimitive(true) || result["has_more"] != JsonPrimitive(false) ||
             (result["updated_content"] as? JsonArray)?.isEmpty() != true
         ) return null
         val timestamp = result.string("new_sync_timestamp")?.takeIf { SyncMapper.parseIso(it) > 0 } ?: return null
+        val returnedEtag = result.string("list_etag")?.takeIf { it.isNotBlank() }
+        if (result["unchanged"] == JsonPrimitive(true)) {
+            if (listEtag.isEmpty()) return null
+            return Pull(emptyMap(), timestamp, listEtag, unchanged = true)
+        }
         val array = result["full_metadata_list"] as? JsonArray ?: return null
         val rows = LinkedHashMap<String, RemoteMeta>()
         for (item in array) {
             val meta = (item as? JsonObject)?.let(::parseMetadata) ?: return null
             if (rows.put(meta.id, meta) != null) return null
         }
-        return Pull(rows, timestamp)
+        return Pull(rows, timestamp, returnedEtag, unchanged = false)
     }
 
     private fun parseMetadata(raw: JsonObject): RemoteMeta? {
@@ -399,22 +751,30 @@ class SyncEngine(
         if (model == null && raw["model"] != null && raw["model"] != kotlinx.serialization.json.JsonNull) return null
         val pinned = raw["pinned"]?.let { (it as? JsonPrimitive)?.takeUnless { value -> value.isString }?.booleanOrNull ?: return null }
         val created = SyncMapper.parseIso(raw.string("time")).takeIf { it > 0 } ?: version
-        return RemoteMeta(SyncMapper.sessionIdOf(id), title, model, pinned, version, created, raw)
+        val contentRev = raw.string("content_rev")
+        return RemoteMeta(SyncMapper.sessionIdOf(id), title, model, pinned, version, created, raw, contentRev)
     }
 
     private fun JsonObject.string(key: String): String? =
         (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-    private fun payload(cursor: String, dirty: JsonArray): JsonObject = buildJsonObject {
+    private fun payload(cursor: String, dirty: JsonArray, listEtag: String? = null): JsonObject = buildJsonObject {
         put("action", "full_sync")
         put("last_sync_timestamp", cursor)
         put("dirty_conversations", dirty)
+        if (listEtag != null && dirty.isEmpty()) put("list_etag", listEtag)
     }
 
     private data class RemoteMeta(
         val id: String, val title: String, val model: String?, val pinned: Boolean?,
-        val version: Long, val createdAt: Long, val raw: JsonObject,
+        val version: Long, val createdAt: Long, val raw: JsonObject, val contentRev: String? = null,
     )
     private data class Detail(val meta: RemoteMeta, val messages: JsonArray)
-    private data class Pull(val rows: Map<String, RemoteMeta>, val cursor: String)
+    private data class Pull(
+        val rows: Map<String, RemoteMeta>,
+        val cursor: String,
+        val listEtag: String?,
+        val unchanged: Boolean = false,
+    )
+
 }

@@ -16,6 +16,11 @@ data class StreamTaskRecord(
     val providerKind: ProviderKind = ProviderKind.MOLAGPT,
     val apiUrl: String,
     val createdAt: Long,
+    val confirmedCursor: Long = 0L,
+    val stopRequested: Boolean = false,
+    val stopCursor: Long? = null,
+    val kind: String = "turn",
+    val continuePrefix: String? = null,
 )
 
 internal fun StreamTaskEntity.toRecord() = StreamTaskRecord(
@@ -29,6 +34,11 @@ internal fun StreamTaskEntity.toRecord() = StreamTaskRecord(
     providerKind = runCatching { ProviderKind.valueOf(providerKind) }.getOrDefault(ProviderKind.MOLAGPT),
     apiUrl = apiUrl,
     createdAt = createdAt,
+    confirmedCursor = confirmedCursor,
+    stopRequested = stopRequested,
+    stopCursor = stopCursor,
+    kind = kind,
+    continuePrefix = continuePrefix,
 )
 
 internal fun StreamTaskRecord.toEntity() = StreamTaskEntity(
@@ -42,4 +52,9 @@ internal fun StreamTaskRecord.toEntity() = StreamTaskEntity(
     providerKind = providerKind.name,
     apiUrl = apiUrl,
     createdAt = createdAt,
+    confirmedCursor = confirmedCursor,
+    stopRequested = stopRequested,
+    stopCursor = stopCursor,
+    kind = kind,
+    continuePrefix = continuePrefix,
 )

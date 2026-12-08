@@ -32,7 +32,12 @@ data class ChatRequest(
      */
     val contextCheckpointId: String? = null,
     val availableSkills: List<SkillInfo> = emptyList(),
+    val slidesMode: SlidesChatMode? = null,
+    val runSeed: kotlinx.serialization.json.JsonObject? = null,
+    val isRegen: Boolean = false,
 )
+
+data class SlidesChatMode(val styleId: String? = null, val brand: Boolean = true)
 
 /**
  * 工具开关：联网搜索、网页访问、代码执行。

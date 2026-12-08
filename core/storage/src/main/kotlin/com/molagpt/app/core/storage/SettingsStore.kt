@@ -319,15 +319,53 @@ class SettingsStore(
     suspend fun syncCursorIso(): String =
         dataStore.data.map { it[Keys.SYNC_CURSOR] ?: SyncMapper.EPOCH_ISO }.first()
 
-    suspend fun recordSync(cursor: String?, stillCurrent: () -> Boolean) = edit {
+    /** 云端列表指纹（sync.php pull-only list_etag），无变更时跳过全量列表解析。 */
+    suspend fun syncListEtag(): String? =
+        dataStore.data.map { it[Keys.SYNC_LIST_ETAG] }.first()
+
+    suspend fun clearSyncListEtag() = edit { it.remove(Keys.SYNC_LIST_ETAG) }
+
+    @Volatile
+    private var cachedStreamClientId: String? = null
+
+    fun cachedStreamClientIdOrNull(): String? = cachedStreamClientId
+
+    /** 稳定的协议 v2 客户端标识（mobile_<24 hex>），持久化于 DataStore。 */
+    suspend fun streamClientId(): String {
+        cachedStreamClientId?.let { return it }
+        val existing = dataStore.data.first()[Keys.STREAM_CLIENT_ID]
+        if (!existing.isNullOrBlank()) {
+            cachedStreamClientId = existing
+            return existing
+        }
+        val generated = "mobile_" + java.util.UUID.randomUUID().toString().replace("-", "").take(24)
+        edit { p ->
+            val current = p[Keys.STREAM_CLIENT_ID]
+            if (current.isNullOrBlank()) p[Keys.STREAM_CLIENT_ID] = generated
+        }
+        val finalId = dataStore.data.first()[Keys.STREAM_CLIENT_ID] ?: generated
+        cachedStreamClientId = finalId
+        return finalId
+    }
+
+    suspend fun recordSync(
+        cursor: String?,
+        listEtag: String?,
+        stillCurrent: () -> Boolean,
+    ) = edit {
         if (stillCurrent()) {
             cursor?.takeIf(String::isNotBlank)?.let { value -> it[Keys.SYNC_CURSOR] = value }
+            if (listEtag == null) it.remove(Keys.SYNC_LIST_ETAG) else it[Keys.SYNC_LIST_ETAG] = listEtag
             it[Keys.LAST_SYNC_AT] = System.currentTimeMillis()
         }
     }
 
     /** 登出/删除云端数据后重置游标，下次按首次全量同步处理。 */
-    suspend fun resetSyncCursor() = edit { it.remove(Keys.SYNC_CURSOR); it.remove(Keys.LAST_SYNC_AT) }
+    suspend fun resetSyncCursor() = edit {
+        it.remove(Keys.SYNC_CURSOR)
+        it.remove(Keys.SYNC_LIST_ETAG)
+        it.remove(Keys.LAST_SYNC_AT)
+    }
 
     /** 已弹过的运营消息 id（每个 id 只弹一次）；不进 [AppSettings] 流，避免无关订阅方重组。 */
     suspend fun seenOpsMessageIds(): Set<String> =
@@ -462,6 +500,7 @@ class SettingsStore(
         val TRACKS = booleanPreferencesKey("tracks_enabled")
         val LAST_SYNC_AT = longPreferencesKey("last_sync_at")
         val SYNC_CURSOR = stringPreferencesKey("sync_cursor_iso")
+        val SYNC_LIST_ETAG = stringPreferencesKey("sync_list_etag")
         val COMPLETION_NOTIFY = booleanPreferencesKey("completion_notify")
         val RESPONSE_POST_PROCESSING = booleanPreferencesKey("response_post_processing_enabled")
         val VISUAL_ANSWERS = booleanPreferencesKey("visual_answers_enabled")
@@ -472,5 +511,6 @@ class SettingsStore(
         val SEEN_AGENT_COMMAND_FAILURES = stringSetPreferencesKey("seen_agent_command_failure_keys")
         val COMPLETED_TURN_COUNT = longPreferencesKey("completed_turn_count")
         val IS_DONOR_CACHED = booleanPreferencesKey("molagpt_is_donor")
+        val STREAM_CLIENT_ID = stringPreferencesKey("stream_client_id")
     }
 }

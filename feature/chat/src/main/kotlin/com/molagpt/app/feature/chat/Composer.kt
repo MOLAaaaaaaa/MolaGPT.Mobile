@@ -37,9 +37,12 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.outlined.CollectionsBookmark
+import androidx.compose.material.icons.outlined.Slideshow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ripple
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -149,6 +152,9 @@ fun Composer(
     draftText: kotlinx.coroutines.flow.StateFlow<String>? = null,
     onDraftChange: ((String) -> Unit)? = null,
     sendEnabled: Boolean = true,
+    onCreateSlides: (() -> Unit)? = null,
+    onOpenSlidesLibrary: (() -> Unit)? = null,
+    slidesModeLabel: String? = null,
     modifier: Modifier = Modifier,
 ) {
     var localText by rememberSaveable { mutableStateOf("") }
@@ -328,6 +334,7 @@ fun Composer(
                             text = when {
                                 isEditing -> "修改输入..."
                                 isStreaming && sendWhileStreaming -> "补充消息..."
+                                slidesModeLabel != null -> "描述演示文稿的主题和要求…"
                                 else -> "输入消息..."
                             },
                             color = colorScheme.onSurfaceVariant.copy(alpha = 0.68f),
@@ -357,6 +364,9 @@ fun Composer(
                     onTakePhoto = onTakePhoto,
                     onPickImages = onPickImages,
                     onPickFiles = onPickFiles,
+                    onCreateSlides = onCreateSlides,
+                    onOpenSlidesLibrary = onOpenSlidesLibrary,
+                    slidesActive = slidesModeLabel != null,
                 )
             }
             Spacer(modifier = Modifier.weight(1f))
@@ -441,7 +451,11 @@ private fun AttachmentMenu(
     onTakePhoto: () -> Unit,
     onPickImages: () -> Unit,
     onPickFiles: () -> Unit,
+    onCreateSlides: (() -> Unit)?,
+    onOpenSlidesLibrary: (() -> Unit)?,
+    slidesActive: Boolean = false,
 ) {
+    val cs = MaterialTheme.colorScheme
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismiss,
@@ -471,6 +485,23 @@ private fun AttachmentMenu(
                 onPickFiles()
             },
         )
+        if (onCreateSlides != null || onOpenSlidesLibrary != null) {
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 4.dp),
+                color = cs.outlineVariant,
+            )
+        }
+        if (onCreateSlides != null) AttachmentMenuItem(
+            icon = if (slidesActive) Icons.Filled.Close else Icons.Outlined.Slideshow,
+            label = if (slidesActive) "退出制作 PPT" else "制作 PPT",
+            tint = cs.onSurfaceVariant,
+            onClick = { onDismiss(); onCreateSlides() },
+        )
+        if (onOpenSlidesLibrary != null) AttachmentMenuItem(
+            icon = Icons.Outlined.CollectionsBookmark,
+            label = "我的演示文稿",
+            onClick = { onDismiss(); onOpenSlidesLibrary() },
+        )
     }
 }
 
@@ -478,6 +509,7 @@ private fun AttachmentMenu(
 private fun AttachmentMenuItem(
     icon: ImageVector,
     label: String,
+    tint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     onClick: () -> Unit,
 ) {
     DropdownMenuItem(
@@ -486,7 +518,7 @@ private fun AttachmentMenuItem(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = tint,
             )
         },
         onClick = onClick,

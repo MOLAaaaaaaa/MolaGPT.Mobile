@@ -1,5 +1,6 @@
 package com.molagpt.app.core.storage.entity
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.molagpt.app.core.model.ProviderIds
@@ -25,4 +26,9 @@ data class StreamTaskEntity(
     /** 发起时已解析好的相对 apiUrl（恢复时直接复用，免在启动早期依赖未就绪的模型注册表）。 */
     val apiUrl: String,
     val createdAt: Long,
+    @ColumnInfo(defaultValue = "0") val confirmedCursor: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val stopRequested: Boolean = false,
+    @ColumnInfo(defaultValue = "NULL") val stopCursor: Long? = null,
+    @ColumnInfo(defaultValue = "'turn'") val kind: String = "turn",
+    @ColumnInfo(defaultValue = "NULL") val continuePrefix: String? = null,
 )

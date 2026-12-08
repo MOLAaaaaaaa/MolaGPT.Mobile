@@ -14,6 +14,21 @@ interface StreamTaskDao {
     @Query("DELETE FROM stream_tasks WHERE sessionId = :sessionId AND streamSessionId = :streamSessionId")
     suspend fun delete(sessionId: String, streamSessionId: String)
 
+    @Query("DELETE FROM stream_tasks WHERE sessionId = :sessionId")
+    suspend fun deleteBySession(sessionId: String)
+
+    @Query("UPDATE stream_tasks SET confirmedCursor = MAX(confirmedCursor, :cursor) WHERE sessionId = :sessionId AND streamSessionId = :streamSessionId")
+    suspend fun updateCursor(sessionId: String, streamSessionId: String, cursor: Long)
+
+    @Query("UPDATE stream_tasks SET stopRequested = 1, stopCursor = COALESCE(stopCursor, :stopCursor) WHERE sessionId = :sessionId AND streamSessionId = :streamSessionId")
+    suspend fun markStopRequested(sessionId: String, streamSessionId: String, stopCursor: Long?)
+
+    @Query("SELECT * FROM stream_tasks WHERE sessionId = :sessionId LIMIT 1")
+    suspend fun getBySession(sessionId: String): StreamTaskEntity?
+
+    @Query("SELECT * FROM stream_tasks WHERE streamSessionId = :runId LIMIT 1")
+    suspend fun findByRunId(runId: String): StreamTaskEntity?
+
     @Query("SELECT EXISTS(SELECT 1 FROM stream_tasks WHERE sessionId = :sessionId AND streamSessionId = :streamSessionId AND providerKind = 'MOLAGPT')")
     suspend fun owns(sessionId: String, streamSessionId: String): Boolean
 

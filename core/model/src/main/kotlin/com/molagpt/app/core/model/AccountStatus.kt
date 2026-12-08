@@ -41,8 +41,8 @@ data class AccountStatus(
  * 客户端据此回落到旧渲染——这是灰度开关的客户端一侧。
  *
  * @param allowance 已按 [windowDays] 乘开，是整个窗口的预算而非一天的。
- * @param windowDays 滚动结算窗口。1 = 旧的 0 点清零；大于 1 时额度是「近 N 天累计」，
- *   任何时刻都不会整份归零，**所有「明日 0 点重置」的说法都不成立**。
+ * @param windowDays 固定周期或滚动窗口的天数。
+ * @param resetMode 后端下发的结算方式。固定周期到期统一重置。
  * @param recoversAt `yyyy-MM-dd`，额度耗尽后重新可用的日期。
  * @param nextRefreshAt 下一次可用额度变化的 Unix 时间戳。
  * @param byModelTokens 窗口内逐模型 token 累计。「约 N 次」按窗口余额算，逐模型用量
@@ -62,6 +62,7 @@ data class CreditsInfo(
     /** MolaGPT Web Search：和模型共用额度但不是模型，不在逐模型列表里，单独一行展示。 */
     val webSearch: WebSearchUsage? = null,
     val nextRefreshAt: Long? = null,
+    val resetMode: String? = null,
 ) {
     val exhausted: Boolean get() = remaining <= 0.0
 
@@ -72,15 +73,16 @@ data class CreditsInfo(
         val days = minutes / 1440
         val hours = minutes % 1440 / 60
         val rest = minutes % 60
+        val action = if (isFixed) "后重置" else "后刷新"
         return when {
-            days > 0 -> "${days} 天${if (hours > 0) " $hours 小时" else ""}后刷新"
-            hours > 0 -> "${hours} 小时${if (rest > 0) " $rest 分钟" else ""}后刷新"
-            else -> "$rest 分钟后刷新"
+            days > 0 -> "$days 天${if (hours > 0) " $hours 小时" else ""}$action"
+            hours > 0 -> "$hours 小时${if (rest > 0) " $rest 分钟" else ""}$action"
+            else -> "$rest 分钟$action"
         }
     }
 
-    /** 结算跨度超过一天。为真时不能再出现任何「明日 0 点」文案。 */
-    val isRolling: Boolean get() = windowDays > 1
+    private val isFixed: Boolean get() = resetMode == "fixed"
+    val isRolling: Boolean get() = !isFixed && windowDays > 1
 
     /** 窗口内已用占比（0..1）。allowance 为 0 时返回 0，不做除零。 */
     val usedFraction: Float
@@ -119,22 +121,32 @@ data class CreditsInfo(
 
     /** 额度怎么结算，跟在档位标签后面的那行。 */
     val windowLabel: String
-        get() = if (isRolling) "近 $windowDays 天累计" else "明日 0 点重置"
+        get() = when {
+            isFixed -> "$windowDays 天固定周期"
+            isRolling -> "近 $windowDays 天累计"
+            else -> "明日 0 点重置"
+        }
 
-    /**
-     * 耗尽后什么时候能再用。滚动窗口是一天一天滚出来的，不会在某一刻回满，
-     * 所以只说「起逐步恢复」。**不带句末标点**，由调用方组句。
-     */
+    /** 耗尽后的恢复提示，由调用方添加句末标点。 */
     val recoveryLabel: String
         get() {
-            if (!isRolling) return "明日 0 点恢复"
-            val m = recoversAt?.let { DATE_RE.matchEntire(it) } ?: return "额度会随时间逐步恢复"
-            return "${m.groupValues[2].toInt()} 月 ${m.groupValues[3].toInt()} 日起逐步恢复"
+            val date = recoversAt?.let { DATE_RE.matchEntire(it) }?.let {
+                "${it.groupValues[2].toInt()} 月 ${it.groupValues[3].toInt()} 日"
+            }
+            return when {
+                isFixed -> date?.let { "${it}全部重置" } ?: "周期结束时全部重置"
+                isRolling -> date?.let { "${it}起逐步恢复" } ?: "额度会随时间逐步恢复"
+                else -> "明日 0 点恢复"
+            }
         }
 
     /** 逐模型用量的前缀，与 [windowLabel] 同口径。 */
     val spentLabel: String
-        get() = if (isRolling) "近 $windowDays 天已用" else "今日已用"
+        get() = when {
+            isFixed -> "本周期已用"
+            isRolling -> "近 $windowDays 天已用"
+            else -> "今日已用"
+        }
 
     /**
      * 某模型在窗口内消耗的 tokens。服务端没下发窗口明细时才回落到调用方的当日数据

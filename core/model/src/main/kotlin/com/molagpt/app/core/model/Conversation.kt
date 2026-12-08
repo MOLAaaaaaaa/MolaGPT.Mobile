@@ -37,6 +37,8 @@ data class Conversation(
     val byokMemoryWatermarkAt: Long = 0L,
     val needsCloudBody: Boolean = false,
     val bodyVersion: Long? = null,
+    val remoteVersion: Long? = null,
+    val remoteContentRev: String? = null,
 )
 
 /** 侧边栏会话来源筛选。电脑 Work 会话不存入本地会话表，由侧边栏单独合并。 */

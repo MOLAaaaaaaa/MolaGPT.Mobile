@@ -57,7 +57,7 @@ internal class SlidesTextEditor(
 
     val webView: WebView get() = view ?: create().also { view = it }
 
-    suspend fun start(deck: JsonObject, slide: JsonObject, elementId: String, transform: PageTransform) {
+    suspend fun start(deck: JsonObject, slide: JsonObject, elementId: String, transform: PageTransform, backgroundSvg: String?) {
         sessionError = null
         val web = webView
         placement = transform
@@ -70,7 +70,8 @@ internal class SlidesTextEditor(
         val used = usedAssets(slide)
         val assets = deck.assets.mapNotNull { it.obj }.filter { it.id in used }.mapNotNull { a ->
             val sha = a["sha256"].str ?: return@mapNotNull null
-            if (asset(sha)?.isFile == true) a.id to jsonString("$ORIGIN/assets/$sha") else null
+            val suffix = if (a["mime"].str == "image/svg+xml") ".svg" else ""
+            if (asset(sha)?.isFile == true) a.id to jsonString("$ORIGIN/assets/$sha$suffix") else null
         }.toMap()
         val faces = fonts.available().map { (face, _) ->
             jsonOf("family" to face.family, "bold" to face.bold, "url" to "$ORIGIN/fonts/${face.file}")
@@ -82,6 +83,7 @@ internal class SlidesTextEditor(
             "elementId" to elementId,
             "assets" to JsonObject(assets),
             "fonts" to JsonArray(faces),
+            "backgroundSvg" to backgroundSvg,
             // 不取整：页面尺寸必须与原生页面逐像素重合。
             "scale" to kotlinx.serialization.json.JsonPrimitive((transform.scale / density).toDouble()),
         ))
@@ -228,8 +230,12 @@ internal class SlidesTextEditor(
             path == "/textedit.js" -> WebResourceResponse("text/javascript", "utf-8", context.assets.open("slides/textedit.js"))
             path.startsWith("/fonts/") -> fonts.available().firstOrNull { it.first.file == path.removePrefix("/fonts/") }
                 ?.second?.let { WebResourceResponse("font/ttf", null, FileInputStream(it)) }
-            path.startsWith("/assets/") -> asset(path.removePrefix("/assets/"))?.takeIf { it.isFile }
-                ?.let { WebResourceResponse("application/octet-stream", null, FileInputStream(it)) }
+            path.startsWith("/assets/") -> {
+                val name = path.removePrefix("/assets/")
+                val mime = if (name.endsWith(".svg")) "image/svg+xml" else "application/octet-stream"
+                asset(name.removeSuffix(".svg"))?.takeIf { it.isFile }
+                    ?.let { WebResourceResponse(mime, null, FileInputStream(it)) }
+            }
             else -> null
         } else null
         return found ?: WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))

@@ -21,6 +21,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -67,6 +68,7 @@ import com.molagpt.app.feature.agentcontrol.desktop.RemoteConversationViewModel
 import com.molagpt.app.feature.auth.AuthViewModel
 import com.molagpt.app.feature.auth.LoginScreen
 import com.molagpt.app.feature.chat.ChatScreen
+import com.molagpt.app.feature.chat.SlidesLibraryScreen
 import com.molagpt.app.core.model.ProviderModel
 import com.molagpt.app.feature.chat.ModelMenuContent
 import com.molagpt.app.feature.chat.ChatViewModel
@@ -123,6 +125,7 @@ private object Routes {
     const val IMAGE_WORKBENCH = "image_workbench"
     const val IMAGE_GALLERY = "image_gallery"
     const val IMAGE_BASE64 = "image_base64"
+    const val SLIDES_LIBRARY = "slides_library"
     const val AGENT_CONTROL = "agent_control"
     const val DESKTOPS = "desktops"
     const val BYOK_PROVIDERS = "byok_providers"
@@ -183,6 +186,18 @@ fun MolaNavHost(
     }
     // 电脑对话和本地对话一样显示在主页上，不是二级页：从「电脑」页、通知打开的，都回到主页再切过去。
     val desktopChatRequests = remember { MutableStateFlow<DesktopChatTarget?>(null) }
+    // 从独立「我的演示文稿」页跳转回聊天页查看原对话，或新建空白对话进入制作 PPT 模式。
+    val slidesOpenConversationRequests = remember { MutableStateFlow<String?>(null) }
+    val slidesCreateRequests = remember { MutableStateFlow(0) }
+    val openSlidesLibrary = {
+        if (container.authService.isLoggedIn) {
+            if (navController.currentDestination?.route != Routes.SLIDES_LIBRARY) {
+                navController.navigate(Routes.SLIDES_LIBRARY) { launchSingleTop = true }
+            }
+        } else if (navController.currentDestination?.route != Routes.REAUTHENTICATE) {
+            navController.navigate(Routes.REAUTHENTICATE) { launchSingleTop = true }
+        }
+    }
     val openDesktopConversation = { machineId: String, conversationId: String, machineName: String ->
         desktopChatRequests.value = DesktopChatTarget(machineId, conversationId, machineName)
         if (navController.currentDestination?.route != Routes.CHAT) {
@@ -344,6 +359,9 @@ fun MolaNavHost(
                 },
                 onOpenAgentControl = openDesktops,
                 desktopChatRequests = desktopChatRequests,
+                onOpenSlidesLibrary = openSlidesLibrary,
+                slidesOpenConversationRequests = slidesOpenConversationRequests,
+                slidesCreateRequests = slidesCreateRequests,
                 onOpenImageWorkbench = {
                     if (navController.currentDestination?.route != Routes.IMAGE_WORKBENCH) {
                         navController.navigate(Routes.IMAGE_WORKBENCH) { launchSingleTop = true }
@@ -567,6 +585,51 @@ fun MolaNavHost(
             Base64ToolScreen(
                 onBack = {
                     if (navController.currentDestination?.route == Routes.IMAGE_BASE64) navController.popBackStack()
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        composable(Routes.SLIDES_LIBRARY) {
+            val identity by container.credentialStore.historyIdentity.collectAsStateWithLifecycle()
+            val signedInAccount = identity.owner?.takeIf { identity.canReadOfficial }
+            SlidesLibraryScreen(
+                serverToolApi = container.serverToolApi,
+                account = signedInAccount,
+                currentAccount = {
+                    container.credentialStore.historyIdentity.value
+                        .let { cur -> cur.owner?.takeIf { cur.canReadOfficial } }
+                },
+                onBack = {
+                    if (navController.currentDestination?.route == Routes.SLIDES_LIBRARY) {
+                        if (!navController.popBackStack()) {
+                            navController.navigate(Routes.CHAT) { launchSingleTop = true }
+                        }
+                    }
+                },
+                onOpenConversation = { conversation ->
+                    slidesOpenConversationRequests.value = conversation
+                    if (navController.currentDestination?.route != Routes.CHAT) {
+                        navController.navigate(Routes.CHAT) {
+                            popUpTo(Routes.CHAT)
+                            launchSingleTop = true
+                        }
+                    }
+                },
+                onCreateSlides = {
+                    slidesCreateRequests.value = slidesCreateRequests.value + 1
+                    if (navController.currentDestination?.route != Routes.CHAT) {
+                        navController.navigate(Routes.CHAT) {
+                            popUpTo(Routes.CHAT)
+                            launchSingleTop = true
+                        }
+                    }
+                },
+                onPublishSummary = container.slidesSummaryStore::publish,
+                onAuthExpired = {
+                    if (navController.currentDestination?.route != Routes.REAUTHENTICATE) {
+                        navController.navigate(Routes.REAUTHENTICATE) { launchSingleTop = true }
+                    }
                 },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -1023,6 +1086,9 @@ private fun ChatHost(
     onOpenAgentControl: () -> Unit,
     /** 从主页以外（「电脑」页、通知）要打开的电脑对话，消费后清空。 */
     desktopChatRequests: MutableStateFlow<DesktopChatTarget?>,
+    onOpenSlidesLibrary: () -> Unit,
+    slidesOpenConversationRequests: MutableStateFlow<String?>,
+    slidesCreateRequests: MutableStateFlow<Int>,
     onOpenImageWorkbench: () -> Unit,
     onOpenImageTask: (String) -> Unit,
     onOpenPersonaManagement: () -> Unit,
@@ -1047,7 +1113,10 @@ private fun ChatHost(
     var currentSessionId by rememberSaveable { mutableStateOf<String?>(Ids.newSessionId()) }
     // 最近一次尚未发出消息的空白新对话 id：切去历史会话查资料后再点「新对话」时，可恢复未发送草稿。
     var blankSessionId by rememberSaveable { mutableStateOf<String?>(currentSessionId) }
+    // 从文稿库新建 PPT 时，保留已有的聊天草稿入口。
+    var blankSlidesSessionId by rememberSaveable { mutableStateOf<String?>(null) }
     var drawerOpen by remember { mutableStateOf(false) }
+    var slidesCreateRequest by remember { mutableIntStateOf(0) }
     val drawerProgress = remember { Animatable(0f) }
     // 主页正在显示的电脑对话；null 即显示本地会话 currentSessionId。
     var desktopTarget by rememberSaveable(stateSaver = DesktopChatTargetSaver) { mutableStateOf<DesktopChatTarget?>(null) }
@@ -1070,9 +1139,53 @@ private fun ChatHost(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         if (account.loggedIn) container.accountStatusCache.ensure(force = true)
     }
+    LaunchedEffect(drawerOpen, historyScope) {
+        if (drawerOpen) container.requestCloudCatchUp(historyScope)
+    }
     // 抽屉里的删除反馈。ChatHost 没有 Scaffold，所以在根 Box 内自建宿主；
     // 抽屉盖在聊天页之上，Snackbar 必须画在最外层才可见。
     val snackbar = remember { SnackbarHostState() }
+
+    val slidesConversationRequest by slidesOpenConversationRequests.collectAsStateWithLifecycle()
+    LaunchedEffect(slidesConversationRequest) {
+        val conversation = slidesConversationRequest ?: return@LaunchedEffect
+        val previousSessionId = currentSessionId
+        val previousDesktopTarget = desktopTarget
+        val id = com.molagpt.app.core.storage.SyncMapper.sessionIdOf(conversation)
+        var found = container.sessionRepository.get(id) != null
+        if (!found) {
+            container.syncEngine.syncNow(historyScope)
+            found = container.sessionRepository.get(id) != null
+        }
+        if (!slidesOpenConversationRequests.compareAndSet(conversation, null)) return@LaunchedEffect
+        if (container.credentialStore.historyIdentity.value != historyScope ||
+            currentSessionId != previousSessionId || desktopTarget != previousDesktopTarget
+        ) return@LaunchedEffect
+        if (found) {
+            currentSessionId = id
+            desktopTarget = null
+            drawerOpen = false
+        } else {
+            scope.launch { snackbar.showSnackbar("找不到该演示文稿的原对话") }
+        }
+    }
+    val incomingSlidesCreate by slidesCreateRequests.collectAsStateWithLifecycle()
+    LaunchedEffect(incomingSlidesCreate) {
+        if (incomingSlidesCreate == 0) return@LaunchedEffect
+        val previousSessionId = currentSessionId
+        val previousDesktopTarget = desktopTarget
+        val reusable = blankSlidesSessionId?.takeIf { container.chatRepository.userMessageCount(it) == 0 }
+        if (!slidesCreateRequests.compareAndSet(incomingSlidesCreate, 0)) return@LaunchedEffect
+        if (container.credentialStore.historyIdentity.value != historyScope ||
+            currentSessionId != previousSessionId || desktopTarget != previousDesktopTarget
+        ) return@LaunchedEffect
+        val id = reusable ?: Ids.newSessionId()
+        drawerOpen = false
+        desktopTarget = null
+        blankSlidesSessionId = id
+        currentSessionId = id
+        slidesCreateRequest++
+    }
 
     // 至少成功取到过一次账号电脑列表：首页引导要等它，免得已配对的人先看到一闪。
     var desktopsLoaded by remember { mutableStateOf(false) }
@@ -1493,6 +1606,21 @@ private fun ChatHost(
                     onOpenImageWorkbench = onOpenImageWorkbench,
                     onNewChatWithModel = ::newChatWithModel,
                     onNewChat = openNewChat,
+                    onOpenSlidesLibrary = onOpenSlidesLibrary,
+                    slidesCreateRequest = slidesCreateRequest,
+                    onSlidesCreateRequestHandled = { slidesCreateRequest = 0 },
+                    onOpenSlidesConversation = { conversation ->
+                        scope.launch {
+                            val id = com.molagpt.app.core.storage.SyncMapper.sessionIdOf(conversation)
+                            if (container.sessionRepository.get(id) == null) container.syncEngine.syncNow(historyScope)
+                            if (container.credentialStore.historyIdentity.value == historyScope) {
+                                if (container.sessionRepository.get(id) != null) {
+                                    currentSessionId = id
+                                    desktopTarget = null
+                                } else snackbar.showSnackbar("找不到该演示文稿的原对话")
+                            }
+                        }
+                    },
                     drawerOpen = drawerOpen,
                     desktopTargets = desktopTargets,
                     desktopModels = desktopModels,
@@ -1556,8 +1684,16 @@ private fun ChatHost(
                 desktopLoadError = desktopLoadError,
                 desktopLoginRequired = !account.loggedIn,
                 desktopPairingInProgress = pairingDesktopId != null,
+                onOpenSlidesLibrary = {
+                    drawerOpen = false
+                    onOpenSlidesLibrary()
+                },
                 onDeleteMany = { ids, nextSessionId ->
                     scope.launch {
+                        val expected = container.credentialStore.historyIdentity.value
+                        ids.forEach { id ->
+                            runCatching { container.backgroundStreamManager.stopAndDiscardSession(id, expected) }
+                        }
                         val deleted = sessionVm.deleteAll(ids)
                         container.sessionDraftStore.clearAll(deleted)
                         if (currentSessionId in ids) {

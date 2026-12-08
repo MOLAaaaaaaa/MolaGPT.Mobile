@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import com.molagpt.app.core.network.SlidesApi
+import com.molagpt.app.core.network.SlidesHttpException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +57,9 @@ internal class SlidesPainter(
 ) {
     private val loads = HashMap<String, Deferred<Unit>>()
     private val rendering = Semaphore(2)
+    private val previews = object : LruCache<Pair<Int, String>, Bitmap>(16 shl 20) {
+        override fun sizeOf(key: Pair<Int, String>, value: Bitmap) = value.byteCount
+    }
     /** 有图片读不到时调用，由界面提示。 */
     var onMissingImage: () -> Unit = {}
 
@@ -64,10 +68,34 @@ internal class SlidesPainter(
      */
     data class RenderedPage(val bitmap: Bitmap, val complete: Boolean)
 
-    suspend fun render(deck: JsonObject, slide: JsonObject, widthPx: Int, revision: Int): RenderedPage {
+    suspend fun render(
+        deck: JsonObject,
+        slide: JsonObject,
+        widthPx: Int,
+        revision: Int,
+        useServerThumbnail: Boolean = false,
+    ): RenderedPage {
+        var previewUnavailable = false
+        if (useServerThumbnail && usesServerPreview(deck, slide, revision)) {
+            val key = revision to slide.id
+            try {
+                val bitmap = previews.get(key) ?: rendering.withPermit {
+                    previews.get(key) ?: api.preview(id, slide.id, revision).let { bytes ->
+                        (BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: throw IOException("无法读取页面预览"))
+                            .also { previews.put(key, it) }
+                    }
+                }
+                return RenderedPage(bitmap, true)
+            } catch (error: SlidesHttpException) {
+                val status = error.status
+                if (status != null && status != 429 && status < 500) throw error
+                previewUnavailable = true
+            }
+        }
         val images = HashMap<String, Bitmap?>()
+        val assets = deck.assets.associateBy { it.id }
         for ((assetId, hash) in slideAssetHashes(deck, slide)) {
-            images[assetId] = hash?.let { image(it, revision) }
+            images[assetId] = hash?.let { image(it, revision, assets[assetId]?.obj) }
         }
         val svg = core.svg(layoutOf(deck), slide.toString())
         val families = FAMILY.findAll(svg).flatMap { m -> m.groupValues[1].split(',').map { it.trim().trim('\'', '"') } }
@@ -75,12 +103,30 @@ internal class SlidesPainter(
         if (families.isNotEmpty()) SlidesRuntime.scope.launch { fonts.ensure(families) }
         return rendering.withPermit {
             val bitmap = withContext(Dispatchers.Default) { SlideSvgRenderer(fonts) { images[it] }.render(svg, widthPx) }
-            RenderedPage(bitmap, images.values.none { it == null })
+            RenderedPage(bitmap, !previewUnavailable && images.values.none { it == null })
         }
     }
 
-    private suspend fun image(sha: String, revision: Int): Bitmap? {
-        SlidesRuntime.images.get(sha)?.let { return it }
+    fun usesServerPreview(deck: JsonObject, slide: JsonObject, revision: Int): Boolean {
+        if (revision <= 0) return false
+        val used = usedAssets(slide)
+        val usesNewFormat = deck["fonts"].arr.orEmpty().isNotEmpty() || deck.assets.any { asset ->
+            asset.id in used && asset.obj?.get("mime").str == "image/svg+xml"
+        }
+        if (!usesNewFormat) return false
+        if (revision != draft.revision) return true
+        val saved = draft.base
+        return saved.slides.firstOrNull { it.id == slide.id }?.visual() == slide.visual() &&
+            listOf("size", "theme", "fonts", "assets").all { saved[it] == deck[it] }
+    }
+
+    suspend fun prepareTextEdit(deck: JsonObject, slide: JsonObject, revision: Int) {
+        for (hash in slideAssetHashes(deck, slide).values.filterNotNull().toSet()) {
+            loadImageFile(hash, revision)
+        }
+    }
+
+    private suspend fun loadImageFile(sha: String, revision: Int): File? {
         val file = draft.assetFile(sha)
         if (!file.isFile) {
             val pending = loads[sha] ?: SlidesRuntime.scope.async {
@@ -95,7 +141,20 @@ internal class SlidesPainter(
                 if (loads[sha] === pending) loads.remove(sha)
             }
         }
-        val bitmap = withContext(Dispatchers.IO) { decode(file) } ?: return null
+        return file
+    }
+
+    private suspend fun image(sha: String, revision: Int, asset: JsonObject?): Bitmap? {
+        SlidesRuntime.images.get(sha)?.let { return it }
+        val file = loadImageFile(sha, revision) ?: return null
+        val bitmap = withContext(Dispatchers.IO) {
+            if (asset?.get("mime").str == "image/svg+xml") {
+                val width = asset?.get("width").num().coerceAtLeast(1.0)
+                val height = asset?.get("height").num().coerceAtLeast(1.0)
+                val target = (MAX_IMAGE_SIDE * width / maxOf(width, height)).toInt().coerceAtLeast(1)
+                SlideSvgRenderer(fonts) { null }.render(file.readText(), target)
+            } else decode(file)
+        } ?: return null
         SlidesRuntime.images.put(sha, bitmap)
         return bitmap
     }

@@ -1170,6 +1170,24 @@ internal fun List<ChatMessage>.toMessageRows(
         if (message.status == MessageStatus.STREAMING && message.fragments.isEmpty()) {
             addMessageRow { top -> MessageListRow.StreamingPlaceholder(message.messageId, top) }
         }
+        if (message.status == MessageStatus.STOPPED && bodyFragments.all {
+                it is MessageFragment.Text && it.isVisuallyEmpty()
+            }
+        ) {
+            addMessageRow { top ->
+                MessageListRow.Fragment(
+                    messageId = message.messageId,
+                    fragment = MessageFragment.Error(
+                        id = "stopped-empty",
+                        message = "已停止生成，未产生回答",
+                        type = "stream_stopped",
+                        action = "retry",
+                    ),
+                    streamingTail = false,
+                    topPaddingDp = top,
+                )
+            }
+        }
 
         // 助手消息（非流式、有内容）下方追加操作栏：复制 + 重新生成（仅最后一条可重新生成）。
         if (message.role == Role.ASSISTANT && message.status != MessageStatus.STREAMING &&

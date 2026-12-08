@@ -32,7 +32,11 @@ object ViewModelFactories {
     }
 
     fun session(container: AppContainer) = factory {
-        SessionViewModel(container.sessionRepository, container.personaRepository)
+        SessionViewModel(
+            container.sessionRepository,
+            container.personaRepository,
+            onSessionMutated = container.syncEngine::schedulePush,
+        )
     }
 
     fun agentControl(container: AppContainer) = factory {
@@ -188,6 +192,7 @@ object ViewModelFactories {
                 draftStore = container.sessionDraftStore,
                 slidesSummaryStore = container.slidesSummaryStore,
                 savedState = createSavedStateHandle(),
+                onReconcileSession = { sid -> container.reconcileSessionRuns(sid) },
             )
         }
     }

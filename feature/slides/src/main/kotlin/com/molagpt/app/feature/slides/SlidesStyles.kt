@@ -140,7 +140,7 @@ internal fun tableHasSpans(t: JsonObject): Boolean = t["rows"].arr.orEmpty().any
     row.obj?.get("cells").arr.orEmpty().any { c -> c.obj?.get("colspan").num(1.0) > 1 || c.obj?.get("rowspan").num(1.0) > 1 }
 }
 
-/** 主题文字色与背景色在前，然后是文稿里出现次数最多的颜色。 */
+/** 主题文字色、背景色与色板在前，然后是文稿里出现次数最多的颜色。 */
 internal fun deckColors(deck: JsonObject): List<String> {
     val counts = HashMap<String, Int>()
     fun visit(node: JsonElement?) {
@@ -155,7 +155,9 @@ internal fun deckColors(deck: JsonObject): List<String> {
     }
     visit(deck["slides"])
     val theme = deck["theme"].obj
-    val first = listOfNotNull(theme?.get("textColor").str, theme?.get("background").str).filter(::isHexColor).map { it.uppercase() }
+    val palette = theme?.get("palette").arr.orEmpty().mapNotNull { it.str }
+    val first = (listOfNotNull(theme?.get("textColor").str, theme?.get("background").str) + palette)
+        .filter(::isHexColor).map { it.uppercase() }.distinct()
     return (first + counts.entries.sortedByDescending { it.value }.map { it.key }.filter { it !in first }).distinct().take(16)
 }
 

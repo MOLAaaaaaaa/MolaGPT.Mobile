@@ -29,6 +29,6 @@ internal class ServerToolActions(
 internal val LocalServerToolActions = staticCompositionLocalOf<ServerToolActions?> { null }
 
 internal fun MessageFragment.ToolCall.openableSlidesId() = serverTool?.slidesId?.takeIf {
-    status == ToolStatus.SUCCESS && (name == "slides_create" || name == "slides_edit") &&
+    status == ToolStatus.SUCCESS && (name == "slides_create" || name == "slides_edit" || name == "slides_import") &&
         ServerToolApi.isPresentationId(it)
 }

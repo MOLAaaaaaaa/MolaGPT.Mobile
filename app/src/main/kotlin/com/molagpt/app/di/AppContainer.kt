@@ -1,6 +1,8 @@
 package com.molagpt.app.di
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import com.molagpt.app.AgentNotificationController
 import com.molagpt.app.AgentNotificationMonitor
@@ -63,7 +65,9 @@ import com.molagpt.app.core.storage.PersonaRepository
 import com.molagpt.app.core.storage.SessionRepository
 import com.molagpt.app.core.storage.SettingsStore
 import com.molagpt.app.core.storage.SkillRepository
+import com.molagpt.app.core.storage.StreamTaskRecord
 import com.molagpt.app.core.storage.SyncEngine
+import com.molagpt.app.core.storage.SyncMapper
 import com.molagpt.app.core.storage.TracksToggle
 import com.molagpt.app.core.storage.allModels
 import com.molagpt.app.feature.auth.MolaGptAuthService
@@ -113,6 +117,7 @@ class AppContainer(
 ) {
     val dispatchers: DispatcherProvider = DefaultDispatchers
     private val applicationScope = CoroutineScope(SupervisorJob() + dispatchers.io)
+    private val reconcileMutex = Mutex()
 
     /** Application context（供需要读 ContentResolver 的 VM，如图片附件读取）。 */
     val appContext: Context = context.applicationContext
@@ -282,6 +287,7 @@ class AppContainer(
         shortTokenManager = shortTokenManager,
         dispatchers = dispatchers,
         accountTokenProvider = { credentialStore.sessionTokens()?.accessToken },
+        clientIdProvider = { settingsStore.cachedStreamClientIdOrNull() },
     )
 
     /**
@@ -649,6 +655,37 @@ class AppContainer(
         },
         memoryConsolidator = { sessionId -> byokMemoryConsolidator.onTurnFinished(sessionId) },
         onOfficialSettled = { syncEngine.schedulePush(it) },
+        onPlaceholderPersisted = { sessionId, expected ->
+            applicationScope.launch {
+                if (credentialStore.historyIdentity.value != expected || !expected.canSync) return@launch
+                repeat(3) { attempt ->
+                    val outcome = syncEngine.pushConversationNow(sessionId, allowStreaming = true, expected = expected)
+                    if (outcome.confirmed || outcome.status == SyncEngine.PushStatus.SKIPPED) return@launch
+                    delay(1_000L shl attempt)
+                }
+            }
+        },
+        onOfficialSettledRun = { sessionId, runId, privacy, dispatched, settledByOtherClient, expected ->
+            applicationScope.launch {
+                if (credentialStore.historyIdentity.value != expected) return@launch
+                if (settledByOtherClient) {
+                    syncEngine.refreshConversationRun(sessionId, runId, expected = expected)
+                    return@launch
+                }
+                if (privacy) {
+                    if (dispatched) chatRepository.ackStreamRun(runId, expected)
+                    return@launch
+                }
+                val push = if (expected.canSync) {
+                    syncEngine.pushConversationNow(sessionId, targetRunId = runId, allowStreaming = false, expected = expected)
+                } else {
+                    SyncEngine.PushOutcome(SyncEngine.PushStatus.SKIPPED)
+                }
+                if (dispatched && (push.confirmed || !settingsStore.cloudSyncEnabled())) {
+                    chatRepository.ackStreamRun(runId, expected)
+                }
+            }
+        },
     )
 
     /** 会话级未发送草稿箱（内存隔离，跨会话切换与二级页往返保留）。 */
@@ -761,6 +798,10 @@ class AppContainer(
         foregroundSessionId.value = sessionId
     }
 
+    fun requestCloudCatchUp(expected: HistoryIdentity) {
+        if (expected.canSync) applicationScope.launch { syncEngine.syncIfStale(expected) }
+    }
+
     fun setForegroundAgentSession(sessionId: String?) {
         foregroundAgentSessionId.value = sessionId
     }
@@ -840,10 +881,34 @@ class AppContainer(
         }
 
         applicationScope.launch {
+            runCatching { settingsStore.streamClientId() }
+        }
+
+        applicationScope.launch {
             combine(appForeground, credentialStore.historyIdentity) { foreground, expected ->
                 expected.takeIf { foreground && it.canReadOfficial }
             }.collectLatest { expected ->
-                if (expected != null) reconcileStreamTasks(expected)
+                if (expected != null) {
+                    requestCloudCatchUp(expected)
+                    reconcileStreamTasks(expected)
+                }
+            }
+        }
+
+        // 网络恢复后重新对账离线停止意图、在途流与跨端 Run。
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        val expected = credentialStore.historyIdentity.value
+                        if (!expected.canReadOfficial) return
+                        if (expected.canSync) applicationScope.launch { syncEngine.syncNow(expected) }
+                        applicationScope.launch {
+                            reconcileStreamTasks(expected)
+                        }
+                    }
+                })
             }
         }
 
@@ -856,6 +921,8 @@ class AppContainer(
         applicationScope.launch {
             credentialStore.historyIdentity.collectLatest { expected ->
                 slidesSummaryStore.clear()
+                serverToolApi.slides.clearUserCache()
+                com.molagpt.app.feature.chat.SlidesThumbnailCache.clearUserEntries()
                 backgroundStreamManager.cancelStaleOfficialTasks(expected).joinAll()
                 if (expected.resetPending) {
                     while (credentialStore.historyIdentity.value == expected) {
@@ -874,7 +941,7 @@ class AppContainer(
                             delay(2_000)
                         }
                     }
-                } else if (expected.canSync) syncEngine.syncNow(expected)
+                } else if (expected.canSync) syncEngine.syncIfStale(expected)
             }
         }
 
@@ -942,28 +1009,223 @@ class AppContainer(
         }
     }
 
+    suspend fun reconcileSessionRuns(sessionId: String) {
+        val expected = credentialStore.historyIdentity.value
+        if (!expected.canReadOfficial) return
+        reconcileStreamTasks(expected, focusSessionId = sessionId)
+    }
+
     /**
-     * 启动对账：读出被杀前落库的在途任务，向服务端 stream_cache 查状态——
-     * completed/streaming 则 resume(offset=0) 续接补收，其余（停止/过期/不存在）清理任务。
+     * 协议 v2 启动/切会话/断网恢复对账：
+     * 1) 重试本地未送达的离线停止意图；
+     * 2) 拉取服务端 stream_runs 列表，续接在途流、补写已结束未 ack 的 Run（含 run_seed 跨端发现）；
+     * 3) 另一端已 ack 时强刷云端正文；本地孤儿任务按 404 安全收尾。
      */
-    private suspend fun reconcileStreamTasks(expected: HistoryIdentity) {
-        val tasks = chatRepository.loadStreamTasks(expected)
-        if (expected != credentialStore.historyIdentity.value) return
-        for (record in tasks) {
+    private suspend fun reconcileStreamTasks(
+        expected: HistoryIdentity,
+        focusSessionId: String? = null,
+    ) = reconcileMutex.withLock {
+        if (expected != credentialStore.historyIdentity.value || !expected.canReadOfficial) return@withLock
+        runCatching { settingsStore.streamClientId() }
+
+        val localTasks = chatRepository.loadStreamTasks(expected)
+        val localByRunId = localTasks.associateBy { it.streamSessionId }
+        for (record in localTasks) {
             if (record.providerKind == ProviderKind.BYOK) {
                 runCatching { chatRepository.removeStreamTask(record.sessionId, record.streamSessionId, expected) }
                 continue
             }
-            if (expected != credentialStore.historyIdentity.value || backgroundStreamManager.isStreaming(record.sessionId)) continue
-            val status = withContext(com.molagpt.app.core.network.HistoryRequest { expected == credentialStore.historyIdentity.value }) {
-                chatService.checkStreamStatus(record.streamSessionId)
+            if (record.stopRequested && !backgroundStreamManager.isStreaming(record.sessionId)) {
+                runCatching {
+                    chatRepository.stopRun(record.sessionId, record.streamSessionId, record.stopCursor ?: record.confirmedCursor, expected)
+                }.onFailure { Logger.w("AppContainer", "离线停止补发失败 run=${record.streamSessionId}", it) }
             }
-            when (status?.status) {
-                "completed", "streaming" -> {
-                    if (status.conversationId == record.conversationId) backgroundStreamManager.resume(record, expected)
-                    else chatRepository.removeStreamTask(record.sessionId, record.streamSessionId, expected)
+        }
+
+        val serverRuns = chatRepository.listStreamRuns(expected) ?: return@withLock
+        if (expected != credentialStore.historyIdentity.value) return@withLock
+        val cloudSyncOn = expected.canSync && runCatching { settingsStore.cloudSyncEnabled() }.getOrDefault(false)
+        val seenRunIds = HashSet<String>()
+
+        for (run in serverRuns) {
+            if (expected != credentialStore.historyIdentity.value) return@withLock
+            seenRunIds.add(run.runId)
+            val convId = run.conversationId?.takeIf { it.isNotBlank() } ?: continue
+            val sessionId = SyncMapper.sessionIdOf(convId)
+            if (backgroundStreamManager.isStreaming(sessionId)) continue
+
+            val localTask = localByRunId[run.runId]
+            val localConv = database.conversationDao().officialById(sessionId)
+            if (localConv?.deletedAt != null) {
+                if (run.status == "running" || run.status == "streaming" || run.status == "stopping") {
+                    runCatching { chatRepository.stopRun(sessionId, run.runId, run.stopCursor, expected) }
+                        .onFailure { Logger.w("AppContainer", "停止已删会话 Run 失败 run=${run.runId}", it) }
                 }
-                "missing", "stopped", "cancelled" -> chatRepository.removeStreamTask(record.sessionId, record.streamSessionId, expected)
+                runCatching { chatRepository.removeStreamTask(sessionId, run.runId, expected) }
+                    .onFailure { Logger.w("AppContainer", "清理已删会话任务失败 run=${run.runId}", it) }
+                continue
+            }
+
+            val localMsg = chatRepository.findMessageByRunId(sessionId, run.runId)
+            if (run.privacy && localTask == null && localMsg == null) continue
+
+            val isRunning = run.status == "running" || run.status == "streaming" || run.status == "stopping"
+            if (isRunning) {
+                val shouldAttach = localTask != null ||
+                    localMsg != null ||
+                    sessionId == focusSessionId ||
+                    (cloudSyncOn && run.hasSeed)
+                if (!shouldAttach) continue
+
+                val targetMsg = localMsg ?: run {
+                    if (!run.privacy && cloudSyncOn) {
+                        syncEngine.loadConversationIfNeeded(sessionId, expected, forceRefresh = true)
+                        chatRepository.findMessageByRunId(sessionId, run.runId)
+                    } else null
+                } ?: run {
+                    if (!run.privacy && run.hasSeed) {
+                        val seed = chatRepository.fetchStreamSeed(run.runId, expected)
+                        seed?.let { chatRepository.materializeRunSeed(convId, run.runId, it, run.model, run.startedAt, expected) }
+                    } else null
+                } ?: continue
+
+                val record = localTask ?: StreamTaskRecord(
+                    sessionId = sessionId,
+                    streamSessionId = run.runId,
+                    conversationId = convId,
+                    assistantMessageId = targetMsg.messageId,
+                    modelId = run.model ?: targetMsg.model ?: "auto",
+                    modelDisplayName = targetMsg.metadata["modelDisplayName"],
+                    apiUrl = modelRegistry.apiUrlFor(null, run.model ?: "auto"),
+                    createdAt = if (run.startedAt > 0L) run.startedAt * 1_000L else System.currentTimeMillis(),
+                ).also { rec ->
+                    runCatching {
+                        database.streamTaskDao().upsert(
+                            com.molagpt.app.core.storage.entity.StreamTaskEntity(
+                                sessionId = rec.sessionId,
+                                streamSessionId = rec.streamSessionId,
+                                conversationId = rec.conversationId,
+                                assistantMessageId = rec.assistantMessageId,
+                                modelId = rec.modelId,
+                                modelDisplayName = rec.modelDisplayName,
+                                providerId = rec.providerId,
+                                providerKind = rec.providerKind.name,
+                                apiUrl = rec.apiUrl,
+                                createdAt = rec.createdAt,
+                                confirmedCursor = rec.confirmedCursor,
+                                stopRequested = run.stopRequested,
+                                stopCursor = run.stopCursor,
+                                kind = rec.kind,
+                                continuePrefix = rec.continuePrefix,
+                            ),
+                        )
+                    }
+                }
+                backgroundStreamManager.resume(record, expected, privacyMode = run.privacy)
+                continue
+            }
+
+            // Terminal server run (completed / stopped / error / lost)
+            val localUnsettled = localTask != null || localMsg?.status == com.molagpt.app.core.model.MessageStatus.STREAMING
+            if (run.acked) {
+                if (localUnsettled && !run.privacy && cloudSyncOn
+                    && syncEngine.refreshConversationRun(sessionId, run.runId, expected = expected)
+                ) {
+                    runCatching { chatRepository.removeStreamTask(sessionId, run.runId, expected) }
+                }
+                continue
+            }
+
+            if (run.protocol < 2) continue
+            if (!run.claimMine && !run.claimFree) continue
+            if (!localUnsettled && !run.hasSeed && !cloudSyncOn) continue
+
+            if (!run.privacy) {
+                val claim = chatRepository.claimStreamRun(run.runId, release = false, scope = expected) ?: continue
+                if (claim.acked) {
+                    if (cloudSyncOn && syncEngine.refreshConversationRun(sessionId, run.runId, expected = expected)) {
+                        runCatching { chatRepository.removeStreamTask(sessionId, run.runId, expected) }
+                    }
+                    continue
+                }
+                if (!claim.granted && !claim.notFound) continue
+            }
+
+            val full = chatRepository.fetchFullStreamLog(run.runId, includeSeed = true, scope = expected) ?: continue
+            val (rawSse, logPage) = full
+            if (logPage.notFound) continue
+
+            val targetMsg = localMsg ?: run {
+                if (!run.privacy && cloudSyncOn) {
+                    syncEngine.loadConversationIfNeeded(sessionId, expected, forceRefresh = true)
+                    chatRepository.findMessageByRunId(sessionId, run.runId)
+                } else null
+            } ?: run {
+                val seed = logPage.seed ?: if (run.hasSeed) chatRepository.fetchStreamSeed(run.runId, expected) else null
+                if (!run.privacy && seed != null) {
+                    chatRepository.materializeRunSeed(convId, run.runId, seed, run.model, run.startedAt, expected)
+                } else null
+            } ?: continue
+
+            val seedKind = (logPage.seed?.get("kind") as? kotlinx.serialization.json.JsonPrimitive)?.content ?: localTask?.kind ?: "turn"
+            val isContinue = seedKind == "continue"
+            val isRegen = isContinue || seedKind == "retry"
+            val continuePrefix = localTask?.continuePrefix
+                ?: (logPage.seed?.get("continue_prefix") as? kotlinx.serialization.json.JsonPrimitive)?.content
+            val modelId = localTask?.modelId
+                ?: (logPage.seed?.get("model") as? kotlinx.serialization.json.JsonPrimitive)?.content
+                ?: run.model
+            val modelLabel = localTask?.modelDisplayName
+                ?: (logPage.seed?.get("model_label") as? kotlinx.serialization.json.JsonPrimitive)?.content
+                ?: modelId
+
+            val applied = chatRepository.settleRecoveredRun(
+                sessionId = sessionId,
+                runId = run.runId,
+                rawSse = rawSse,
+                finalStatus = run.status,
+                modelId = modelId,
+                modelLabel = modelLabel,
+                continuePrefix = continuePrefix,
+                isRegen = isRegen,
+                isContinue = isContinue,
+                startedAtMs = if (run.startedAt > 0L) run.startedAt * 1_000L else System.currentTimeMillis(),
+                targetMessageId = targetMsg.messageId,
+                expected = expected,
+            )
+            if (!applied) continue
+
+            if (run.privacy || !cloudSyncOn) {
+                chatRepository.ackStreamRun(run.runId, expected)
+            } else {
+                val push = syncEngine.pushConversationNow(sessionId, targetRunId = run.runId, allowStreaming = false, expected = expected)
+                if (push.confirmed) chatRepository.ackStreamRun(run.runId, expected)
+            }
+        }
+
+        // Handle local tasks whose server run was not in list (check 404).
+        for (record in localTasks) {
+            if (expected != credentialStore.historyIdentity.value) return@withLock
+            if (record.providerKind != ProviderKind.MOLAGPT) continue
+            if (record.streamSessionId in seenRunIds || backgroundStreamManager.isStreaming(record.sessionId)) continue
+            val full = chatRepository.fetchFullStreamLog(record.streamSessionId, includeSeed = false, scope = expected) ?: continue
+            if (full.second.notFound) {
+                val status = if (record.stopRequested) "stopped" else "lost"
+                chatRepository.settleRecoveredRun(
+                    sessionId = record.sessionId,
+                    runId = record.streamSessionId,
+                    rawSse = "",
+                    finalStatus = status,
+                    modelId = record.modelId,
+                    modelLabel = record.modelDisplayName,
+                    continuePrefix = record.continuePrefix,
+                    isRegen = record.kind == "retry" || record.kind == "continue",
+                    isContinue = record.kind == "continue",
+                    startedAtMs = record.createdAt,
+                    targetMessageId = record.assistantMessageId,
+                    expected = expected,
+                )
+                if (cloudSyncOn) syncEngine.pushConversationNow(record.sessionId, targetRunId = record.streamSessionId, allowStreaming = false, expected = expected)
             }
         }
     }

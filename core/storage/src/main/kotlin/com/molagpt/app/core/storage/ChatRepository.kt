@@ -2,6 +2,7 @@ package com.molagpt.app.core.storage
 
 import androidx.room.withTransaction
 import com.molagpt.app.core.common.DispatcherProvider
+import com.molagpt.app.core.common.Logger
 import com.molagpt.app.core.model.ChatMessage
 import com.molagpt.app.core.model.ServerSubagents
 import com.molagpt.app.core.model.ChatMessageMetadataKeys
@@ -21,7 +22,20 @@ import com.molagpt.app.core.model.Usage
 import com.molagpt.app.core.network.ChatService
 import com.molagpt.app.core.network.ChatStreamController
 import com.molagpt.app.core.network.HistoryRequest
+import com.molagpt.app.core.network.ServerStreamRun
+import com.molagpt.app.core.network.StreamClaimResult
+import com.molagpt.app.core.network.StreamLogResult
+import com.molagpt.app.core.network.StreamRunPolicy
+import com.molagpt.app.core.network.StreamStopResult
 import com.molagpt.app.core.network.webTypingPaced
+import com.molagpt.app.core.storage.entity.ConversationEntity
+import kotlinx.coroutines.delay
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
@@ -108,6 +122,87 @@ class ChatRepository(
         if (scope != identity.value || conversationDao.getById(sessionId, scope.canReadOfficial)?.providerKind != ProviderKind.MOLAGPT.name) return
         withContext(HistoryRequest { scope == identity.value }) { chatService.stopGeneration(streamSessionId) }
     }
+
+    suspend fun stopRun(
+        sessionId: String,
+        runId: String,
+        stopCursor: Long?,
+        scope: HistoryIdentity,
+    ): StreamStopResult? {
+        if (scope != identity.value) return null
+        return withContext(HistoryRequest { scope == identity.value }) {
+            chatService.stopRun(runId, stopCursor)
+        }
+    }
+
+    suspend fun listStreamRuns(scope: HistoryIdentity = identity.value): List<ServerStreamRun>? {
+        if (scope != identity.value || !scope.canReadOfficial) return null
+        return withContext(HistoryRequest { scope == identity.value }) {
+            chatService.listStreamRuns()
+        }
+    }
+
+    suspend fun claimStreamRun(
+        runId: String,
+        release: Boolean = false,
+        scope: HistoryIdentity = identity.value,
+    ): StreamClaimResult? {
+        if (scope != identity.value || !scope.canReadOfficial) return null
+        return withContext(HistoryRequest { scope == identity.value }) {
+            chatService.claimStreamRun(runId, release)
+        }
+    }
+
+    suspend fun ackStreamRun(runId: String, scope: HistoryIdentity = identity.value): Boolean {
+        if (scope != identity.value || !scope.canReadOfficial) return false
+        return withContext(HistoryRequest { scope == identity.value }) {
+            chatService.ackStreamRun(runId)
+        }
+    }
+
+    suspend fun fetchFullStreamLog(
+        runId: String,
+        includeSeed: Boolean = false,
+        scope: HistoryIdentity = identity.value,
+    ): Pair<String, StreamLogResult>? {
+        if (scope != identity.value || !scope.canReadOfficial) return null
+        return withContext(HistoryRequest { scope == identity.value }) {
+            chatService.fetchFullStreamLog(runId, includeSeed)
+        }
+    }
+
+    suspend fun fetchStreamSeed(runId: String, scope: HistoryIdentity = identity.value): JsonObject? {
+        if (scope != identity.value || !scope.canReadOfficial) return null
+        return withContext(HistoryRequest { scope == identity.value }) {
+            chatService.fetchStreamSeed(runId)
+        }
+    }
+
+    suspend fun findMessageByRunId(sessionId: String, runId: String): ChatMessage? = withContext(dispatchers.io) {
+        messageDao.getAllBySession(sessionId, includeOfficial)
+            .lastOrNull { SyncMapper.parseStreamRunId(it.metadataJson) == runId }
+            ?.toDomain()
+    }
+
+    suspend fun hasUnsettledOfficialRun(sessionId: String): Boolean = withContext(dispatchers.io) {
+        if (streamTaskDao.hasOfficialTask(sessionId)) return@withContext true
+        messageDao.getAllBySession(sessionId, includeOfficial).any { entity ->
+            entity.role == Role.ASSISTANT.name &&
+                (entity.status == MessageStatus.STREAMING.name ||
+                    SyncMapper.parseStreamRunStatus(entity.metadataJson) == "streaming")
+        }
+    }
+
+    suspend fun markStreamTaskStopRequested(sessionId: String, streamSessionId: String, stopCursor: Long?) =
+        withContext(dispatchers.io) {
+            streamTaskDao.markStopRequested(sessionId, streamSessionId, stopCursor)
+        }
+
+    suspend fun getStreamTaskForSession(sessionId: String): StreamTaskRecord? =
+        withContext(dispatchers.io) { streamTaskDao.getBySession(sessionId)?.toRecord() }
+
+    suspend fun deleteStreamTasksForSession(sessionId: String) =
+        withContext(dispatchers.io) { streamTaskDao.deleteBySession(sessionId) }
 
     suspend fun messageCount(sessionId: String): Int =
         withContext(dispatchers.io) { messageDao.count(sessionId, includeOfficial) }
@@ -245,12 +340,34 @@ class ChatRepository(
         assistantMessageId: String,
         priorAttempts: List<RetryAttempt> = emptyList(),
         scope: HistoryIdentity = identity.value,
+        onDispatched: () -> Unit = {},
+        onCursor: (Long) -> Unit = {},
+        onRunEnded: (String, Long?) -> Unit = { _, _ -> },
+        onSettledByOtherClient: () -> Unit = {},
+        wasExplicitStop: () -> Boolean = { false },
     ): Flow<ChatMessage> = flow {
         val official = request.providerKind == ProviderKind.MOLAGPT
         if (conversationDao.getById(request.sessionId, scope.canReadOfficial)?.providerKind != request.providerKind.name ||
             (official && (scope != identity.value || !streamTaskDao.owns(request.sessionId, request.streamSessionId)))
         ) return@flow
         val start = System.currentTimeMillis()
+        val initialMeta = buildMap {
+            put("modelDisplayName", request.modelDisplayName ?: request.modelId)
+            put("providerId", request.providerId)
+            if (official) {
+                put(
+                    SyncMapper.META_STREAM_RUN,
+                    SyncMapper.streamRunJson(
+                        runId = request.streamSessionId,
+                        status = "streaming",
+                        startedAt = start,
+                        regen = request.isRegen || priorAttempts.isNotEmpty(),
+                        modelId = request.modelId,
+                        modelLabel = request.modelDisplayName ?: request.modelId,
+                    ),
+                )
+            }
+        }
         var msg = ChatMessage(
             messageId = assistantMessageId,
             sessionId = request.sessionId,
@@ -259,12 +376,7 @@ class ChatRepository(
             createdAt = start,
             updatedAt = start,
             model = request.modelId,
-            // 不写 pending 文案：等首 token 的反馈交给正文位置的骨架屏，头部行从头到尾都显示模型名，
-            // 首 token 到达时头部零变化。pending 字段留给真正有增量信息的场景——重试进度、工具命令标签。
-            metadata = mapOf(
-                "modelDisplayName" to (request.modelDisplayName ?: request.modelId),
-                "providerId" to request.providerId,
-            ),
+            metadata = initialMeta,
         )
         var firstTokenAt: Long? = null
         var pricing: com.molagpt.app.core.model.ModelPricing? = null
@@ -272,14 +384,18 @@ class ChatRepository(
         var processed = false
         var checkpointId: String? = null
         var slimTurns = 0
+        var dispatched = false
+        var confirmedCursor = 0L
+        var lastCursorPersistAt = 0L
+        var runEndStatus: String? = null
+        var runEndStopCursor: Long? = null
+        var settledByOtherClient = false
         try {
             emit(msg)
             if (request.providerKind == ProviderKind.BYOK) pricing = pricingResolver(request.providerId, request.modelId)
-            // 压缩进度不写进这条回答：对话页从压缩器读，显示在回答上方。
             val compactor = contextCompactor.takeIf { request.providerKind == ProviderKind.BYOK }
             var outgoing = request
             if (compactor != null) {
-                // 压缩出任何意外都不该挡住这次发送：退回原样发出。
                 val prepared = try {
                     compactor.prepare(request)
                 } catch (e: CancellationException) {
@@ -291,17 +407,32 @@ class ChatRepository(
                 checkpointId = prepared.checkpointId
                 slimTurns = prepared.slimTurns
             }
-            // 被以超长拒绝时压缩一次再重试。只在回答还没有任何内容时重试：
-            // 工具循环中途超长的话，已经执行过的工具不能再跑一遍。
             var overflowRetried = false
             while (true) {
                 var overflow: com.molagpt.app.core.model.StreamEvent.Failed? = null
                 val events = chatService.sendMessage(outgoing)
                 (if (request.providerKind == ProviderKind.BYOK) events else events.flowOn(HistoryRequest { scope == identity.value })).onEach { event ->
-                    // 在打字动画排队之前保存用量，停止显示时仍保留上游已完成请求的费用。
                     when (event) {
                         is com.molagpt.app.core.model.StreamEvent.UsageUpdate -> usage.set(event.usage)
                         is com.molagpt.app.core.model.StreamEvent.Finish -> event.usage?.let { usage.set(it) }
+                        is com.molagpt.app.core.model.StreamEvent.Dispatched -> {
+                            dispatched = true
+                            onDispatched()
+                        }
+                        is com.molagpt.app.core.model.StreamEvent.Cursor -> {
+                            if (event.cursor > confirmedCursor) confirmedCursor = event.cursor
+                            onCursor(confirmedCursor)
+                            val now = System.currentTimeMillis()
+                            if (official && now - lastCursorPersistAt >= 1_000L) {
+                                lastCursorPersistAt = now
+                                runCatching { streamTaskDao.updateCursor(request.sessionId, request.streamSessionId, confirmedCursor) }
+                            }
+                        }
+                        is com.molagpt.app.core.model.StreamEvent.RunEnded -> {
+                            runEndStatus = event.status
+                            runEndStopCursor = event.stopCursor
+                            onRunEnded(event.status, event.stopCursor)
+                        }
                         else -> Unit
                     }
                 }.webTypingPaced().collect { event ->
@@ -322,7 +453,6 @@ class ChatRepository(
                         return@collect
                     }
                     controller.toCommands(event).forEach { cmd -> msg = applyCommand(msg, cmd) }
-                    // 首个 fragment 落地 = 用户看到第一个字，作为 TTFT 的终点。
                     if (firstTokenAt == null && msg.fragments.isNotEmpty()) {
                         firstTokenAt = System.currentTimeMillis()
                     }
@@ -350,15 +480,24 @@ class ChatRepository(
                 slimTurns = recovered.slimTurns
                 usage.set(null)
             }
+            if (official && runEndStatus == "stopped" && runEndStopCursor != null &&
+                (confirmedCursor > runEndStopCursor!! || wasExplicitStop())
+            ) {
+                val full = runCatching {
+                    withContext(HistoryRequest { scope == identity.value }) {
+                        chatService.fetchFullStreamLog(request.streamSessionId, includeSeed = false)
+                    }
+                }.getOrNull()
+                if (full != null && !full.second.notFound) {
+                    msg = rebuildMessageFromRawSse(msg, full.first, stopped = true, runStatus = "stopped")
+                }
+            }
             if (msg.status == MessageStatus.STREAMING) {
                 msg = applyCommand(msg, DeltaCommand.Fail(com.molagpt.app.core.model.StreamEvent.Failed("连接已结束，回答未完成。")))
             }
-            // 后处理必须赶在版本快照之前：晚一步，存进 retryAttempts 的就是没改写过的原文，
-            // 切回这一版时替换会凭空消失。
             msg = withContext(NonCancellable) { applyPostProcessing(msg) }
             processed = true
             msg = msg.withRequestStats(request.providerKind, usage.get(), start, firstTokenAt, pricing, checkpointId, slimTurns)
-            // 重生成：把本次答案追加为新版本，让 in-flight 帧立即带上版本信息(切换栏才会显示)。
             if (priorAttempts.isNotEmpty()) msg = msg.withAttempts(priorAttempts)
             emit(msg)
         } catch (error: CancellationException) {
@@ -368,22 +507,52 @@ class ChatRepository(
             msg = msg.copy(status = MessageStatus.ERROR)
             throw error
         } finally {
-            // 用户停止或流中出错时上面的分支没跑到：半截文本同样要落成用户看到的样子。
             if (!processed) msg = withContext(NonCancellable) { applyPostProcessing(msg) }
+            val resolvedStatus = when {
+                runEndStatus == "completed" -> MessageStatus.COMPLETE
+                runEndStatus == "stopped" -> MessageStatus.STOPPED
+                msg.status == MessageStatus.STREAMING -> MessageStatus.STOPPED
+                else -> msg.status
+            }
+            val srFinalStatus = runEndStatus ?: when (resolvedStatus) {
+                MessageStatus.COMPLETE -> "completed"
+                MessageStatus.STOPPED -> "stopped"
+                else -> "error"
+            }
+            val updatedMeta = (msg.metadata - setOf("pending", "pendingRecovery")).let { base ->
+                if (!official) base
+                else base + (
+                    SyncMapper.META_STREAM_RUN to SyncMapper.streamRunJson(
+                        runId = request.streamSessionId,
+                        status = srFinalStatus,
+                        startedAt = start,
+                        regen = request.isRegen || priorAttempts.isNotEmpty(),
+                        modelId = request.modelId,
+                        modelLabel = request.modelDisplayName ?: request.modelId,
+                    )
+                )
+            }
             var finalMsg = msg.copy(
-                status = if (msg.status == MessageStatus.STREAMING) MessageStatus.STOPPED else msg.status,
+                status = resolvedStatus,
                 fragments = msg.fragments.withThinkingFinished(),
                 rawText = visibleText(msg),
                 updatedAt = System.currentTimeMillis(),
-                metadata = msg.metadata - setOf("pending", "pendingRecovery"),
+                metadata = updatedMeta,
             )
             if (!processed) finalMsg = finalMsg.withRequestStats(request.providerKind, usage.get(), start, firstTokenAt, pricing, checkpointId, slimTurns)
-            // 用户停止时上面的 success 分支未跑到，这里兜底补版本，避免丢失旧版本。
             if (priorAttempts.isNotEmpty() && !finalMsg.metadata.containsKey(RetryAttempts.KEY_ATTEMPTS)) {
                 finalMsg = finalMsg.withAttempts(priorAttempts)
             }
             withContext(NonCancellable + dispatchers.io) {
-                saveFinalMessage(finalMsg, scope, request.streamSessionId.takeIf { official })
+                if (official && dispatched && !request.privacyMode && scope == identity.value) {
+                    settledByOtherClient = checkSettledByOtherClient(request.streamSessionId, scope)
+                }
+                if (settledByOtherClient) {
+                    streamTaskDao.delete(request.sessionId, request.streamSessionId)
+                    onSettledByOtherClient()
+                } else {
+                    saveFinalMessage(finalMsg, scope, request.streamSessionId.takeIf { official })
+                }
             }
         }
     }.flowOn(dispatchers.io)
@@ -400,10 +569,52 @@ class ChatRepository(
 
     // —— 进程死亡恢复：在途任务持久化 + 续接 ——
 
-    suspend fun persistStreamTask(record: StreamTaskRecord, expected: HistoryIdentity, bodyVersion: Long?): Boolean =
+    suspend fun persistStreamTask(
+        record: StreamTaskRecord,
+        expected: HistoryIdentity,
+        bodyVersion: Long?,
+        priorAttempts: List<RetryAttempt> = emptyList(),
+    ): Boolean =
         withSession(record.sessionId, expected, requireCurrentBody = true, bodyVersion = bodyVersion) {
             if (record.providerKind != ProviderKind.MOLAGPT || !expected.canReadOfficial) return@withSession false
             streamTaskDao.upsert(record.toEntity())
+            val existing = messageDao.getById(record.sessionId, record.assistantMessageId)
+            if (existing == null || existing.status != MessageStatus.STREAMING.name) {
+                val now = System.currentTimeMillis()
+                val placeholderMeta = buildMap {
+                    put("modelDisplayName", record.modelDisplayName ?: record.modelId)
+                    put("providerId", record.providerId)
+                    put(
+                        SyncMapper.META_STREAM_RUN,
+                        SyncMapper.streamRunJson(
+                            runId = record.streamSessionId,
+                            status = "streaming",
+                            startedAt = record.createdAt,
+                            regen = record.kind == "retry" || record.kind == "continue" || priorAttempts.isNotEmpty(),
+                            isContinue = record.kind == "continue",
+                            modelId = record.modelId,
+                            modelLabel = record.modelDisplayName ?: record.modelId,
+                        ),
+                    )
+                    if (priorAttempts.isNotEmpty()) {
+                        put(RetryAttempts.KEY_ATTEMPTS, RetryAttempts.encode(priorAttempts))
+                        put(RetryAttempts.KEY_CURRENT, priorAttempts.lastIndex.toString())
+                    }
+                }
+                val placeholder = ChatMessage(
+                    messageId = record.assistantMessageId,
+                    sessionId = record.sessionId,
+                    role = Role.ASSISTANT,
+                    status = MessageStatus.STREAMING,
+                    createdAt = existing?.createdAt ?: now,
+                    updatedAt = now,
+                    model = record.modelId,
+                    rawText = if (record.kind == "continue") record.continuePrefix.orEmpty() else "",
+                    metadata = placeholderMeta,
+                )
+                messageDao.upsert(placeholder.toEntity(wireHistoryStore))
+                conversationDao.touch(record.sessionId, now, null)
+            }
             true
         } ?: false
 
@@ -416,15 +627,257 @@ class ChatRepository(
         database.withTransaction {
             if (expected != identity.value) return@withTransaction emptyList()
             streamTaskDao.getAll(expected.canReadOfficial).mapNotNull { record ->
-                // Older builds could leave a task behind after saving its final message.
-                if (record.providerKind == ProviderKind.MOLAGPT.name &&
-                    messageDao.createdAtOf(record.sessionId, record.assistantMessageId) != null
-                ) {
-                    streamTaskDao.delete(record.sessionId, record.streamSessionId)
-                    null
-                } else record.toRecord()
+                if (record.providerKind == ProviderKind.MOLAGPT.name) {
+                    val status = messageDao.statusOf(record.sessionId, record.assistantMessageId)
+                    if (status != null && status != MessageStatus.STREAMING.name) {
+                        streamTaskDao.delete(record.sessionId, record.streamSessionId)
+                        return@mapNotNull null
+                    }
+                }
+                record.toRecord()
             }
         }
+
+    private suspend fun checkSettledByOtherClient(runId: String, scope: HistoryIdentity): Boolean {
+        repeat(StreamRunPolicy.CLAIM_MAX_ATTEMPTS) {
+            val claim = try {
+                claimStreamRun(runId, release = false, scope = scope)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                Logger.w("ChatRepository", "claimStreamRun failed run=$runId", e)
+                return false
+            } ?: return false
+            if (claim.notFound || claim.granted) return false
+            if (claim.acked) return true
+            delay(claim.retryInSeconds.coerceIn(StreamRunPolicy.CLAIM_RETRY_MIN_SEC, StreamRunPolicy.CLAIM_RETRY_MAX_SEC) * 1_000L)
+        }
+        return false
+    }
+
+    private fun rebuildMessageFromRawSse(
+        base: ChatMessage,
+        rawSse: String,
+        stopped: Boolean,
+        runStatus: String?,
+        continuePrefix: String? = null,
+    ): ChatMessage {
+        var rebuilt = base.copy(
+            fragments = if (!continuePrefix.isNullOrEmpty()) {
+                listOf(MessageFragment.Text(Ids.newFragmentId(), continuePrefix))
+            } else {
+                emptyList()
+            },
+            status = MessageStatus.STREAMING,
+        )
+        for (ev in chatService.replayRawSse(rawSse, stopped = stopped, runStatus = runStatus)) {
+            controller.toCommands(ev).forEach { cmd -> rebuilt = applyCommand(rebuilt, cmd) }
+        }
+        return rebuilt
+    }
+
+    /** 用服务端 run_seed 补建本地会话与流式占位（跨端发起或发起端尚未推云即退出）。 */
+    suspend fun materializeRunSeed(
+        conversationId: String,
+        runId: String,
+        seed: JsonObject,
+        fallbackModelId: String?,
+        startedAtSec: Long,
+        expected: HistoryIdentity = identity.value,
+    ): ChatMessage? = database.withTransaction {
+        if (expected != identity.value || !expected.canReadOfficial) return@withTransaction null
+        val sessionId = SyncMapper.sessionIdOf(conversationId)
+        val existingConv = conversationDao.officialById(sessionId)
+        if (existingConv?.deletedAt != null) return@withTransaction null
+
+        val all = messageDao.getAllBySession(sessionId, true)
+        all.lastOrNull { SyncMapper.parseStreamRunId(it.metadataJson) == runId }?.let { return@withTransaction it.toDomain() }
+
+        val now = System.currentTimeMillis()
+        val startedMs = if (startedAtSec > 0L) startedAtSec * 1_000L else now
+        val kind = (seed["kind"] as? JsonPrimitive)?.contentOrNull ?: "turn"
+        val modelId = (seed["model"] as? JsonPrimitive)?.contentOrNull ?: fallbackModelId ?: "auto"
+        val modelLabel = (seed["model_label"] as? JsonPrimitive)?.contentOrNull ?: modelId
+        val anchorRunId = (seed["anchor_run_id"] as? JsonPrimitive)?.contentOrNull
+
+        if (existingConv == null) {
+            val rawTitle = (seed["conversation_title"] as? JsonPrimitive)?.contentOrNull
+                ?.takeIf { it.isNotBlank() }
+                ?: extractSeedUserText(seed["user_message"] as? JsonObject).take(30).ifBlank { "新对话" }
+            conversationDao.insert(
+                ConversationEntity(
+                    sessionId = sessionId,
+                    title = rawTitle,
+                    model = modelId,
+                    createdAt = startedMs,
+                    updatedAt = now,
+                    messageCount = 0,
+                    visibleInList = true,
+                    placeholder = false,
+                ),
+            )
+        }
+
+        val srJson = SyncMapper.streamRunJson(
+            runId = runId,
+            status = "streaming",
+            startedAt = startedMs,
+            regen = kind == "retry" || kind == "continue",
+            isContinue = kind == "continue",
+            modelId = modelId,
+            modelLabel = modelLabel,
+        )
+
+        if (kind == "retry" || kind == "continue") {
+            val target = if (!anchorRunId.isNullOrBlank()) {
+                all.lastOrNull { SyncMapper.parseStreamRunId(it.metadataJson) == anchorRunId }
+            } else {
+                all.lastOrNull()?.takeIf { it.role == Role.ASSISTANT.name && it.createdAt <= startedMs }
+            } ?: return@withTransaction null
+            val domain = target.toDomain()
+            val priorAttempts = if (kind == "retry") {
+                RetryAttempts.decode(domain.metadata[RetryAttempts.KEY_ATTEMPTS]).ifEmpty { listOf(RetryAttempts.from(domain)) }
+            } else emptyList()
+            val updatedMeta = domain.metadata + buildMap {
+                put(SyncMapper.META_STREAM_RUN, srJson)
+                put("modelDisplayName", modelLabel)
+                if (priorAttempts.isNotEmpty()) {
+                    put(RetryAttempts.KEY_ATTEMPTS, RetryAttempts.encode(priorAttempts))
+                    put(RetryAttempts.KEY_CURRENT, priorAttempts.lastIndex.toString())
+                }
+            }
+            val updated = domain.copy(
+                status = MessageStatus.STREAMING,
+                model = modelId,
+                updatedAt = now,
+                metadata = updatedMeta,
+            )
+            messageDao.upsert(updated.toEntity(wireHistoryStore))
+            conversationDao.touch(sessionId, now, null)
+            return@withTransaction updated
+        }
+
+        val userSeed = seed["user_message"] as? JsonObject
+        val userText = extractSeedUserText(userSeed)
+        val lastMsg = all.lastOrNull()
+        val floorTs = (lastMsg?.createdAt ?: 0L) + 1L
+        var nextTs = maxOf(startedMs, floorTs)
+        if (userSeed != null && userText.isNotBlank()) {
+            val userTs = (userSeed["timestamp"] as? JsonPrimitive)?.longOrNull ?: nextTs
+            val sameLast = lastMsg?.role == Role.USER.name &&
+                (kotlin.math.abs(lastMsg.createdAt - userTs) <= StreamRunPolicy.USER_SEED_DEDUP_WINDOW_MS || lastMsg.rawText == userText)
+            if (!sameLast) {
+                val persistedUserTs = maxOf(userTs, floorTs)
+                val userEntity = SyncMapper.jsonToMessage(sessionId, userSeed, all.size)
+                    .copy(createdAt = persistedUserTs, updatedAt = persistedUserTs)
+                messageDao.upsert(userEntity)
+                nextTs = maxOf(nextTs, persistedUserTs + 1L)
+            }
+        }
+        val assistantSeedTs = (seed["assistant_timestamp"] as? JsonPrimitive)?.longOrNull
+        val assistantTs = maxOf(assistantSeedTs ?: nextTs, nextTs)
+        val assistantMsg = ChatMessage(
+            messageId = Ids.newMessageId(),
+            sessionId = sessionId,
+            role = Role.ASSISTANT,
+            status = MessageStatus.STREAMING,
+            createdAt = assistantTs,
+            updatedAt = now,
+            model = modelId,
+            rawText = "",
+            metadata = mapOf(
+                "modelDisplayName" to modelLabel,
+                "providerId" to com.molagpt.app.core.model.ProviderIds.MOLAGPT,
+                SyncMapper.META_STREAM_RUN to srJson,
+            ),
+        )
+        messageDao.upsert(assistantMsg.toEntity(wireHistoryStore))
+        conversationDao.touch(sessionId, now, null)
+        assistantMsg
+    }
+
+    /** 将服务端已结束的 Run 日志按 run_id 精确回写到本地原助手消息。 */
+    suspend fun settleRecoveredRun(
+        sessionId: String,
+        runId: String,
+        rawSse: String,
+        finalStatus: String,
+        modelId: String?,
+        modelLabel: String?,
+        continuePrefix: String?,
+        isRegen: Boolean,
+        isContinue: Boolean,
+        startedAtMs: Long,
+        targetMessageId: String?,
+        expected: HistoryIdentity = identity.value,
+    ): Boolean = database.withTransaction {
+        if (expected != identity.value || !expected.canReadOfficial) return@withTransaction false
+        val conv = conversationDao.officialById(sessionId) ?: return@withTransaction false
+        if (conv.deletedAt != null) return@withTransaction false
+
+        val all = messageDao.getAllBySession(sessionId, true)
+        val targetEntity = targetMessageId?.let { tid -> all.firstOrNull { it.messageId == tid } }
+            ?: all.lastOrNull { SyncMapper.parseStreamRunId(it.metadataJson) == runId }
+            ?: return@withTransaction false
+
+        val existing = targetEntity.toDomain()
+        val isStopped = finalStatus == "stopped"
+        val effectivePrefix = if (isContinue) (continuePrefix ?: existing.rawText.orEmpty()) else null
+        var rebuilt = rebuildMessageFromRawSse(
+            base = existing,
+            rawSse = rawSse,
+            stopped = isStopped,
+            runStatus = finalStatus,
+            continuePrefix = effectivePrefix,
+        )
+        val resolvedStatus = when (finalStatus) {
+            "completed" -> MessageStatus.COMPLETE
+            "stopped" -> MessageStatus.STOPPED
+            else -> MessageStatus.ERROR
+        }
+        val priorAttempts = if (isRegen || isContinue) RetryAttempts.decode(existing.metadata[RetryAttempts.KEY_ATTEMPTS]) else emptyList()
+        val srJson = SyncMapper.streamRunJson(
+            runId = runId,
+            status = finalStatus,
+            startedAt = startedAtMs,
+            regen = isRegen || isContinue,
+            isContinue = isContinue,
+            modelId = modelId ?: existing.model,
+            modelLabel = modelLabel ?: existing.metadata["modelDisplayName"],
+        )
+        val now = System.currentTimeMillis()
+        rebuilt = rebuilt.copy(
+            status = resolvedStatus,
+            fragments = rebuilt.fragments.withThinkingFinished(),
+            rawText = visibleText(rebuilt),
+            model = modelId ?: existing.model,
+            updatedAt = now,
+            metadata = (rebuilt.metadata - setOf("pending", "pendingRecovery")) + buildMap {
+                put(SyncMapper.META_STREAM_RUN, srJson)
+                if (!modelLabel.isNullOrBlank()) put("modelDisplayName", modelLabel)
+            },
+        )
+        if (priorAttempts.isNotEmpty()) rebuilt = rebuilt.withAttempts(priorAttempts)
+        messageDao.upsert(rebuilt.toEntity(wireHistoryStore))
+        conversationDao.touch(sessionId, now, rebuilt.rawText?.take(60))
+        streamTaskDao.delete(sessionId, runId)
+        true
+    }
+
+    private fun extractSeedUserText(userSeed: JsonObject?): String {
+        if (userSeed == null) return ""
+        val content = userSeed["content"] ?: return ""
+        if (content is JsonPrimitive) return content.contentOrNull.orEmpty()
+        if (content is JsonArray) {
+            return content.mapNotNull { elem ->
+                val obj = elem as? JsonObject ?: return@mapNotNull null
+                if ((obj["type"] as? JsonPrimitive)?.contentOrNull == "text") {
+                    (obj["text"] as? JsonPrimitive)?.contentOrNull
+                } else null
+            }.joinToString("\n")
+        }
+        return ""
+    }
 
     private suspend fun saveFinalMessage(message: ChatMessage, expected: HistoryIdentity, streamSessionId: String?) {
         withSession(message.sessionId, expected) {
@@ -436,9 +889,8 @@ class ChatRepository(
     }
 
     /**
-     * 续接一个被中断的助手回复：用 [ChatService.resumeStream] 从 offset=0 回放服务端缓存。
-     * 服务端 resume 对「已完成」会回放全文 + sources + [DONE]，对「进行中」会回放已有并继续等待，
-     * 故 offset=0 同时覆盖两种恢复场景。结束/出错都经 finally 落库一次。
+     * 续接一个被中断的助手回复：用 [ChatService.attachStream] 从字节游标 0 续接服务端 v2 Run。
+     * 结束/出错都经 finally 落库一次。
      */
     fun resumeAssistant(
         assistantMessageId: String,
@@ -448,37 +900,106 @@ class ChatRepository(
         model: String?,
         modelDisplayName: String?,
         scope: HistoryIdentity,
+        kind: String = "turn",
+        continuePrefix: String? = null,
+        onCursor: (Long) -> Unit = {},
+        onRunEnded: (String, Long?) -> Unit = { _, _ -> },
+        onSettledByOtherClient: () -> Unit = {},
+        wasExplicitStop: () -> Boolean = { false },
     ): Flow<ChatMessage> = flow {
         if (scope != identity.value || conversationDao.getById(sessionId, scope.canReadOfficial)?.providerKind != ProviderKind.MOLAGPT.name ||
             !streamTaskDao.owns(sessionId, streamSessionId)
         ) return@flow
         val start = System.currentTimeMillis()
+        val existingEntity = messageDao.getById(sessionId, assistantMessageId)
+        val existingDomain = existingEntity?.toDomain()
+        val priorAttempts = if (kind == "retry" || kind == "continue") {
+            RetryAttempts.decode(existingDomain?.metadata?.get(RetryAttempts.KEY_ATTEMPTS))
+        } else emptyList()
+        val initialFrags = if (kind == "continue" && !continuePrefix.isNullOrEmpty()) {
+            listOf(MessageFragment.Text(Ids.newFragmentId(), continuePrefix))
+        } else emptyList()
         var msg = ChatMessage(
             messageId = assistantMessageId,
             sessionId = sessionId,
             role = Role.ASSISTANT,
             status = MessageStatus.STREAMING,
-            createdAt = start,
+            createdAt = existingEntity?.createdAt ?: start,
             updatedAt = start,
             model = model,
+            fragments = initialFrags,
             metadata = mapOf(
                 "pending" to "正在恢复回答",
                 "pendingRecovery" to "true",
                 "modelDisplayName" to (modelDisplayName ?: model ?: ""),
+                SyncMapper.META_STREAM_RUN to SyncMapper.streamRunJson(
+                    runId = streamSessionId,
+                    status = "streaming",
+                    startedAt = existingEntity?.createdAt ?: start,
+                    regen = kind == "retry" || kind == "continue",
+                    isContinue = kind == "continue",
+                    modelId = model,
+                    modelLabel = modelDisplayName ?: model,
+                ),
             ),
         )
         var processed = false
+        var confirmedCursor = 0L
+        var lastCursorPersistAt = 0L
+        var runEndStatus: String? = null
+        var runEndStopCursor: Long? = null
         try {
             emit(msg)
-            chatService.resumeStream(apiUrl, streamSessionId, 0).flowOn(HistoryRequest { scope == identity.value }).webTypingPaced().collect { event ->
-                controller.toCommands(event).forEach { cmd -> msg = applyCommand(msg, cmd) }
-                emit(msg.copy(updatedAt = System.currentTimeMillis()))
+            chatService.attachStream(streamSessionId, 0L)
+                .flowOn(HistoryRequest { scope == identity.value })
+                .onEach { ev ->
+                    when (ev) {
+                        is com.molagpt.app.core.model.StreamEvent.Cursor -> {
+                            if (ev.cursor > confirmedCursor) confirmedCursor = ev.cursor
+                            onCursor(confirmedCursor)
+                            val now = System.currentTimeMillis()
+                            if (now - lastCursorPersistAt >= 1_000L) {
+                                lastCursorPersistAt = now
+                                runCatching { streamTaskDao.updateCursor(sessionId, streamSessionId, confirmedCursor) }
+                            }
+                        }
+                        is com.molagpt.app.core.model.StreamEvent.RunEnded -> {
+                            runEndStatus = ev.status
+                            runEndStopCursor = ev.stopCursor
+                            onRunEnded(ev.status, ev.stopCursor)
+                        }
+                        else -> Unit
+                    }
+                }
+                .webTypingPaced()
+                .collect { event ->
+                    controller.toCommands(event).forEach { cmd -> msg = applyCommand(msg, cmd) }
+                    emit(msg.copy(updatedAt = System.currentTimeMillis()))
+                }
+            if (runEndStatus == "stopped" && runEndStopCursor != null &&
+                (confirmedCursor > runEndStopCursor!! || wasExplicitStop())
+            ) {
+                val full = runCatching {
+                    withContext(HistoryRequest { scope == identity.value }) {
+                        chatService.fetchFullStreamLog(streamSessionId, includeSeed = false)
+                    }
+                }.getOrNull()
+                if (full != null && !full.second.notFound) {
+                    msg = rebuildMessageFromRawSse(
+                        base = msg,
+                        rawSse = full.first,
+                        stopped = true,
+                        runStatus = "stopped",
+                        continuePrefix = if (kind == "continue") continuePrefix else null,
+                    )
+                }
             }
             if (msg.status == MessageStatus.STREAMING) {
                 msg = applyCommand(msg, DeltaCommand.Fail(com.molagpt.app.core.model.StreamEvent.Failed("连接已结束，回答未完成。")))
             }
             msg = withContext(NonCancellable) { applyPostProcessing(msg) }
             processed = true
+            if (priorAttempts.isNotEmpty()) msg = msg.withAttempts(priorAttempts)
             emit(msg)
         } catch (error: CancellationException) {
             if (msg.status != MessageStatus.ERROR) msg = msg.copy(status = MessageStatus.STOPPED)
@@ -488,15 +1009,45 @@ class ChatRepository(
             throw error
         } finally {
             if (!processed) msg = withContext(NonCancellable) { applyPostProcessing(msg) }
-            val finalMsg = msg.copy(
-                status = if (msg.status == MessageStatus.STREAMING) MessageStatus.STOPPED else msg.status,
+            val resolvedStatus = when {
+                runEndStatus == "completed" -> MessageStatus.COMPLETE
+                runEndStatus == "stopped" -> MessageStatus.STOPPED
+                msg.status == MessageStatus.STREAMING -> MessageStatus.STOPPED
+                else -> msg.status
+            }
+            val srFinalStatus = runEndStatus ?: when (resolvedStatus) {
+                MessageStatus.COMPLETE -> "completed"
+                MessageStatus.STOPPED -> "stopped"
+                else -> "error"
+            }
+            var finalMsg = msg.copy(
+                status = resolvedStatus,
                 fragments = msg.fragments.withThinkingFinished(),
                 rawText = visibleText(msg),
                 updatedAt = System.currentTimeMillis(),
-                metadata = msg.metadata - setOf("pending", "pendingRecovery"),
+                metadata = (msg.metadata - setOf("pending", "pendingRecovery")) + (
+                    SyncMapper.META_STREAM_RUN to SyncMapper.streamRunJson(
+                        runId = streamSessionId,
+                        status = srFinalStatus,
+                        startedAt = msg.createdAt,
+                        regen = kind == "retry" || kind == "continue",
+                        isContinue = kind == "continue",
+                        modelId = model,
+                        modelLabel = modelDisplayName ?: model,
+                    )
+                ),
             )
+            if (priorAttempts.isNotEmpty() && !finalMsg.metadata.containsKey(RetryAttempts.KEY_ATTEMPTS)) {
+                finalMsg = finalMsg.withAttempts(priorAttempts)
+            }
             withContext(NonCancellable + dispatchers.io) {
-                saveFinalMessage(finalMsg, scope, streamSessionId)
+                val settledElsewhere = if (scope == identity.value) checkSettledByOtherClient(streamSessionId, scope) else false
+                if (settledElsewhere) {
+                    streamTaskDao.delete(sessionId, streamSessionId)
+                    onSettledByOtherClient()
+                } else {
+                    saveFinalMessage(finalMsg, scope, streamSessionId)
+                }
             }
         }
     }.flowOn(dispatchers.io)

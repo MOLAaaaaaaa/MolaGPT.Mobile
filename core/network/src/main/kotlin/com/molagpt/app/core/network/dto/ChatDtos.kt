@@ -21,9 +21,12 @@ data class ChatRequestBody(
     @SerialName("reasoning_effort") val reasoningEffort: String,
     @SerialName("enabled_tools") val enabledTools: WireEnabledTools,
     @SerialName("privacy_mode") val privacyMode: Boolean,
-    @SerialName("client_features") val clientFeatures: Map<String, Int>,
+    @SerialName("client_features") val clientFeatures: JsonObject,
     @SerialName("molagpt_routes") val molaGptRoutes: JsonObject? = null,
     @SerialName("mola_error_protocol") val molaErrorProtocol: Int = 1,
+    @SerialName("stream_protocol") val streamProtocol: Int = 2,
+    @SerialName("client_id") val clientId: String? = null,
+    @SerialName("run_seed") val runSeed: JsonObject? = null,
 )
 
 /** content 使用 JsonElement，支持纯文本 String 或多模态数组 image_url 等。 */

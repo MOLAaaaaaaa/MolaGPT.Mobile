@@ -45,6 +45,15 @@ sealed interface StreamEvent {
     /** 当前请求或工具多轮的累计用量，不结束正文流。 */
     data class UsageUpdate(val usage: Usage) : StreamEvent
 
+    /** 协议 v2：聊天请求已完成路由并正式发出（区分 Auto 路由期间停止与已建流停止）。 */
+    data object Dispatched : StreamEvent
+
+    /** 协议 v2：服务端已确认的日志字节游标，作为显式停止时的 stop_cursor。 */
+    data class Cursor(val cursor: Long) : StreamEvent
+
+    /** 协议 v2：服务端权威终态帧（含被接受的 stop_cursor）。 */
+    data class RunEnded(val status: String, val reason: String = "", val stopCursor: Long? = null) : StreamEvent
+
     /** 正常结束。 */
     data class Finish(val reason: String? = null, val usage: Usage? = null) : StreamEvent
 

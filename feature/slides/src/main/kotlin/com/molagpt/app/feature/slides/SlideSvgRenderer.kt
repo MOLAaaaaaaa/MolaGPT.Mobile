@@ -59,7 +59,9 @@ internal class SlideSvgRenderer(
         val root = parse(svg)
         defs.clear()
         collectIds(root)
-        val box = root.attrs["viewBox"]?.let(::numbers) ?: floatArrayOf(0f, 0f, 960f, 540f)
+        val box = root.attrs["viewBox"]?.let(::numbers)
+            ?: floatArrayOf(0f, 0f, root.attrs.f("width").takeIf { it > 0 } ?: 960f,
+                root.attrs.f("height").takeIf { it > 0 } ?: 540f)
         val scale = widthPx / box[2]
         val heightPx = max(1, (box[3] * scale).roundToInt())
         val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)

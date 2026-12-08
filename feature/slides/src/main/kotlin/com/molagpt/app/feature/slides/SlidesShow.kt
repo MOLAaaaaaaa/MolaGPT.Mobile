@@ -102,7 +102,7 @@ internal fun SlidesShow(model: SlidesEditorModel, start: Int, onExit: () -> Unit
         HorizontalPager(state = pager, beyondViewportPageCount = 1, modifier = Modifier.fillMaxSize()) { i ->
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 val slide = pages.getOrNull(i) ?: return@Box
-                val image = rememberSlideBitmap(model, deck, slide, px, model.doc.revision)
+                val image = rememberSlideBitmap(model, deck, slide, px, model.doc.revision, thumbnail = false)
                 if (image != null) Image(image, contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
             }
         }

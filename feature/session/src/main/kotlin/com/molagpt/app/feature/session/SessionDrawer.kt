@@ -42,6 +42,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Search
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Slideshow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -122,6 +124,7 @@ fun SessionDrawer(
     desktopLoadError: String? = null,
     desktopLoginRequired: Boolean = false,
     desktopPairingInProgress: Boolean = false,
+    onOpenSlidesLibrary: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     // 抽屉自带搜索框，键盘弹起时窗口不会被系统缩放（edge-to-edge 下 decorFitsSystemWindows=false），
@@ -193,6 +196,9 @@ fun SessionDrawer(
                 onDelete = { confirmingBatch = true },
             )
         } else {
+            if (onOpenSlidesLibrary != null && !searching) {
+                SlidesLibraryEntryRow(onClick = onOpenSlidesLibrary)
+            }
             ConversationSearchField(
                 query = searchQuery,
                 onQueryChange = sessions::setSearchQuery,
@@ -445,6 +451,41 @@ private fun DrawerHeader(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun SlidesLibraryEntryRow(onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp, bottom = 2.dp)
+            .heightIn(min = RowMinHeight)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SourceIcon(
+            icon = Icons.Outlined.Slideshow,
+            tint = colors.onSurfaceVariant,
+        )
+        Text(
+            text = "我的演示文稿",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = colors.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = colors.onSurfaceVariant.copy(alpha = 0.6f),
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 

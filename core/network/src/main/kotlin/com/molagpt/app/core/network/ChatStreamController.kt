@@ -40,6 +40,9 @@ class ChatStreamController {
             ),
         )
         is StreamEvent.UsageUpdate -> emptyList()
+        is StreamEvent.Dispatched -> emptyList()
+        is StreamEvent.Cursor -> emptyList()
+        is StreamEvent.RunEnded -> emptyList()
         is StreamEvent.Finish -> listOf(DeltaCommand.Complete(event.usage, event.reason))
         is StreamEvent.Failed -> listOf(DeltaCommand.Fail(event))
     }

@@ -31,26 +31,28 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
+import com.molagpt.app.core.network.sse.SsePayload
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.concurrent.TimeUnit
-import kotlin.math.min
 
 /**
  * 真实 MolaGPT 服务实现（阶段 4）。
@@ -66,10 +68,9 @@ class MolaGptChatService(
     private val accountTokenProvider: () -> String?,
     private val streamHttpClient: okhttp3.OkHttpClient = http.accountOkHttp,
     private val endpointResolver: (String) -> String = MolaEndpoints::absolute,
-    private val initialResumeDelayMs: Long = INITIAL_RESUME_DELAY_MS,
     private val ambiguousRecheckDelayMs: Long = AMBIGUOUS_RECHECK_DELAY_MS,
-    private val streamStatusOverride: (suspend (String) -> StreamStatus?)? = null,
     private val freshShortToken: suspend () -> String = shortTokenManager::freshToken,
+    private val clientIdProvider: () -> String? = { null },
 ) : ChatService {
     private val streamClient = streamHttpClient.newBuilder()
         .readTimeout(90, TimeUnit.SECONDS)
@@ -100,6 +101,7 @@ class MolaGptChatService(
             "POST $url model=${body.model} messages=${body.messages.size} " +
                 "lastRole=${lastMessage?.role} lastPreview=$lastPreview",
         )
+        emit(StreamEvent.Dispatched)
         val httpReq = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $jwt")
@@ -108,26 +110,29 @@ class MolaGptChatService(
             .post(bodyJson.toRequestBody(JSON_MEDIA))
             .build()
         val parser = StreamParser(http.json, serverTurn = true)
-        val offset = ResumeOffset()
+        val v2 = V2StreamState()
         try {
-            val finished = collectSseRequest(httpReq, "对话请求", parser, offset)
+            val finished = collectSseRequest(httpReq, "对话请求", parser, v2 = v2, expectV2Frames = true)
             if (!finished) {
-                throw IOException("流式连接提前结束")
+                val attached = attachUntilEnd(body.sessionId, parser, v2)
+                if (!attached) throw IOException("流式连接提前结束")
             }
         } catch (c: CancellationException) {
             throw c
         } catch (e: MolaAuthExpiredException) {
             emit(StreamEvent.Failed("登录状态已失效，请重新登录。", "auth_expired", "sign_in"))
         } catch (e: MolaChatRejectedException) {
-            if (!resumeUntilFinished(apiUrl, body.sessionId, offset, parser, e, waitForRun = true)) emit(e.failure)
+            val attached = e.failure.type == "request_already_accepted" &&
+                attachUntilEnd(body.sessionId, parser, v2, maxAttempts = StreamRunPolicy.ATTACH_MAX_ATTEMPTS)
+            if (!attached) emit(e.failure)
         } catch (e: MolaAmbiguousResponseException) {
             if (currentCoroutineContext().isActive) {
-                val restored = recoverAmbiguousRun(apiUrl, body.sessionId, offset, parser, e)
+                val restored = recoverAmbiguousRunV2(body.sessionId, parser, v2)
                 if (!restored) emit(e.failure)
             }
         } catch (e: IOException) {
             if (currentCoroutineContext().isActive) {
-                val restored = resumeUntilFinished(apiUrl, body.sessionId, offset, parser, e)
+                val restored = attachUntilEnd(body.sessionId, parser, v2)
                 if (!restored) emit(StreamEvent.Failed("网络中断，回答没有完成。", "interrupted", "retry"))
             }
         } catch (e: Exception) {
@@ -149,60 +154,270 @@ class MolaGptChatService(
     }.flowOn(dispatchers.io)
 
     override suspend fun stopGeneration(streamSessionId: String) {
-        val jwt = runCatching { shortTokenManager.freshToken() }.getOrElse { if (it is CancellationException) throw it else null } ?: return
-        runCatching {
-            http.accountClient.post(MolaEndpoints.absolute(MolaEndpoints.STOP_STREAM)) {
-                header(HttpHeaders.Authorization, "Bearer $jwt")
-                contentType(ContentType.Application.Json)
-                setBody(buildJsonObject { put("session_id", streamSessionId) })
-            }
-        }.onFailure { if (it is CancellationException) throw it else Logger.w("MolaChat", "stopGeneration failed", it) }
+        stopRun(streamSessionId, null)
     }
 
-    override suspend fun checkStreamStatus(streamSessionId: String): StreamStatus? = withContext(dispatchers.io) {
-        val jwt = runCatching { shortTokenManager.freshToken() }.getOrElse { if (it is CancellationException) throw it else null } ?: return@withContext null
-        runCatching {
-            val resp = http.accountClient.post(MolaEndpoints.absolute(MolaEndpoints.CHECK_STREAM_STATUS)) {
-                header(HttpHeaders.Authorization, "Bearer $jwt")
-                contentType(ContentType.Application.Json)
-                setBody(buildJsonObject { putJsonArray("session_ids") { add(streamSessionId) } })
+    private suspend fun postStreamRuns(action: String, payload: JsonObject): Pair<Int, JsonObject?>? {
+        val jwt = streamRunsJwt() ?: return null
+        val req = Request.Builder()
+            .url(endpointResolver(MolaEndpoints.STREAM_RUNS))
+            .header("Authorization", "Bearer $jwt")
+            .post(http.json.encodeToString(JsonObject.serializer(), payload).toRequestBody(JSON_MEDIA))
+            .build()
+        return try {
+            streamHttpClient.newCall(req).useCancellable { resp ->
+                val code = resp.code
+                if (code == 401) {
+                    Logger.w("MolaChat", "stream_runs action=$action unauthorized (401)")
+                    return@useCancellable code to null
+                }
+                if (code == 404) return@useCancellable code to null
+                if (!resp.isSuccessful) {
+                    Logger.w("MolaChat", "stream_runs action=$action HTTP $code")
+                    return@useCancellable code to null
+                }
+                val root = http.json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                code to root
             }
-            if (resp.status.value !in 200..299) return@runCatching null
-            val root = http.json.parseToJsonElement(resp.bodyAsText()).jsonObject
-            if (root["success"] != JsonPrimitive(true)) return@runCatching null
-            val entry = (root["results"] as? JsonObject)?.get(streamSessionId)
-            if (entry == kotlinx.serialization.json.JsonNull) return@runCatching StreamStatus("missing", null, 0)
-            if (entry !is JsonObject) return@runCatching null
-            StreamStatus(
-                status = entry["status"]?.jsonPrimitive?.contentOrNull ?: "unknown",
-                conversationId = entry["conversation_id"]?.jsonPrimitive?.contentOrNull,
-                chunksCount = entry["chunks_count"]?.jsonPrimitive?.intOrNull ?: 0,
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            Logger.w("MolaChat", "stream_runs action=$action failed: ${e.message}", e)
+            null
+        }
+    }
+
+    override suspend fun stopRun(runId: String, stopCursor: Long?): StreamStopResult? = withContext(dispatchers.io) {
+        val payload = buildJsonObject {
+            put("action", "stop")
+            put("run_id", runId)
+            if (stopCursor != null && stopCursor >= 0L) put("stop_cursor", stopCursor)
+        }
+        val (_, root) = postStreamRuns("stop", payload) ?: return@withContext null
+        if (root == null || root["success"] != JsonPrimitive(true)) return@withContext null
+        StreamStopResult(
+            status = root["status"]?.jsonPrimitive?.contentOrNull ?: "stopping",
+            accepted = root["accepted"]?.jsonPrimitive?.booleanOrNull == true,
+            preRegistered = root["pre_registered"]?.jsonPrimitive?.booleanOrNull == true,
+            stopCursor = root["stop_cursor"]?.jsonPrimitive?.longOrNull,
+            endReason = root["end_reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+        )
+    }
+
+    override suspend fun listStreamRuns(conversationIds: List<String>?): List<ServerStreamRun>? = withContext(dispatchers.io) {
+        val payload = buildJsonObject {
+            put("action", "list")
+            clientIdProvider()?.takeIf { it.isNotBlank() }?.let { put("client_id", it) }
+            if (!conversationIds.isNullOrEmpty()) {
+                putJsonArray("conversation_ids") { conversationIds.forEach { add(it) } }
+            }
+        }
+        val (_, root) = postStreamRuns("list", payload) ?: return@withContext null
+        if (root == null || root["success"] != JsonPrimitive(true)) return@withContext null
+        val runs = root["runs"] as? JsonArray ?: return@withContext emptyList()
+        runs.mapNotNull { elem ->
+            val item = elem as? JsonObject ?: return@mapNotNull null
+            val runId = item["run_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            ServerStreamRun(
+                runId = runId,
+                conversationId = item["conversation_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                status = item["status"]?.jsonPrimitive?.contentOrNull ?: "unknown",
+                endReason = item["end_reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                stopRequested = item["stop_requested"]?.jsonPrimitive?.booleanOrNull == true,
+                stopCursor = item["stop_cursor"]?.jsonPrimitive?.longOrNull,
+                hasSeed = item["has_seed"]?.jsonPrimitive?.booleanOrNull == true,
+                startedAt = item["started_at"]?.jsonPrimitive?.longOrNull ?: 0L,
+                updatedAt = item["updated_at"]?.jsonPrimitive?.longOrNull ?: 0L,
+                endedAt = item["ended_at"]?.jsonPrimitive?.longOrNull,
+                bytes = item["bytes"]?.jsonPrimitive?.longOrNull ?: 0L,
+                model = item["model"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+                acked = item["acked"]?.jsonPrimitive?.booleanOrNull == true,
+                protocol = item["protocol"]?.jsonPrimitive?.intOrNull ?: 1,
+                privacy = item["privacy"]?.jsonPrimitive?.booleanOrNull == true,
+                claimMine = item["claim_mine"]?.jsonPrimitive?.booleanOrNull == true,
+                claimFree = item["claim_free"]?.jsonPrimitive?.booleanOrNull == true,
             )
-        }.getOrElse { if (it is CancellationException) throw it else null }
+        }
     }
 
-    /**
-     * 断点续传：回到原聊天代理，POST {action:resume, session_id, offset}。
-     * fetch_completed_stream.php 只用于已完成后台任务补收，不能恢复进行中的流。
-     */
-    override fun resumeStream(apiUrl: String, streamSessionId: String, offset: Int): Flow<StreamEvent> = flow {
+    override suspend fun fetchStreamLog(runId: String, from: Long, includeSeed: Boolean): StreamLogResult? = withContext(dispatchers.io) {
+        val payload = buildJsonObject {
+            put("action", "log")
+            put("run_id", runId)
+            put("from", from.coerceAtLeast(0L))
+            if (includeSeed) put("include_seed", true)
+        }
+        val (code, root) = postStreamRuns("log", payload) ?: return@withContext null
+        if (code == 404) {
+            return@withContext StreamLogResult("missing", "", 0L, 0L, "", null, false, null, notFound = true)
+        }
+        if (root == null || root["success"] != JsonPrimitive(true)) return@withContext null
+        StreamLogResult(
+            status = root["status"]?.jsonPrimitive?.contentOrNull ?: "unknown",
+            endReason = root["end_reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            cursor = root["cursor"]?.jsonPrimitive?.longOrNull ?: 0L,
+            size = root["size"]?.jsonPrimitive?.longOrNull ?: 0L,
+            data = root["data"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            stopCursor = root["stop_cursor"]?.jsonPrimitive?.longOrNull,
+            truncated = root["truncated"]?.jsonPrimitive?.booleanOrNull == true,
+            seed = root["seed"] as? JsonObject,
+        )
+    }
+
+    override suspend fun fetchFullStreamLog(runId: String, includeSeed: Boolean): Pair<String, StreamLogResult>? {
+        val buffer = StringBuilder()
+        var from = 0L
+        var last: StreamLogResult? = null
+        repeat(StreamRunPolicy.MAX_LOG_PAGES) { page ->
+            val resp = fetchStreamLog(runId, from, includeSeed && page == 0) ?: return null
+            last = resp
+            if (resp.notFound) return "" to resp
+            if (resp.data.isNotEmpty()) buffer.append(resp.data)
+            if (resp.cursor <= from || resp.cursor >= resp.size) return buffer.toString() to resp
+            from = resp.cursor
+        }
+        return last?.let { buffer.toString() to it }
+    }
+
+    override suspend fun fetchStreamSeed(runId: String): JsonObject? = withContext(dispatchers.io) {
+        val payload = buildJsonObject {
+            put("action", "seed")
+            put("run_id", runId)
+        }
+        val (_, root) = postStreamRuns("seed", payload) ?: return@withContext null
+        root?.get("seed") as? JsonObject
+    }
+
+    override fun attachStream(runId: String, fromCursor: Long): Flow<StreamEvent> = flow {
         val parser = StreamParser(http.json, serverTurn = true)
-        val counter = ResumeOffset(offset)
+        val v2 = V2StreamState(confirmedCursor = fromCursor.coerceAtLeast(0L), sawV2Frames = true)
         try {
-            val finished = collectSseRequest(
-                request = buildResumeRequest(apiUrl, streamSessionId, offset),
-                operationName = "流恢复",
-                parser = parser,
-                offset = counter,
-            )
-            if (!finished) throw IOException("流式连接提前结束")
-        } catch (e: MolaAuthExpiredException) {
+            val ok = attachUntilEnd(runId, parser, v2)
+            if (!ok && currentCoroutineContext().isActive) {
+                emit(StreamEvent.Failed("网络中断，回答没有完成。", "interrupted", "retry"))
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: MolaAuthExpiredException) {
             emit(StreamEvent.Failed("登录状态已失效，请重新登录。", "auth_expired", "sign_in"))
-        } catch (e: IOException) {
-            val restored = resumeUntilFinished(apiUrl, streamSessionId, counter, parser, e)
-            if (!restored) emit(StreamEvent.Failed("网络中断，回答没有完成。", "interrupted", "retry"))
+        } catch (e: Exception) {
+            if (currentCoroutineContext().isActive) {
+                Logger.w("MolaChat", "attachStream error run=$runId", e)
+                emit(StreamEvent.Failed("网络中断，回答没有完成。", "interrupted", "retry"))
+            }
         }
     }.flowOn(dispatchers.io)
+
+    override suspend fun claimStreamRun(runId: String, release: Boolean): StreamClaimResult? = withContext(dispatchers.io) {
+        val cid = clientIdProvider()?.takeIf { it.isNotBlank() } ?: run {
+            Logger.w("MolaChat", "claimStreamRun skipped: missing client_id run=$runId")
+            return@withContext null
+        }
+        val payload = buildJsonObject {
+            put("action", "claim")
+            put("run_id", runId)
+            put("client_id", cid)
+            if (release) put("release", true)
+        }
+        val (code, root) = postStreamRuns("claim", payload) ?: return@withContext null
+        if (code == 404) {
+            return@withContext StreamClaimResult(granted = true, acked = false, status = "missing", retryInSeconds = 0, notFound = true)
+        }
+        if (root == null || root["success"] != JsonPrimitive(true)) return@withContext null
+        StreamClaimResult(
+            granted = root["granted"]?.jsonPrimitive?.booleanOrNull == true,
+            acked = root["acked"]?.jsonPrimitive?.booleanOrNull == true,
+            status = root["status"]?.jsonPrimitive?.contentOrNull ?: "unknown",
+            retryInSeconds = root["retry_in"]?.jsonPrimitive?.intOrNull ?: 0,
+        )
+    }
+
+    override suspend fun ackStreamRun(runId: String): Boolean = withContext(dispatchers.io) {
+        val payload = buildJsonObject {
+            put("action", "ack")
+            put("run_id", runId)
+        }
+        val (_, root) = postStreamRuns("ack", payload) ?: return@withContext false
+        root?.get("acked")?.jsonPrimitive?.booleanOrNull == true
+    }
+
+    override fun replayRawSse(rawSse: String, stopped: Boolean, runStatus: String?): List<StreamEvent> {
+        val cleaned = if (stopped) sanitizeStoppedRawSse(rawSse) else rawSse
+        val parser = StreamParser(http.json, serverTurn = true)
+        val out = ArrayList<StreamEvent>()
+        val lines = cleaned.lineSequence().iterator()
+        var sawFinish = false
+        var sawFailed = false
+        val data = StringBuilder()
+        var eventName: String? = null
+        var dataLines = 0
+
+        fun dispatchFrame() {
+            if (dataLines == 0) return
+            val payload = SsePayload(eventName, data.toString(), dataLines)
+            data.setLength(0)
+            dataLines = 0
+            eventName = null
+            if (payload.event == "molagpt") return
+            if (payload.isDone) return
+            for (ev in parser.parse(payload)) {
+                val deltaText = (ev as? StreamEvent.Delta)?.text
+                if (stopped && ev is StreamEvent.Delta && deltaText != null) {
+                    val cleanText = sanitizeStoppedFragmentText(deltaText)
+                    if (cleanText.isNotEmpty() || ev.thinking != null) {
+                        out.add(ev.copy(text = cleanText.takeIf { it.isNotEmpty() }))
+                    }
+                } else {
+                    out.add(ev)
+                }
+                if (ev is StreamEvent.Finish) sawFinish = true
+                if (ev is StreamEvent.Failed) sawFailed = true
+            }
+        }
+
+        while (lines.hasNext()) {
+            val line = lines.next()
+            if (line.isEmpty()) {
+                dispatchFrame()
+                continue
+            }
+            if (line[0] == ':') continue
+            val colon = line.indexOf(':')
+            val field = if (colon < 0) line else line.substring(0, colon)
+            var value = if (colon < 0) "" else line.substring(colon + 1)
+            if (value.startsWith(" ")) value = value.substring(1)
+            when (field) {
+                "data" -> {
+                    if (dataLines++ > 0) data.append('\n')
+                    data.append(value)
+                }
+                "event" -> eventName = value
+            }
+        }
+        dispatchFrame()
+        for (tail in parser.flushTail()) {
+            out.add(tail)
+            if (tail is StreamEvent.Failed) sawFailed = true
+        }
+        if (!sawFinish && !sawFailed) {
+            when {
+                stopped || runStatus == "stopped" -> out.add(StreamEvent.Failed("生成已停止", "stream_stopped"))
+                runStatus == "lost" -> out.add(StreamEvent.Failed("网络中断，回答没有完成。", "interrupted", "retry"))
+                runStatus == "error" -> out.add(StreamEvent.Failed("请求暂时无法完成，请稍后重试。", "server_error", "retry"))
+                else -> out.add(StreamEvent.Finish("stop"))
+            }
+        }
+        return out
+    }
+
+    private suspend fun streamRunsJwt(): String? =
+        accountTokenProvider()?.takeIf { it.isNotBlank() }
+            ?: runCatching { freshShortToken() }.getOrElse { if (it is CancellationException) throw it else null }
+
+    private fun sanitizeStoppedRawSse(raw: String): String = raw
+
+    private fun sanitizeStoppedFragmentText(text: String): String =
+        text.replace(PENDING_IMAGE_SKELETON_REGEX, "").replace(PENDING_IMAGE_BLOCKQUOTE_REGEX, "")
 
     override suspend fun uploadFile(
         bytes: ByteArray,
@@ -307,7 +522,22 @@ class MolaGptChatService(
             deepResearch = false,
         ),
         privacyMode = req.privacyMode,
-        clientFeatures = mapOf("subagents" to 1, "slides" to 1),
+        clientFeatures = buildJsonObject {
+            put("subagents", 1)
+            put("slides", 1)
+            req.slidesMode?.let { mode ->
+                put("slides_mode", true)
+                mode.styleId?.let { id ->
+                    put("slides_style", buildJsonObject {
+                        put("id", id)
+                        put("brand", mode.brand)
+                    })
+                }
+            }
+        },
+        streamProtocol = 2,
+        clientId = clientIdProvider()?.takeIf { it.isNotBlank() },
+        runSeed = req.runSeed,
     )
 
     private suspend fun resolveAutoRoute(apiUrl: String, body: ChatRequestBody, jwt: String): AutoRouteResult {
@@ -414,208 +644,121 @@ class MolaGptChatService(
 
     private companion object {
         val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
-        const val MAX_RESUME_ATTEMPTS = 8
-        const val INITIAL_RESUME_DELAY_MS = 3_000L
-        const val MAX_RESUME_DELAY_MS = 30_000L
         const val AMBIGUOUS_RECHECK_DELAY_MS = 1_500L
+        val PENDING_IMAGE_SKELETON_REGEX = Regex(
+            """<div\b(?=[^>]*\bai-image-pending-skeleton\b)[^>]*>[\s\S]*?</div>""",
+            RegexOption.IGNORE_CASE,
+        )
+        val PENDING_IMAGE_BLOCKQUOTE_REGEX = Regex(
+            """<blockquote\b(?=[^>]*\btool-image-blockquote\b)[^>]*>[\s\S]*?</blockquote>""",
+            RegexOption.IGNORE_CASE,
+        )
+    }
+
+    private data class V2StreamState(
+        var confirmedCursor: Long = 0L,
+        var sawV2Frames: Boolean = false,
+        var rotateRequested: Boolean = false,
+        var runEndStatus: String? = null,
+        var runEndReason: String = "",
+        var runEndStopCursor: Long? = null,
+        val pendingBatch: MutableList<SsePayload> = ArrayList(),
+    )
+
+    private suspend fun FlowCollector<StreamEvent>.attachUntilEnd(
+        runId: String,
+        parser: StreamParser,
+        v2: V2StreamState,
+        maxAttempts: Int = StreamRunPolicy.ATTACH_MAX_ATTEMPTS,
+    ): Boolean {
+        var attempt = 0
+        var missingProbes = 0
+        while (v2.runEndStatus == null && attempt < maxAttempts) {
+            currentCoroutineContext().ensureActive()
+            if (!v2.rotateRequested && attempt > 0) {
+                delay(StreamRunPolicy.exponentialBackoffMs(attempt - 1))
+            }
+            v2.rotateRequested = false
+            attempt++
+            val jwt = streamRunsJwt() ?: return false
+            val body = buildJsonObject {
+                put("action", "attach")
+                put("run_id", runId)
+                put("cursor", v2.confirmedCursor.coerceAtLeast(0L))
+            }
+            val req = Request.Builder()
+                .url(endpointResolver(MolaEndpoints.STREAM_RUNS))
+                .header("Authorization", "Bearer $jwt")
+                .header("Accept", "text/event-stream")
+                .post(http.json.encodeToString(JsonObject.serializer(), body).toRequestBody(JSON_MEDIA))
+                .build()
+            try {
+                val finished = collectSseRequest(
+                    request = req,
+                    operationName = "流续接",
+                    parser = parser,
+                    waitForRun = true,
+                    isResume = true,
+                    v2 = v2,
+                    expectV2Frames = true,
+                )
+                if (finished || v2.runEndStatus != null) return true
+                if (v2.rotateRequested) {
+                    attempt = 0 // Rotate is normal 120s worker handoff, not a failure.
+                    continue
+                }
+                missingProbes++
+                if (missingProbes >= StreamRunPolicy.MAX_MISSING_PROBES) return false
+            } catch (e: MolaAuthExpiredException) {
+                throw e
+            } catch (e: IOException) {
+                Logger.w("MolaChat", "attach attempt $attempt failed for run=$runId", e)
+            }
+        }
+        return v2.runEndStatus != null
     }
 
     private class MolaAmbiguousResponseException(val failure: StreamEvent.Failed) : IOException(failure.message)
 
     /**
      * 收到 HTTP 520 等无法判断服务端是否已开始执行的错误时，不重发生成请求，
-     * 而是用同一 streamSessionId 先查询服务端状态再续收：
-     * - completed/streaming：立即按原 Run 续收，把结果补回原助手消息；
-     * - stopped/cancelled：明确结束；
-     * - missing：复查一次仍不存在即尽快返回 false，保留原始 520 错误并让上层解锁；
-     * - 状态查询本身失败：退回 resume 轮询兜底，失败仍保留原始 520 错误。
+     * 统一通过 v2 stream_runs.php 按同一 run_id 查询并恢复（在途走 attach，已结束回放日志，不存在则保留原 520 错误）。
      */
-    private suspend fun FlowCollector<StreamEvent>.recoverAmbiguousRun(
-        apiUrl: String,
-        streamSessionId: String,
-        offset: ResumeOffset,
+    private suspend fun FlowCollector<StreamEvent>.recoverAmbiguousRunV2(
+        runId: String,
         parser: StreamParser,
-        cause: MolaAmbiguousResponseException,
+        v2: V2StreamState,
     ): Boolean {
-        Logger.w("MolaChat", "ambiguous response (${cause.message}), probing run=$streamSessionId", cause)
         emit(StreamEvent.Pending("正在恢复回答", recovery = true))
-        var status = queryStreamStatus(streamSessionId)
-        if (status?.status == "missing") {
+        var log = fetchStreamLog(runId, from = v2.confirmedCursor)
+        if (log?.notFound == true) {
             delay(ambiguousRecheckDelayMs)
-            status = queryStreamStatus(streamSessionId)
+            log = fetchStreamLog(runId, from = v2.confirmedCursor)
         }
-        return when (status?.status) {
-            "completed" -> {
-                if (fetchCompletedStreamAndReplay(streamSessionId, offset, parser)) {
-                    true
-                } else {
-                    resumeUntilFinished(
-                        apiUrl = apiUrl,
-                        streamSessionId = streamSessionId,
-                        offset = offset,
-                        parser = parser,
-                        firstError = cause,
-                        waitForRun = false,
-                        firstDelayMs = 0L,
-                    )
-                }
-            }
-            "streaming" -> resumeUntilFinished(
-                apiUrl = apiUrl,
-                streamSessionId = streamSessionId,
-                offset = offset,
-                parser = parser,
-                firstError = cause,
-                waitForRun = false,
-                firstDelayMs = 0L,
-            )
-            "stopped", "cancelled" -> {
-                emit(StreamEvent.Failed("生成已停止", "stream_stopped"))
+        if (log == null) return attachUntilEnd(runId, parser, v2)
+        if (log.notFound) return false
+        return when (log.status) {
+            "streaming" -> attachUntilEnd(runId, parser, v2)
+            "completed", "stopped", "error", "lost" -> {
+                val full = fetchFullStreamLog(runId, includeSeed = false) ?: return false
+                if (full.second.notFound) return false
+                val isStopped = log.status == "stopped"
+                for (ev in replayRawSse(full.first, stopped = isStopped, runStatus = log.status)) emit(ev)
+                emit(StreamEvent.RunEnded(log.status, log.endReason, log.stopCursor))
                 true
             }
-            "missing" -> false
-            else -> resumeUntilFinished(
-                apiUrl = apiUrl,
-                streamSessionId = streamSessionId,
-                offset = offset,
-                parser = parser,
-                firstError = cause,
-                waitForRun = true,
-            )
+            else -> false
         }
-    }
-
-    /**
-     * 通过独立的 `fetch_completed_stream.php` 按同一 Run 取回已完成的 `raw_sse` 并回填到原助手消息。
-     * 即使原聊天代理持续返回 520，只要服务端已完成缓存，仍能完整恢复且绝不重发生成请求。
-     */
-    private suspend fun FlowCollector<StreamEvent>.fetchCompletedStreamAndReplay(
-        streamSessionId: String,
-        offset: ResumeOffset,
-        parser: StreamParser,
-    ): Boolean {
-        val jwt = runCatching { freshShortToken() }
-            .getOrElse { if (it is CancellationException) throw it else null }
-            ?: return false
-        val body = buildJsonObject {
-            put("session_id", streamSessionId)
-            put("cleanup", false)
-        }
-        val req = Request.Builder()
-            .url(endpointResolver(MolaEndpoints.FETCH_COMPLETED_STREAM))
-            .header("Authorization", "Bearer $jwt")
-            .post(http.json.encodeToString(JsonObject.serializer(), body).toRequestBody(JSON_MEDIA))
-            .build()
-        val root = try {
-            streamClient.newCall(req).useCancellable { resp ->
-                if (resp.code == 401) throw MolaAuthExpiredException()
-                if (!resp.isSuccessful) return false
-                val text = resp.body?.string().orEmpty()
-                runCatching { http.json.parseToJsonElement(text) as? JsonObject }.getOrNull()
-            }
-        } catch (e: MolaAuthExpiredException) {
-            throw e
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Logger.w("MolaChat", "fetch_completed_stream failed for run=$streamSessionId", e)
-            null
-        } ?: return false
-
-        if (root["success"] != JsonPrimitive(true)) return false
-        val rawSse = root["raw_sse"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return false
-        val runStatus = root["run_status"]?.jsonPrimitive?.contentOrNull
-        val replayParser = if (offset.value == 0) parser else StreamParser(http.json, serverTurn = true)
-        val lines = rawSse.lineSequence().iterator()
-        var lineCursor = 0
-        var finished = false
-        var emittedFailed = false
-        sseFlow { if (lines.hasNext()) lines.next() else null }.takeWhile { payload ->
-            currentCoroutineContext().ensureActive()
-            val prevCursor = lineCursor
-            lineCursor += payload.resumeLines
-            val events = replayParser.parse(payload)
-            if (prevCursor >= offset.value) {
-                for (event in events) {
-                    emit(event)
-                    if (event is StreamEvent.Failed) emittedFailed = true
-                    if (event is StreamEvent.Finish) finished = true
-                }
-            } else {
-                // 已经发过的片段只同步解析器状态，避免重复向原助手消息追加。
-                if (events.any { it is StreamEvent.Failed }) emittedFailed = true
-                if (events.any { it is StreamEvent.Finish }) finished = true
-            }
-            !payload.isDone && !emittedFailed
-        }.collect { }
-        offset.value = maxOf(offset.value, lineCursor)
-
-        if (!emittedFailed && !finished) {
-            when (runStatus) {
-                "stopped" -> emit(StreamEvent.Failed("生成已停止", "stream_stopped"))
-                "error", "lost" -> emit(StreamEvent.Failed("网络中断，回答没有完成。", "interrupted", "retry"))
-                else -> emit(StreamEvent.Finish("stop"))
-            }
-        }
-        return true
-    }
-
-    private suspend fun queryStreamStatus(streamSessionId: String): StreamStatus? =
-        streamStatusOverride?.invoke(streamSessionId) ?: checkStreamStatus(streamSessionId)
-
-    private suspend fun FlowCollector<StreamEvent>.resumeUntilFinished(
-        apiUrl: String,
-        streamSessionId: String,
-        offset: ResumeOffset,
-        parser: StreamParser,
-        firstError: Exception,
-        waitForRun: Boolean = false,
-        firstDelayMs: Long = initialResumeDelayMs,
-    ): Boolean {
-        Logger.w("MolaChat", "stream interrupted, resume from offset=${offset.value}", firstError)
-        var delayMs = initialResumeDelayMs
-        repeat(MAX_RESUME_ATTEMPTS) { index ->
-            currentCoroutineContext().ensureActive()
-            val attempt = index + 1
-            emit(StreamEvent.Pending("正在恢复回答", recovery = true))
-            val sleepMs = if (index == 0) firstDelayMs else delayMs
-            if (sleepMs > 0L) delay(sleepMs)
-            try {
-                val finished = collectSseRequest(
-                    request = buildResumeRequest(apiUrl, streamSessionId, offset.value),
-                    operationName = "流恢复",
-                    parser = parser,
-                    offset = offset,
-                    waitForRun = waitForRun,
-                    isResume = true,
-                )
-                if (finished) return true
-                Logger.w("MolaChat", "resume stream ended before finish, offset=${offset.value}")
-            } catch (e: MolaAuthExpiredException) {
-                throw e
-            } catch (e: IOException) {
-                Logger.w("MolaChat", "resume attempt $attempt failed", e)
-            }
-            // 原聊天代理持续失败（如持续 520）时，一旦查到服务端已完成即转走独立补收接口。
-            when (queryStreamStatus(streamSessionId)?.status) {
-                "completed" -> if (fetchCompletedStreamAndReplay(streamSessionId, offset, parser)) return true
-                "stopped", "cancelled" -> {
-                    emit(StreamEvent.Failed("生成已停止", "stream_stopped"))
-                    return true
-                }
-            }
-            if (index > 0 || firstDelayMs > 0L) delayMs = min(delayMs * 2, MAX_RESUME_DELAY_MS)
-        }
-        return false
     }
 
     private suspend fun FlowCollector<StreamEvent>.collectSseRequest(
         request: Request,
         operationName: String,
         parser: StreamParser,
-        offset: ResumeOffset,
         waitForRun: Boolean = false,
         isResume: Boolean = false,
+        v2: V2StreamState? = null,
+        expectV2Frames: Boolean = false,
     ): Boolean {
         val call = streamClient.newCall(request)
         call.useCancellable { resp ->
@@ -655,35 +798,114 @@ class MolaGptChatService(
                 return true
             }
             val source = resp.body?.source() ?: throw MolaApiException(resp.code, "$operationName 响应为空")
+            v2?.pendingBatch?.clear()
             var finished = false
-            sseFlow { source.readUtf8Line() }.takeWhile { payload ->
+            var useCursorBatching = expectV2Frames || (v2?.sawV2Frames == true)
+            var v2StoppedEarly = false
+
+            suspend fun drainPendingBatch(emitDoneFinish: Boolean): Boolean {
+                val state = v2 ?: return false
+                if (state.pendingBatch.isEmpty()) return false
+                val snapshot = state.pendingBatch.toList()
+                state.pendingBatch.clear()
+                var failed = false
+                for (item in snapshot) {
+                    if (item.isDone) {
+                        if (emitDoneFinish) {
+                            for (ev in parser.parse(item)) emit(ev)
+                        }
+                        continue
+                    }
+                    val events = parser.parse(item)
+                    for (ev in events) {
+                        emit(ev)
+                        if (ev is StreamEvent.Failed) failed = true
+                    }
+                }
+                return failed
+            }
+
+            sseFlow(stopOnDone = false) { source.readUtf8Line() }.takeWhile { payload ->
                 currentCoroutineContext().ensureActive()
-                offset.value += payload.resumeLines
+                if (v2 != null && payload.event == "molagpt") {
+                    useCursorBatching = true
+                    v2.sawV2Frames = true
+                    val ctrl = runCatching { http.json.parseToJsonElement(payload.data) as? JsonObject }.getOrNull()
+                    if (ctrl != null) {
+                        val cursor = ctrl["cursor"]?.jsonPrimitive?.longOrNull
+                        val runEnd = ctrl["run_end"] as? JsonObject
+                        val rotate = ctrl["rotate"]?.jsonPrimitive?.booleanOrNull == true
+                        when {
+                            cursor != null -> {
+                                val batchFailed = drainPendingBatch(emitDoneFinish = false)
+                                if (cursor > v2.confirmedCursor) v2.confirmedCursor = cursor
+                                emit(StreamEvent.Cursor(v2.confirmedCursor))
+                                if (batchFailed) {
+                                    finished = true
+                                    return@takeWhile false
+                                }
+                            }
+                            runEnd != null -> {
+                                drainPendingBatch(emitDoneFinish = false)
+                                val status = runEnd["status"]?.jsonPrimitive?.contentOrNull ?: "completed"
+                                val reason = runEnd["reason"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                                val stopCursor = runEnd["stop_cursor"]?.jsonPrimitive?.longOrNull
+                                v2.runEndStatus = status
+                                v2.runEndReason = reason
+                                v2.runEndStopCursor = stopCursor
+                                for (tail in parser.flushTail()) emit(tail)
+                                emit(StreamEvent.RunEnded(status, reason, stopCursor))
+                                when (status) {
+                                    "completed" -> if (parser.terminalReason == null) emit(StreamEvent.Finish("stop"))
+                                    "stopped" -> emit(StreamEvent.Failed("生成已停止", "stream_stopped"))
+                                    "lost" -> emit(StreamEvent.Failed("网络中断，回答没有完成。", "interrupted", "retry"))
+                                    "error" -> emit(StreamEvent.Failed("请求暂时无法完成，请稍后重试。", "server_error", "retry"))
+                                    else -> if (parser.terminalReason == null) emit(StreamEvent.Finish("stop"))
+                                }
+                                finished = true
+                                return@takeWhile false
+                            }
+                            rotate -> {
+                                v2.rotateRequested = true
+                                v2StoppedEarly = true
+                                return@takeWhile false
+                            }
+                        }
+                    }
+                    return@takeWhile true
+                }
+
+                if (v2 != null && useCursorBatching) {
+                    v2.pendingBatch.add(payload)
+                    return@takeWhile true
+                }
+
+                // Legacy v1 path (or before first molagpt control frame on initial POST):
+                // If payload is [DONE] on initial POST with v2 enabled, wait briefly by continuing loop —
+                // on real v2 server, cursor + run_end follow immediately; on legacy v1 server, EOF follows.
+                if (v2 != null && payload.isDone) {
+                    v2.pendingBatch.add(payload)
+                    return@takeWhile true
+                }
+
                 val events = parser.parse(payload)
                 for (event in events) emit(event)
                 val failed = events.any { it is StreamEvent.Failed }
                 finished = finished || payload.isDone || failed || events.any { it is StreamEvent.Finish }
                 !payload.isDone && !failed
             }.collect { }
+
+            if (v2 != null && !finished && !v2StoppedEarly) {
+                if (!v2.sawV2Frames && v2.pendingBatch.isNotEmpty()) {
+                    val hadDone = v2.pendingBatch.any { it.isDone }
+                    val hadFailure = drainPendingBatch(emitDoneFinish = true)
+                    finished = hadDone || hadFailure || parser.terminalReason != null
+                } else {
+                    // Drop unconfirmed trailing v2 bytes; attach(confirmedCursor) replays cleanly.
+                    v2.pendingBatch.clear()
+                }
+            }
             return finished
         }
     }
-
-    private suspend fun buildResumeRequest(apiUrl: String, streamSessionId: String, offset: Int): Request {
-        val jwt = freshShortToken()
-        val body = buildJsonObject {
-            put("action", "resume")
-            put("session_id", streamSessionId)
-            put("offset", offset)
-            put("mola_error_protocol", 1)
-        }
-        return Request.Builder()
-            .url(endpointResolver(apiUrl))
-            .header("Authorization", "Bearer $jwt")
-            .header("Accept", "text/event-stream")
-            .post(http.json.encodeToString(JsonObject.serializer(), body).toRequestBody(JSON_MEDIA))
-            .build()
-    }
-
-    private data class ResumeOffset(var value: Int = 0)
 }

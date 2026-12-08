@@ -23,11 +23,32 @@ class RoutingChatService(
         byok.stopGeneration(streamSessionId)
     }
 
-    override fun resumeStream(apiUrl: String, streamSessionId: String, offset: Int): Flow<StreamEvent> =
-        molaGpt.resumeStream(apiUrl, streamSessionId, offset)
+    override suspend fun stopRun(runId: String, stopCursor: Long?): StreamStopResult? =
+        molaGpt.stopRun(runId, stopCursor)
 
-    override suspend fun checkStreamStatus(streamSessionId: String): StreamStatus? =
-        molaGpt.checkStreamStatus(streamSessionId)
+    override suspend fun listStreamRuns(conversationIds: List<String>?): List<ServerStreamRun>? =
+        molaGpt.listStreamRuns(conversationIds)
+
+    override suspend fun fetchStreamLog(runId: String, from: Long, includeSeed: Boolean): StreamLogResult? =
+        molaGpt.fetchStreamLog(runId, from, includeSeed)
+
+    override suspend fun fetchFullStreamLog(runId: String, includeSeed: Boolean): Pair<String, StreamLogResult>? =
+        molaGpt.fetchFullStreamLog(runId, includeSeed)
+
+    override suspend fun fetchStreamSeed(runId: String): kotlinx.serialization.json.JsonObject? =
+        molaGpt.fetchStreamSeed(runId)
+
+    override fun attachStream(runId: String, fromCursor: Long): Flow<StreamEvent> =
+        molaGpt.attachStream(runId, fromCursor)
+
+    override suspend fun claimStreamRun(runId: String, release: Boolean): StreamClaimResult? =
+        molaGpt.claimStreamRun(runId, release)
+
+    override suspend fun ackStreamRun(runId: String): Boolean =
+        molaGpt.ackStreamRun(runId)
+
+    override fun replayRawSse(rawSse: String, stopped: Boolean, runStatus: String?): List<StreamEvent> =
+        molaGpt.replayRawSse(rawSse, stopped, runStatus)
 
     override suspend fun uploadFile(
         bytes: ByteArray,

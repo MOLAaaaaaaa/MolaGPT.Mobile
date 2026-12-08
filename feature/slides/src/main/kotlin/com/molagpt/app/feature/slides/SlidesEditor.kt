@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
@@ -160,11 +161,12 @@ fun SlidesEditor(
     onStartAiEdit: suspend (conversationId: String, text: String) -> String,
     onQueryStreamRuns: suspend (JsonObject) -> JsonObject,
     onSummary: (SlidesPresentationSummary) -> Unit,
-    onOpenConversation: () -> Unit,
+    onOpenConversation: (String) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     cardOrigin: Rect? = null,
     resolveReturnCard: suspend () -> Rect? = { cardOrigin },
+    aiConversationId: String? = null,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -178,6 +180,7 @@ fun SlidesEditor(
         SlidesTextEditor(context, model.fonts) { sha -> runCatching { model.draft.assetFile(sha) }.getOrNull() }
     }
     model.textEditor = textEditor
+    model.aiConversationId = aiConversationId
     textEditor.onEnded = { scope.launch { model.commitTextEdit() } }
     val startEdit by rememberUpdatedState(onStartAiEdit)
     val queryRuns by rememberUpdatedState(onQueryStreamRuns)
@@ -263,6 +266,11 @@ fun SlidesEditor(
                 closing = false
             }
         }
+    }
+
+    fun openOriginalConversation() {
+        val id = model.doc.conversation?.takeIf { it.isNotBlank() && !model.doc.conversationDeleted } ?: return
+        close { onOpenConversation(id) }
     }
 
     // 返回键先收起文字编辑、面板、操作条与选择，退出编辑器时沿用「选择文本」的跟手缩放。
@@ -419,7 +427,7 @@ fun SlidesEditor(
                             }
                         }
                     },
-                    onOpenConversation = { close(onOpenConversation) },
+                    onOpenConversation = ::openOriginalConversation,
                 )
                 AiBanner(model, onOpen = { sheet = SlidesSheet.Activity })
             }
@@ -505,7 +513,7 @@ fun SlidesEditor(
             SlidesSheet.Rename -> RenameDialog(model, onDismiss = { sheet = null })
             SlidesSheet.Activity -> ActivitySheet(model, onOpenConversation = {
                 sheet = null
-                close(onOpenConversation)
+                openOriginalConversation()
             }, onDismiss = { sheet = null })
             null -> Unit
         }
@@ -694,12 +702,30 @@ private fun FontProgress(model: SlidesEditorModel, modifier: Modifier) {
     val progress by model.fonts.progress.collectAsState()
     val p = progress ?: return
     val colors = MaterialTheme.colorScheme
-    Surface(modifier.padding(top = 8.dp), shape = RoundedCornerShape(12.dp), color = colors.surface, shadowElevation = 2.dp) {
-        Column(Modifier.width(220.dp).padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Text(
-                "正在准备演示文稿字体 · ${"%.1f".format(p.done / 1048576.0)} / ${"%.1f".format(p.total / 1048576.0)} MB",
-                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
-            )
+    Surface(
+        modifier.padding(start = 16.dp, top = 8.dp, end = 16.dp).widthIn(max = 320.dp).fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = colors.surface,
+        shadowElevation = 2.dp,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "正在准备演示文稿字体",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "${"%.1f".format(p.done / 1048576.0)} / ${"%.1f".format(p.total / 1048576.0)}\u00a0MB",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
             Spacer(Modifier.height(6.dp))
             LinearProgressIndicator(progress = { (p.done.toFloat() / p.total.coerceAtLeast(1)).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
         }
@@ -865,7 +891,7 @@ private fun BottomBar(
         BarItem(Icons.Outlined.AddBox, "插入", editable, onInsert)
         BarItem(Icons.Outlined.Palette, "格式", editable, onFormat)
         BarItem(Icons.AutoMirrored.Outlined.Notes, "备注", model.loaded, onNotes)
-        if (model.doc.canEdit) BarItem(Icons.Outlined.AutoAwesome, "修改", editable && !model.doc.conversationDeleted, onAi)
+        if (model.doc.canEdit && model.canStartAi) BarItem(Icons.Outlined.AutoAwesome, "修改", editable, onAi)
         BarItem(Icons.Outlined.PlayArrow, "放映", model.loaded, onPresent)
     }
 }

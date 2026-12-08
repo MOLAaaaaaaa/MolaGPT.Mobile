@@ -23,9 +23,6 @@ object MolaEndpoints {
     /** 用 ALTCHA 解换取 60 秒短 token（游客/登录共用；登录态再带长 token）。 */
     const val SHORT_TOKEN_AUTH = "api/auth/auth.php"
 
-    const val STOP_STREAM = "api/auth/stop_stream.php"
-    const val CHECK_STREAM_STATUS = "api/auth/check_stream_status.php"
-    const val FETCH_COMPLETED_STREAM = "api/auth/fetch_completed_stream.php"
     const val STREAM_RUNS = "api/auth/stream_runs.php"
     const val SLIDES = "api/auth/slides.php"
     const val GENERATE_TITLE = "api/auth/generateTitle.php"

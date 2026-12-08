@@ -88,10 +88,11 @@ internal fun usedAssets(node: JsonElement?): Set<String> {
     return result
 }
 
-/** 只含 size 与 theme 的排版参数，核心的 slideSvg 只用这两项。 */
+/** 用于生成 SVG 和标识页面预览缓存的排版参数。 */
 internal fun layoutOf(deck: JsonObject): String = JsonObject(buildMap {
     deck["size"]?.let { put("size", it) }
     deck["theme"]?.let { put("theme", it) }
+    deck["fonts"].arr?.takeIf { it.isNotEmpty() }?.let { put("fonts", it) }
 }).toString()
 
 internal fun JsonObject.pageWidth(): Double = this["size"].obj?.get("width").num(960.0)

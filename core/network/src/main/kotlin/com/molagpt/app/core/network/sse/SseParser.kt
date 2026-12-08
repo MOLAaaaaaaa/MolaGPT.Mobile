@@ -18,7 +18,7 @@ data class SsePayload(
  * 空行分隔事件、`data: [DONE]` 终止。用 [readLine] 抽象行源，使解析逻辑可纯单测
  * （测试传 list 迭代器，真实传 `channel.readUTF8Line`）。
  */
-fun sseFlow(readLine: suspend () -> String?): Flow<SsePayload> = flow {
+fun sseFlow(stopOnDone: Boolean = true, readLine: suspend () -> String?): Flow<SsePayload> = flow {
     val data = StringBuilder()
     var event: String? = null
     var dataLines = 0
@@ -29,7 +29,7 @@ fun sseFlow(readLine: suspend () -> String?): Flow<SsePayload> = flow {
             if (dataLines != 0) {
                 val payload = SsePayload(event, data.toString(), resumeLines)
                 emit(payload)
-                if (payload.isDone) return@flow
+                if (stopOnDone && payload.isDone) return@flow
             }
             data.setLength(0)
             dataLines = 0

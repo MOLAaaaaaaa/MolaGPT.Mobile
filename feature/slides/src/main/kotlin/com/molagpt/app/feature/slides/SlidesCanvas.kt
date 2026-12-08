@@ -572,7 +572,7 @@ private fun SelectionMenu(model: SlidesEditorModel, t: PageTransform, onClose: (
                 DropdownMenuItem(text = { Text("上移一层") }, onClick = { pick { model.arrange("forward") } })
                 DropdownMenuItem(text = { Text("下移一层") }, onClick = { pick { model.arrange("backward") } })
                 DropdownMenuItem(text = { Text("置于底层") }, onClick = { pick { model.arrange("back") } })
-                if (!model.doc.conversationDeleted && model.doc.canEdit) {
+                if (model.canStartAi) {
                     HorizontalDivider()
                     DropdownMenuItem(text = { Text("让 MolaGPT 修改") }, onClick = { pick { onClose(); onAi() } })
                 }
@@ -590,10 +590,19 @@ private fun MenuButton(label: String, onClick: () -> Unit) {
 
 /** 页面的缩略图位图，内容不变时复用。 */
 @Composable
-internal fun rememberSlideBitmap(model: SlidesEditorModel, deck: JsonObject, slide: JsonObject, widthPx: Int, revision: Int): ImageBitmap? {
+internal fun rememberSlideBitmap(
+    model: SlidesEditorModel,
+    deck: JsonObject,
+    slide: JsonObject,
+    widthPx: Int,
+    revision: Int,
+    thumbnail: Boolean = true,
+): ImageBitmap? {
     val generation by model.fonts.generation.collectAsState()
     val hashes = remember(deck.assets, slide) { slideAssetHashes(deck, slide) }
-    val key = SlidesThumbnails.Key(slide.visual(), layoutOf(deck), hashes, widthPx, generation)
+    val remote = thumbnail && model.painter.usesServerPreview(deck, slide, revision)
+    val key = SlidesThumbnails.Key(slide.visual(), layoutOf(deck), hashes, widthPx, generation,
+        if (remote) model.doc.id to revision else null)
     var image by remember(key) { mutableStateOf(SlidesThumbnails.cache.get(key)) }
     LaunchedEffect(key, revision, model.doc.refreshGeneration) {
         val cached = SlidesThumbnails.cache.get(key)
@@ -602,7 +611,7 @@ internal fun rememberSlideBitmap(model: SlidesEditorModel, deck: JsonObject, sli
             return@LaunchedEffect
         }
         val rendered = try {
-            model.painter.render(deck, slide, widthPx, revision)
+            model.painter.render(deck, slide, widthPx, revision, useServerThumbnail = remote)
         } catch (error: kotlinx.coroutines.CancellationException) {
             throw error
         } catch (_: Exception) {
@@ -623,6 +632,7 @@ internal object SlidesThumbnails {
         val hashes: Map<String, String?>,
         val width: Int,
         val fonts: Int,
+        val preview: Pair<String, Int>?,
     )
     val cache = object : android.util.LruCache<Key, ImageBitmap>(48 shl 20) {
         override fun sizeOf(key: Key, value: ImageBitmap) = value.width * value.height * 4

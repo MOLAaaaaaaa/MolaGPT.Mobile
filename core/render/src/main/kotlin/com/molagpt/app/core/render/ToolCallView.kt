@@ -145,7 +145,8 @@ fun toolIconVector(name: String, icon: String? = null) = when (icon ?: name) {
     "click" -> Icons.Filled.TouchApp
     "list" -> Icons.AutoMirrored.Filled.FormatListBulleted
     "pdf" -> Icons.Filled.PictureAsPdf
-    "slides", "slides_create", "slides_edit", "slides_render", "slides_inspect" -> Icons.Filled.Slideshow
+    "ppt", "slides", "slides_create", "slides_edit", "slides_plan", "slides_import", "slides_style_read",
+    "slides_render", "slides_inspect" -> Icons.Filled.Slideshow
     "web", "steel_browser", "browser", "fetch_url", "web_fetch" -> Icons.Filled.Language
     "mcp", "mcp_call", "mcp_list_tools" -> Icons.Filled.Extension
     "spawn_agent", "wait_agents", "server_subagents" -> Icons.Filled.Groups

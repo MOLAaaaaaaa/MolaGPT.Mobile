@@ -20,6 +20,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -57,6 +58,9 @@ object SyncMapper {
     /** 云端 meta 中本端不认识的字段，原样暂存，上传时回写——防止 Web 新增字段被静默丢弃。 */
     private const val META_CLOUD_EXTRA = "cloudMetaExtra"
 
+    /** 协议 v2 Run 绑定元数据（JSON 对象串：{id, status, started_at, regen?, continue?, model?, model_label?}）。 */
+    const val META_STREAM_RUN = "streamRun"
+
     /** 本端会自行生成、不参与 [META_CLOUD_EXTRA] 透传的 meta 键。 */
     private val KNOWN_CLOUD_META_KEYS = setOf(
         META_DISPLAY_CONTENT,
@@ -69,7 +73,41 @@ object SyncMapper {
         "response_stats",
         "thinking",
         "model",
+        "stream_run",
+        "streaming",
+        "stopped",
     )
+
+    fun streamRunJson(
+        runId: String,
+        status: String,
+        startedAt: Long,
+        regen: Boolean = false,
+        isContinue: Boolean = false,
+        modelId: String? = null,
+        modelLabel: String? = null,
+    ): String = buildJsonObject {
+        put("id", runId)
+        put("status", status)
+        if (startedAt > 0L) put("started_at", startedAt)
+        if (regen) put("regen", true)
+        if (isContinue) put("continue", true)
+        if (!modelId.isNullOrBlank()) put("model", modelId)
+        if (!modelLabel.isNullOrBlank()) put("model_label", modelLabel)
+    }.toString()
+
+    fun parseStreamRun(metadataJson: String?): JsonObject? {
+        if (metadataJson.isNullOrBlank()) return null
+        val meta = MessageJson.decodeMeta(metadataJson)
+        val raw = meta[META_STREAM_RUN] ?: return null
+        return parseJsonObject(raw)
+    }
+
+    fun parseStreamRunId(metadataJson: String?): String? =
+        parseStreamRun(metadataJson)?.get("id")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+
+    fun parseStreamRunStatus(metadataJson: String?): String? =
+        parseStreamRun(metadataJson)?.get("status")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
 
     /** 仅用于 meta 透传字段的解析/再序列化，容忍服务端未知结构。 */
     private val syncJson = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -161,6 +199,9 @@ object SyncMapper {
         if (!isUser) {
             retryToJson(meta)?.let { metaFields["retry"] = it }
             errorToJson(MessageJson.decodeFragments(m.fragmentsJson))?.let { metaFields["error"] = it }
+            parseJsonObject(meta[META_STREAM_RUN])?.let { metaFields["stream_run"] = it }
+            if (m.status == MessageStatus.STREAMING.name) metaFields["streaming"] = JsonPrimitive(true)
+            else if (m.status == MessageStatus.STOPPED.name) metaFields["stopped"] = JsonPrimitive(true)
         }
         if (metaFields.isNotEmpty()) {
             put("meta", JsonObject(metaFields))
@@ -291,6 +332,9 @@ object SyncMapper {
             (metaObj?.get("subagents") as? JsonObject)?.let {
                 put(ServerSubagents.KEY, ServerSubagents.finish(it).toString())
             }
+            (metaObj?.get("stream_run") as? JsonObject)?.let {
+                put(META_STREAM_RUN, it.toString())
+            }
             encodeCloudExtra(metaObj)?.let { put(META_CLOUD_EXTRA, it) }
             model?.let { put("modelDisplayName", it) }
             if (role == Role.USER && content != contentForDisplay && (!displayContent.isNullOrBlank() || contentHasHiddenContext)) {
@@ -301,12 +345,22 @@ object SyncMapper {
                 put(META_ATTACHMENTS, MessageJson.encodeAttachments(attachments))
             }
         }
+        val srObj = metaObj?.get("stream_run") as? JsonObject
+        val srStatus = srObj?.get("status")?.jsonPrimitive?.contentOrNull
+        val isStopped = metaObj?.get("stopped")?.jsonPrimitive?.booleanOrNull == true || srStatus == "stopped"
+        val isStreamingPlaceholder = srStatus == "streaming" && !isStopped && error == null
+        val resolvedStatus = when {
+            isStreamingPlaceholder -> MessageStatus.STREAMING.name
+            isStopped -> MessageStatus.STOPPED.name
+            error != null -> MessageStatus.ERROR.name
+            else -> MessageStatus.COMPLETE.name
+        }
         return MessageEntity(
             // 稳定可复现 id：服务端历史常出现相同 timestamp，必须带数组序号，避免同角色消息互相 REPLACE 覆盖。
             messageId = "${sessionId}_${ts}_${index}_${role.name}",
             sessionId = sessionId,
             role = role.name,
-            status = if (error == null) MessageStatus.COMPLETE.name else MessageStatus.ERROR.name,
+            status = resolvedStatus,
             createdAt = createdAt,
             updatedAt = createdAt,
             fragmentsJson = MessageJson.encodeFragments(normalized.fragments.map {

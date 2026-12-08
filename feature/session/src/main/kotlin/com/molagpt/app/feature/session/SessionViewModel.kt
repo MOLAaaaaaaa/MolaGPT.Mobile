@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 class SessionViewModel(
     private val sessionRepository: SessionRepository,
     personaRepository: PersonaRepository,
+    private val onSessionMutated: (String) -> Unit = {},
 ) : ViewModel() {
 
     val sessionItems = SessionItemsSource(sessionRepository, viewModelScope)
@@ -25,9 +26,15 @@ class SessionViewModel(
         .map(PersonaLabels::from)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PersonaLabels.Empty)
 
-    fun rename(sessionId: String, title: String) = viewModelScope.launch { sessionRepository.rename(sessionId, title, opened) }
+    fun rename(sessionId: String, title: String) = viewModelScope.launch {
+        sessionRepository.rename(sessionId, title, opened)
+        onSessionMutated(sessionId)
+    }
     fun delete(sessionId: String) = viewModelScope.launch { deleteAll(listOf(sessionId)) }
-    fun togglePin(c: Conversation) = viewModelScope.launch { sessionRepository.setPinned(c.sessionId, !c.pinned, opened) }
+    fun togglePin(c: Conversation) = viewModelScope.launch {
+        sessionRepository.setPinned(c.sessionId, !c.pinned, opened)
+        onSessionMutated(c.sessionId)
+    }
 
     /** 批量删除；返回已删 id，供调用方逐个 schedulePush。 */
     suspend fun deleteAll(sessionIds: Collection<String>): List<String> = sessionRepository.deleteAll(sessionIds, opened)

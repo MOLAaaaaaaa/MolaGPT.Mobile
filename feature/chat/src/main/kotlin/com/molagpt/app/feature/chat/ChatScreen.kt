@@ -56,6 +56,7 @@ import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
@@ -199,6 +200,10 @@ fun ChatScreen(
     /** 欢迎页显示「在手机上继续电脑上的对话」引导。 */
     showDesktopHint: Boolean = false,
     onDismissDesktopHint: () -> Unit = {},
+    onOpenSlidesLibrary: () -> Unit = {},
+    slidesCreateRequest: Int = 0,
+    onSlidesCreateRequestHandled: () -> Unit = {},
+    onOpenSlidesConversation: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -320,6 +325,27 @@ fun ChatScreen(
     val liveSlidesRevisions by viewModel.liveSlidesRevisions.collectAsStateWithLifecycle()
     val slidesRunFailure by viewModel.slidesRunFailure.collectAsStateWithLifecycle()
     val slidesAllowed = state.providerKind == ProviderKind.MOLAGPT && officialSlidesIdentityValid
+    val slidesComposer = viewModel.slidesComposer
+    val slidesHomeState = if (slidesAllowed && slidesComposer != null && !state.isLoadingHistory && state.messages.isEmpty()) {
+        rememberLazyListState()
+    } else {
+        null
+    }
+    val slidesOverlapPx = with(density) { 24.dp.toPx() }
+    LaunchedEffect(slidesCreateRequest, officialSlidesIdentityValid, state.isLoadingHistory) {
+        if (slidesCreateRequest != 0 && !state.isLoadingHistory) {
+            onSlidesCreateRequestHandled()
+            if (!officialSlidesIdentityValid) {
+                onAuthExpired()
+            } else if (slidesComposer == null) {
+                viewModel.enterSlidesMode(
+                    models = state.modelGroups.flatMap { it.models },
+                    activeModel = state.selectedModel,
+                    onNotice = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() },
+                )
+            }
+        }
+    }
 
     var pendingSlidesSaveTarget by remember { mutableStateOf<CompletableDeferred<Uri?>?>(null) }
     var editorExportChoice by remember {
@@ -327,8 +353,8 @@ fun ChatScreen(
     }
     var activeSlidesExport by remember { mutableStateOf<ActiveSlidesExport?>(null) }
 
-    LaunchedEffect(slidesAllowed) {
-        if (!slidesAllowed) {
+    LaunchedEffect(slidesAllowed, officialSlidesIdentityValid) {
+        if (!officialSlidesIdentityValid || !slidesAllowed) {
             slidesId = null
             slidesRowKey = null
             slidesOrigin = null
@@ -492,12 +518,17 @@ fun ChatScreen(
         }
     }
 
-    BackHandler(enabled = !drawerOpen && slidesId == null && (imeVisible || modelMenuOpen || isActiveConversation)) {
+    BackHandler(
+        enabled = !drawerOpen && slidesId == null &&
+            (imeVisible || modelMenuOpen || slidesComposer != null || isActiveConversation),
+    ) {
         if (modelMenuOpen) {
             modelMenuOpen = false
         } else if (imeVisible) {
             keyboard?.hide()
             focusManager.clearFocus()
+        } else if (slidesComposer != null) {
+            viewModel.exitSlidesMode()
         } else if (isActiveConversation) {
             startNewChat()
         }
@@ -609,7 +640,7 @@ fun ChatScreen(
                     ),
                     topBar = {
                         MolaTopBar(
-                overlap = reader::listOverlap,
+                overlap = { slidesHomeState?.topBarOverlap(slidesOverlapPx) ?: reader.listOverlap() },
                 modifier = Modifier
                     .graphicsLayer { alpha = reader.chromeAlpha() }
                     .onGloballyPositioned { reader.chromeTop = it.positionInRoot().y + it.size.height },
@@ -687,7 +718,11 @@ fun ChatScreen(
                             },
                             onPickModel = { model ->
                                 modelMenuOpen = false
-                                if (model.loginRequired) {
+                                if (slidesComposer != null && (model.providerKind != ProviderKind.MOLAGPT ||
+                                        model.molaGptModelKey !in slidesComposer.models)
+                                ) {
+                                    Toast.makeText(context, "当前 PPT 制作模式不支持该模型", Toast.LENGTH_SHORT).show()
+                                } else if (model.loginRequired) {
                                     onAuthExpired()
                                 } else if (model.providerKind == state.providerKind || isBlankConversation) {
                                     // 同阵营直接切换；空白会话跨阵营切换也直接生效，不弹新建确认。
@@ -705,6 +740,7 @@ fun ChatScreen(
                                 modelMenuOpen = false
                                 onOpenByokProvider(providerId)
                             },
+                            slidesAllowedModelKeys = slidesComposer?.models,
                         )
                     }
                 },
@@ -779,7 +815,7 @@ fun ChatScreen(
                 }
                 if (state.needsCloudBody && !state.isLoadingHistory) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (viewModel.historyConflict) {
@@ -898,6 +934,32 @@ fun ChatScreen(
                         }
                     },
                     onRemoveAttachment = viewModel::removeAttachment,
+                    onCreateSlides = if (state.providerKind == ProviderKind.MOLAGPT) ({
+                        if (!officialSlidesIdentityValid) {
+                            onAuthExpired()
+                        } else if (slidesComposer != null) {
+                            viewModel.exitSlidesMode()
+                        } else {
+                            viewModel.enterSlidesMode(
+                                models = state.modelGroups.flatMap { it.models },
+                                activeModel = state.selectedModel,
+                                onNotice = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() },
+                            )
+                        }
+                    }) else null,
+                    onOpenSlidesLibrary = {
+                        if (officialSlidesIdentityValid) onOpenSlidesLibrary() else onAuthExpired()
+                    },
+                    slidesModeLabel = slidesComposer?.let { it.styleName ?: "制作 PPT" },
+                    extraTools = slidesComposer?.let { selection ->
+                        {
+                            SlidesModeChip(
+                                styleName = selection.styleName,
+                                enabled = !state.isStreaming,
+                                onExit = viewModel::exitSlidesMode,
+                            )
+                        }
+                    },
                     onSend = viewModel::send,
                     onStop = viewModel::stop,
                     editingMessage = state.editingMessage,
@@ -933,18 +995,34 @@ fun ChatScreen(
         // 列表铺满整屏，从顶栏和输入框下方经过；让位的留白放在列表的 contentPadding 里。
         Box(modifier = Modifier.fillMaxSize()) {
             if (!state.isLoadingHistory && state.messages.isEmpty()) {
-                PersonaWelcome(
-                    activePersona = activePersona,
-                    isByok = state.providerKind == ProviderKind.BYOK,
-                    avatar = viewModel.personaAvatarFile(activePersona),
-                    onOpenPersonaPicker = { personaSheetOpen = true },
-                    modifier = Modifier.fillMaxSize().padding(inner),
-                    footer = if (showDesktopHint) {
-                        { DesktopHint(onOpen = onOpenAgentControl, onDismiss = onDismissDesktopHint) }
-                    } else {
-                        null
-                    },
-                )
+                if (slidesComposer != null && slidesHomeState != null) {
+                    SlidesHomeStage(
+                        api = viewModel.slidesApi,
+                        selection = slidesComposer,
+                        gridState = slidesHomeState,
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = inner.calculateTopPadding() + 12.dp,
+                            bottom = inner.calculateBottomPadding() + 20.dp,
+                        ),
+                        onPickStyle = { style, brand -> viewModel.updateSlidesStyle(style, brand) },
+                        onOpenLibrary = onOpenSlidesLibrary,
+                    )
+                } else {
+                    PersonaWelcome(
+                        activePersona = activePersona,
+                        isByok = state.providerKind == ProviderKind.BYOK,
+                        avatar = viewModel.personaAvatarFile(activePersona),
+                        onOpenPersonaPicker = { personaSheetOpen = true },
+                        modifier = Modifier.fillMaxSize().padding(inner),
+                        footer = if (showDesktopHint) {
+                            { DesktopHint(onOpen = onOpenAgentControl, onDismiss = onDismissDesktopHint) }
+                        } else {
+                            null
+                        },
+                    )
+                }
             } else {
                 MessageList(
                     contentPadding = PaddingValues(
@@ -1076,7 +1154,7 @@ fun ChatScreen(
                 }
                 if (subagentPanelOpen) ServerSubagentSheet(serverAgents, subagentBatch) { subagentPanelOpen = false }
                 AssistantReaderOverlay(reader)
-                val openSlidesId = slidesId?.takeIf { slidesAllowed }
+                val openSlidesId = slidesId?.takeIf { officialSlidesIdentityValid && slidesAllowed }
                 val slidesAccount = if (openSlidesId != null) viewModel.slidesAccount() else null
                 if (openSlidesId != null && slidesAccount != null) {
                     val dismissSlides = {
@@ -1111,7 +1189,11 @@ fun ChatScreen(
                         onStartAiEdit = { convId, text -> viewModel.startDirectSlidesPrompt(convId, text) },
                         onQueryStreamRuns = { payload -> viewModel.querySlidesStreamRuns(payload) },
                         onSummary = viewModel::publishSlidesSummary,
-                        onOpenConversation = dismissSlides,
+                        aiConversationId = viewModel.slidesConversationId().takeIf { slidesAllowed },
+                        onOpenConversation = { conversation ->
+                            dismissSlides()
+                            if (conversation != viewModel.slidesConversationId()) onOpenSlidesConversation(conversation)
+                        },
                         onDismiss = dismissSlides,
                         cardOrigin = slidesOrigin,
                         resolveReturnCard = ::slidesReturnBounds,
@@ -1308,6 +1390,8 @@ fun ModelMenuContent(
     /** 本机模型是否标出当前选中项；在电脑对话里打开时不标。 */
     showSelection: Boolean = true,
     isDesktopModelSelected: (machineId: String, providerId: String, modelId: String) -> Boolean = { _, _, _ -> false },
+    /** PPT 制作模式下允许的模型配置键集合；非 null 时其余模型在菜单中禁用并说明。 */
+    slidesAllowedModelKeys: Set<String>? = null,
 ) {
     val openDesktop = desktopPage?.let { id -> desktopTargets.firstOrNull { it.machineId == id } }
     if (openDesktop != null) {
@@ -1360,6 +1444,13 @@ fun ModelMenuContent(
                     val selected = showSelection && state.selectedModel?.let {
                         it.id == model.id && it.providerId == model.providerId
                     } == true
+                    val slidesIncompatible = slidesAllowedModelKeys != null &&
+                        (model.providerKind != ProviderKind.MOLAGPT || model.molaGptModelKey !in slidesAllowedModelKeys)
+                    val quotaNote = model.quotaMessage
+                        ?.lineSequence()
+                        ?.firstOrNull { it.isNotBlank() }
+                    val noteText = quotaNote ?: if (slidesIncompatible) "暂不支持制作 PPT" else null
+                    val noteIsError = quotaNote != null && !model.loginRequired
                     ModelMenuItem(
                         label = model.displayName,
                         selected = selected,
@@ -1386,29 +1477,26 @@ fun ModelMenuContent(
                         },
                         // 挡住的原因直接用服务端文案。首行是标题（如「今日点数已用完」），
                         // 菜单项里只放得下这一行。
-                        note = model.quotaMessage
-                            ?.lineSequence()
-                            ?.firstOrNull { it.isNotBlank() }
-                            ?.let { msg ->
-                                {
-                                    Text(
-                                        msg,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        // 「请登录后使用」不是故障，不用错误色
-                                        color = if (model.loginRequired) {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        } else {
-                                            MaterialTheme.colorScheme.error
-                                        },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            },
+                        note = noteText?.let { msg ->
+                            {
+                                Text(
+                                    msg,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    // 「请登录后使用」「暂不支持制作 PPT」不是故障，不用错误色
+                                    color = if (noteIsError) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        },
                         // 额度/风控挡住的模型留在列表里但不可选（与 Web 一致）。
                         // 直接从列表删掉会让「点数用完」表现为模型凭空消失。
                         // 需要登录的例外：点了直接去登录页。
-                        enabled = !model.quotaBlocked || model.loginRequired,
+                        enabled = !slidesIncompatible && (!model.quotaBlocked || model.loginRequired),
                         onClick = { onPickModel(model) },
                     )
                 }

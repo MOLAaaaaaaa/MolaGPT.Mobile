@@ -56,6 +56,8 @@ data class ProviderModel(
     /** 峰谷计价模型当前所处时段：`peak` / `off_peak`；平价模型为 null。档位已是当前时段的。 */
     val pricingPeriod: String? = null,
     val pricing: ModelPricing? = null,
+    /** MolaGPT 模型配置中的键，用于匹配 PPT 等账号功能的配置。 */
+    val molaGptModelKey: String = id,
 ) {
     /** 「峰时」/「谷时」，平价模型为 null。 */
     val pricingPeriodLabel: String?

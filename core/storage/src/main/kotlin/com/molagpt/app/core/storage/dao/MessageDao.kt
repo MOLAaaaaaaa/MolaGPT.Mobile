@@ -63,6 +63,12 @@ interface MessageDao {
     @Query("SELECT createdAt FROM messages WHERE sessionId = :sessionId AND messageId = :messageId")
     suspend fun createdAtOf(sessionId: String, messageId: String): Long?
 
+    @Query("SELECT status FROM messages WHERE sessionId = :sessionId AND messageId = :messageId")
+    suspend fun statusOf(sessionId: String, messageId: String): String?
+
+    @Query("SELECT * FROM messages WHERE sessionId = :sessionId AND messageId = :messageId LIMIT 1")
+    suspend fun getById(sessionId: String, messageId: String): MessageEntity?
+
     /** 编辑重发：删掉旧分支尾部并写入新提问。 */
     @Transaction
     suspend fun replaceFrom(fromCreatedAt: Long, entity: MessageEntity) {

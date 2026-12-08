@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -34,6 +35,9 @@ import com.molagpt.app.core.model.RolePromptResult
 import com.molagpt.app.core.model.RetryAttempt
 import com.molagpt.app.core.model.Role
 import com.molagpt.app.core.model.SlidesPresentationSummary
+import com.molagpt.app.core.model.SlidesChatMode
+import com.molagpt.app.core.network.SlidesAccess
+import com.molagpt.app.core.network.SlidesStyle
 import com.molagpt.app.core.model.SystemPromptComposer
 import com.molagpt.app.core.model.VisualAnswerPrompt
 import com.molagpt.app.core.model.UploadStatus
@@ -144,6 +148,7 @@ class ChatViewModel(
     draftStore: SessionDraftStore = SessionDraftStore(),
     private val slidesSummaryStore: SlidesSummaryStore = SlidesSummaryStore(),
     private val savedState: SavedStateHandle = SavedStateHandle(),
+    private val onReconcileSession: (suspend (String) -> Unit)? = null,
 ) : ViewModel() {
     suspend fun retryServerTool(ticket: String) = serverToolApi.retry(ticket)
 
@@ -164,21 +169,107 @@ class ChatViewModel(
     private val _liveSlidesRevisions = MutableStateFlow<Map<String, Int>>(emptyMap())
     internal val liveSlidesRevisions: StateFlow<Map<String, Int>> = _liveSlidesRevisions.asStateFlow()
 
-    private fun requireOfficialSlidesContext(presentationId: String? = null) {
+    private fun requireSlidesAccount(presentationId: String? = null) {
         if (sessionRepository.identity.value != openingIdentity || !openingIdentity.canReadOfficial) {
             throw MolaAuthExpiredException("登录状态已变化，请重新打开")
-        }
-        if (_conversationProviderKind.value != ProviderKind.MOLAGPT) {
-            throw IllegalStateException("演示文稿仅支持在 MolaGPT 官方对话中使用")
         }
         if (presentationId != null && !ServerToolApi.isPresentationId(presentationId)) {
             throw IllegalArgumentException("无效的演示文稿")
         }
     }
 
+    private fun requireOfficialSlidesContext() {
+        requireSlidesAccount()
+        check(_conversationProviderKind.value == ProviderKind.MOLAGPT) { "请在 MolaGPT 官方对话中使用 AI 修改" }
+    }
+
     /** 原生编辑器读写文稿用的接口。 */
     internal val slidesApi get() = serverToolApi.slides
+    internal var slidesComposer by mutableStateOf<SlidesComposerSelection?>(null)
+        private set
+    private var enteringSlidesMode = false
 
+    internal fun slidesConversationId(): String = SyncMapper.conversationIdOf(sessionId)
+
+    private fun activateSlidesMode(access: SlidesAccess, model: ProviderModel, style: SlidesStyle?, brand: Boolean) {
+        requireOfficialSlidesContext()
+        require(access.canCreate && model.providerKind == ProviderKind.MOLAGPT && model.molaGptModelKey in access.models)
+        selectModel(model.id, model.providerId)
+        applySlidesReasoning(model)
+        slidesComposer = SlidesComposerSelection(
+            mode = SlidesChatMode(style?.id, style?.builtin == true || brand),
+            styleName = style?.name,
+            models = access.models,
+            canUseStyles = access.canUseStyles,
+        )
+    }
+
+    internal fun enterSlidesMode(
+        models: List<ProviderModel>,
+        activeModel: ProviderModel?,
+        onNotice: (String) -> Unit,
+    ) {
+        if (enteringSlidesMode || slidesComposer != null) return
+        enteringSlidesMode = true
+        viewModelScope.launch {
+            try {
+                val access = slidesApi.access()
+                if (slidesAccount() == null) return@launch
+                if (_conversationProviderKind.value != ProviderKind.MOLAGPT && uiState.value.messages.isNotEmpty()) return@launch
+                if (!access.canCreate) {
+                    onNotice("当前账户暂未开放 PPT 制作")
+                    return@launch
+                }
+                fun matchModels(source: List<ProviderModel>): List<ProviderModel> = source.filter {
+                    it.providerKind == ProviderKind.MOLAGPT && it.supportsChat && !it.loginRequired && !it.quotaBlocked &&
+                        it.molaGptModelKey in access.models
+                }
+                var available = matchModels(modelsFlow.value.ifEmpty { models })
+                if (available.isEmpty() && !uiState.value.isMolaModelConfigLoaded) {
+                    runCatching { molaModelLoader(false) }
+                    available = matchModels(modelsFlow.value)
+                }
+                val chosen = available.firstOrNull { it.id == activeModel?.id }
+                    ?: available.firstOrNull { it.molaGptModelKey == access.preferredModel }
+                    ?: available.firstOrNull()
+                if (chosen == null) {
+                    onNotice("PPT 制作模型暂不可用")
+                    return@launch
+                }
+                if (_conversationProviderKind.value != ProviderKind.MOLAGPT) {
+                    if (uiState.value.messages.isNotEmpty()) return@launch
+                    selectModel(chosen.id, chosen.providerId)
+                }
+                activateSlidesMode(access, chosen, style = null, brand = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: MolaAuthExpiredException) {
+                _authExpired.value = true
+            } catch (error: Exception) {
+                onNotice(error.message ?: "无法进入 PPT 制作")
+            } finally {
+                enteringSlidesMode = false
+            }
+        }
+    }
+
+    internal fun updateSlidesStyle(style: SlidesStyle?, brand: Boolean) {
+        val current = slidesComposer ?: return
+        slidesComposer = current.copy(
+            mode = SlidesChatMode(style?.id, style?.builtin == true || brand),
+            styleName = style?.name,
+        )
+    }
+
+    internal fun exitSlidesMode() { slidesComposer = null }
+
+    private fun applySlidesReasoning(model: ProviderModel) {
+        val levels = model.thinkingConfig?.let { com.molagpt.app.core.model.ThinkingKinds.resolveEffortLevels(it) }.orEmpty()
+        val preferred = if (model.molaGptModelKey == "qwen36p") "xhigh" else "high"
+        setUseThinking(true)
+        val effort = preferred.takeIf { it in levels } ?: "high".takeIf { it in levels }
+        if (effort != null) setReasoningEffort(effort)
+    }
     /** 打开本对话时的账户；登录账户变化后为 null，编辑器随即停止读写云端。 */
     internal fun slidesAccount(): String? =
         openingIdentity.owner?.takeIf { sessionRepository.identity.value == openingIdentity && openingIdentity.canReadOfficial }
@@ -195,7 +286,7 @@ class ChatViewModel(
         destination: Uri,
         onProgress: ((SlidesDownloadProgress) -> Unit)? = null,
     ) {
-        requireOfficialSlidesContext(id)
+        requireSlidesAccount(id)
         withContext(HistoryRequest { openingIdentity == sessionRepository.identity.value }) {
             serverToolApi.downloadSlides(id, revision, onProgress) {
                 appContext.contentResolver.openOutputStream(destination, "wt") ?: error("无法保存演示文稿")
@@ -209,7 +300,7 @@ class ChatViewModel(
         revision: Int?,
         onProgress: ((SlidesDownloadProgress) -> Unit)? = null,
     ) {
-        requireOfficialSlidesContext(id)
+        requireSlidesAccount(id)
         val tempFile = withContext(dispatchers.io) {
             VisualExport.prepareSharedTempFile(appContext, ".pptx.part")
         }
@@ -239,7 +330,7 @@ class ChatViewModel(
      */
     internal suspend fun startDirectSlidesPrompt(conversationId: String, text: String): String {
         requireOfficialSlidesContext()
-        val expectedConversationId = SyncMapper.conversationIdOf(sessionId)
+        val expectedConversationId = slidesConversationId()
         require(conversationId == expectedConversationId) { "请在该演示文稿原对话中发起修改" }
         val content = text.trim()
         require(content.isNotEmpty() && content.length <= 8000) { "修改要求为空或过长" }
@@ -247,21 +338,22 @@ class ChatViewModel(
         if (isSubmitting || backgroundStreams.isStreaming(sessionId)) {
             error("原对话正在生成回复，请等待当前回复完成后再试")
         }
-        val visibleModels = modelsFlow.value.filter { it.providerKind == ProviderKind.MOLAGPT && it.supportsChat }
-        val selectedModel = selectedModelFor(_selectedModel.value, _conversationProviderId.value, visibleModels)
-            ?: error("请先选择可用的 MolaGPT 模型")
-        if (selectedModel.loginRequired) {
-            _authExpired.value = true
-            error("请先登录 MolaGPT 账户")
-        }
-        if (selectedModel.quotaBlocked) {
-            val note = selectedModel.quotaMessage?.lineSequence()?.firstOrNull { it.isNotBlank() }
-            error(note ?: "当前模型暂不可用，请切换模型后重试")
-        }
         val bodyVersion = conversationFlow.value?.bodyVersion
         isSubmitting = true
         try {
+            val access = slidesApi.access()
+            requireOfficialSlidesContext()
+            check(access.canCreate) { "当前账户暂未开放演示文稿 AI 修改" }
+            val models = modelsFlow.value.filter {
+                it.providerKind == ProviderKind.MOLAGPT && it.supportsChat && it.molaGptModelKey in access.models &&
+                    !it.loginRequired && !it.quotaBlocked
+            }
+            val selectedModel = models.firstOrNull { it.id == _selectedModel.value }
+                ?: models.firstOrNull { it.molaGptModelKey == access.preferredModel } ?: models.firstOrNull()
+                ?: error("演示文稿修改模型暂不可用")
             _selectedModel.value = selectedModel.id
+            adaptThinkingStateTo(selectedModel)
+            applySlidesReasoning(selectedModel)
             _error.value = null
             _slidesRunFailure.value = null
             val allowed = sessionRepository.ensure(
@@ -303,6 +395,7 @@ class ChatViewModel(
                 generateTitleOnFinish = false,
                 bodyVersion = bodyVersion,
                 providerModelOverride = selectedModel,
+                slidesMode = SlidesChatMode(),
             ) ?: error("当前对话暂时无法发送，请重试")
             confirmedSlidesRuns += runId
             _activeSlidesAiRunId.value = runId
@@ -457,6 +550,25 @@ class ChatViewModel(
 
     init {
         refreshHistory(opening = true)
+        viewModelScope.launch {
+            combine(
+                conversationFlow,
+                snapshotFlow { !historyConflict && !isSubmitting },
+                backgroundStreams.observe(sessionId).map { it.isStreaming }.distinctUntilChanged(),
+                settingsFlow.map { it?.cloudSyncEnabled == true }.distinctUntilChanged(),
+            ) { conversation, ready, streaming, syncEnabled ->
+                conversation?.takeIf { syncEnabled && it.needsCloudBody && ready && !streaming }
+                    ?.let { it.remoteContentRev to it.remoteVersion }
+            }
+                .distinctUntilChanged()
+                .collect { key ->
+                    if (key == null) return@collect
+                    historyRefreshJob?.join()
+                    if (!historyConflict && !isSubmitting && !backgroundStreams.isStreaming(sessionId) &&
+                        settingsFlow.value?.cloudSyncEnabled == true && conversationFlow.value?.needsCloudBody == true
+                    ) refreshHistory()
+                }
+        }
         // 运行时自校正：本会话流正常完成后，若开启了推理但助手消息无思考片段 → 提示。
         viewModelScope.launch {
             backgroundStreams.completions.collect { completion ->
@@ -1202,6 +1314,11 @@ class ChatViewModel(
         val visibleModels = modelsFlow.value.filter { it.providerKind == _conversationProviderKind.value && it.supportsChat }
         val selectedModel = selectedModelFor(_selectedModel.value, _conversationProviderId.value, visibleModels)
             ?: return
+        val slides = slidesComposer
+        if (slides != null && (selectedModel.providerKind != ProviderKind.MOLAGPT || selectedModel.molaGptModelKey !in slides.models)) {
+            _error.value = "请选择支持 PPT 制作的 MolaGPT 模型"
+            return
+        }
         val modelId = selectedModel.id
         _selectedModel.value = modelId
         _error.value = null
@@ -1228,6 +1345,12 @@ class ChatViewModel(
         isSubmitting = true
         viewModelScope.launch {
             try {
+                if (selectedModel.providerKind == ProviderKind.MOLAGPT &&
+                    chatRepository.hasUnsettledOfficialRun(sessionId)
+                ) {
+                    _error.value = "上一条回答正在恢复或收尾，请稍候再发送"
+                    return@launch
+                }
                 val historyBeforeEdit = editing?.let { edit ->
                     uiState.value.messages.filter { it.createdAt < edit.createdAt }
                 }
@@ -1323,6 +1446,7 @@ class ChatViewModel(
                     latestUserMessage = userMsg.copy(attachments = requestReady),
                     generateTitleOnFinish = shouldGenerateTitle,
                     historyOverride = historyBeforeEdit,
+                    slidesMode = slides?.mode,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1368,6 +1492,11 @@ class ChatViewModel(
         if (lastAssistantIdx < 0) return
         val lastAssistant = msgs[lastAssistantIdx]
         val selected = overrideModel ?: uiState.value.selectedModel ?: return
+        val slides = slidesComposer
+        if (slides != null && (selected.providerKind != ProviderKind.MOLAGPT || selected.molaGptModelKey !in slides.models)) {
+            _error.value = "请选择支持 PPT 制作的 MolaGPT 模型"
+            return
+        }
         val modelId = selected.id
         lastAssistant.fragments.filterIsInstance<MessageFragment.Error>().lastOrNull()
             ?.let { error ->
@@ -1382,14 +1511,25 @@ class ChatViewModel(
         // 已有版本则全部带上；否则把现有答案作为 v0。
         val prior = RetryAttempts.decode(lastAssistant.metadata[RetryAttempts.KEY_ATTEMPTS])
             .ifEmpty { listOf(attemptOf(lastAssistant)) }
-        // 重试上下文 = 该助手回答之前的消息，从当前快照显式截取。不能靠删库后再读 uiState：
-        // uiState 由 combine + Room Flow 异步刷新，删库后 startStream 立刻读到的仍是带旧回答的旧
-        // 快照，旧答案会被当成上下文发给模型（用户观察到的「重新生成携带生成前的回答」）。
+        val anchorRunId = lastAssistant.metadata[SyncMapper.META_STREAM_RUN]?.let { raw ->
+            runCatching {
+                kotlinx.serialization.json.Json.parseToJsonElement(raw)
+                    .let { it as? kotlinx.serialization.json.JsonObject }
+                    ?.get("id")
+                    ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+            }.getOrNull()
+        }
         val historyForRetry = msgs.take(lastAssistantIdx)
         val bodyVersion = conversationFlow.value?.bodyVersion
         isSubmitting = true
         viewModelScope.launch {
             try {
+                if (selected.providerKind == ProviderKind.MOLAGPT &&
+                    chatRepository.hasUnsettledOfficialRun(sessionId)
+                ) {
+                    _error.value = "上一条回答正在恢复或收尾，请稍候再重试"
+                    return@launch
+                }
                 sessionRepository.updateModel(
                     sessionId,
                     modelId,
@@ -1402,7 +1542,7 @@ class ChatViewModel(
                 adaptThinkingStateTo(selected)
                 if (!chatRepository.deleteMessagesFrom(sessionId, lastAssistant.messageId, openingIdentity, bodyVersion)) return@launch
                 startStream(modelId, priorAttempts = prior, historyOverride = historyForRetry, bodyVersion = bodyVersion,
-                    providerModelOverride = selected)
+                    providerModelOverride = selected, slidesMode = slides?.mode, anchorRunId = anchorRunId)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -1615,6 +1755,8 @@ class ChatViewModel(
         historyOverride: List<ChatMessage>? = null,
         bodyVersion: Long?,
         providerModelOverride: ProviderModel? = null,
+        slidesMode: SlidesChatMode? = null,
+        anchorRunId: String? = null,
     ): String? {
         val storedHistory = if (_conversationProviderKind.value == ProviderKind.MOLAGPT) {
             chatRepository.allMessages(sessionId)
@@ -1694,6 +1836,29 @@ class ChatViewModel(
         val effectiveEffort = thinkingCfg?.let {
             com.molagpt.app.core.model.ThinkingKinds.resolveEffort(it, _reasoningEffort.value, baseUrl)
         } ?: _reasoningEffort.value
+        val isRegen = priorAttempts.isNotEmpty()
+        val runSeed = if (effectiveKind == ProviderKind.MOLAGPT && settings.cloudSyncEnabled && openingIdentity.canSync) {
+            val lastUser = history.lastOrNull { it.role == Role.USER }
+            val convTitle = conversationFlow.value?.title?.takeIf { it.isNotBlank() && it != "新对话" }
+            kotlinx.serialization.json.buildJsonObject {
+                put("kind", kotlinx.serialization.json.JsonPrimitive(if (isRegen) "retry" else "turn"))
+                if (lastUser != null) {
+                    put("user_message", kotlinx.serialization.json.buildJsonObject {
+                        put("role", kotlinx.serialization.json.JsonPrimitive("user"))
+                        put("content", kotlinx.serialization.json.JsonPrimitive(
+                            lastUser.metadata["sendContent"]?.takeIf { it.isNotBlank() } ?: lastUser.rawText.orEmpty(),
+                        ))
+                        put("timestamp", kotlinx.serialization.json.JsonPrimitive(lastUser.createdAt))
+                    })
+                }
+                put("assistant_timestamp", kotlinx.serialization.json.JsonPrimitive(System.currentTimeMillis()))
+                put("model", kotlinx.serialization.json.JsonPrimitive(modelId))
+                put("model_label", kotlinx.serialization.json.JsonPrimitive(modelDisplayName))
+                if (!anchorRunId.isNullOrBlank()) put("anchor_run_id", kotlinx.serialization.json.JsonPrimitive(anchorRunId))
+                put("anchor_count", kotlinx.serialization.json.JsonPrimitive(history.size))
+                if (convTitle != null) put("conversation_title", kotlinx.serialization.json.JsonPrimitive(convTitle))
+            }
+        } else null
         val request = ChatRequest(
             modelId = modelId,
             modelDisplayName = modelDisplayName,
@@ -1709,6 +1874,9 @@ class ChatViewModel(
             rolePlay = effectiveKind == ProviderKind.BYOK && activePersona.value?.isRolePlay == true,
             contextCheckpointId = coverage?.checkpointId,
             availableSkills = skills,
+            slidesMode = slidesMode?.takeIf { effectiveKind == ProviderKind.MOLAGPT },
+            runSeed = runSeed,
+            isRegen = isRegen,
         )
         if (!backgroundStreams.start(request, assistantId, throttleMs, priorAttempts, generateTitleOnFinish, openingIdentity, bodyVersion)) {
             _error.value = "当前对话暂时无法发送，请重试"
@@ -1946,7 +2114,12 @@ class ChatViewModel(
             } finally {
                 _loadingHistory.value = false
             }
-            if (opening) ensureMolaModelsForCurrentProvider()
+            if (opening) {
+                ensureMolaModelsForCurrentProvider()
+                if (!backgroundStreams.isStreaming(sessionId)) {
+                    runCatching { onReconcileSession?.invoke(sessionId) }
+                }
+            }
         }
     }
 

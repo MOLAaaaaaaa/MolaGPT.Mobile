@@ -50,7 +50,7 @@ internal class SlidesDocument(
     var revision by mutableIntStateOf(0); private set
 
     /** 内容被本机编辑以外的来源替换：云端版本，或合并到云端版本上的本机修改。 */
-    var onReplaced: (changedSlides: Set<String>, merged: Boolean) -> Unit = { _, _ -> }
+    var onReplaced: (changedSlides: Set<String>, merged: Boolean, saveReconciled: Boolean) -> Unit = { _, _, _ -> }
 
     private val gate = draft.cloudGate
     var refreshGeneration by mutableIntStateOf(0); private set
@@ -72,7 +72,7 @@ internal class SlidesDocument(
         opened = true
         if (hasDraft) {
             syncFields()
-            onReplaced(deck.slides.map { it.id }.toSet(), false)
+            onReplaced(deck.slides.map { it.id }.toSet(), false, false)
             updateState()
         }
         sync()
@@ -160,10 +160,27 @@ internal class SlidesDocument(
                     val ops = core.diff(draft.base, snapshot)
                     checkAccount()
                     try {
-                        val revision = if (ops.isEmpty()) draft.revision else api.save(id, draft.revision, ops)
+                        val saved = if (ops.isEmpty()) null else api.save(id, draft.revision, ops)
                         checkAccount()
                         adoptRegisteredAssets(snapshot)
-                        draft.accept(snapshot, revision, false)
+                        val canonical = saved?.deck ?: snapshot
+                        val revision = saved?.revision ?: draft.revision
+                        if (canonical != snapshot) {
+                            while (true) {
+                                val local = draft.deck
+                                val pending = core.diff(snapshot, local)
+                                val working = if (pending.isEmpty()) canonical else core.replay(canonical, pending, snapshot)
+                                checkAccount()
+                                if (draft.deck !== local) continue
+                                draft.accept(canonical, revision, false)
+                                setWorking(working)
+                                syncFields()
+                                onReplaced(changedSlides(local, working), pending.isNotEmpty(), true)
+                                break
+                            }
+                        } else {
+                            draft.accept(canonical, revision, false)
+                        }
                         syncFields()
                         persist()
                         if (draft.ownsDraft) publishSummary()
@@ -194,7 +211,7 @@ internal class SlidesDocument(
         draft.conversation = presentation?.get("conversation_id").str ?: draft.conversation
         draft.conversationDeleted = presentation?.get("conversation_deleted").bool ?: false
         syncFields()
-        if (revision != draft.revision) {
+        if (revision != draft.revision || latest != draft.base) {
             val before = draft.deck
             val merged = dirty
             if (merged) {
@@ -216,7 +233,7 @@ internal class SlidesDocument(
                 syncFields()
             }
             persist()
-            onReplaced(changedSlides(before, draft.deck), merged)
+            onReplaced(changedSlides(before, draft.deck), merged, false)
         } else {
             persist()
         }

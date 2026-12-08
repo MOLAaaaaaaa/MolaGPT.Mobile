@@ -393,7 +393,7 @@ private fun CreditsSummary(credits: CreditsInfo, onRefresh: () -> Unit) {
             )
         }
         LinearProgressIndicator(
-            progress = { credits.usedFraction },
+            progress = { credits.remainingPercent / 100f },
             modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
             color = tone,
         )

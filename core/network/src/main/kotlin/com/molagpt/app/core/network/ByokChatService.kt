@@ -120,12 +120,6 @@ class ByokChatService(
         // BYOK provider protocols do not share MolaGPT's stream cache stop API.
     }
 
-    fun resumeStream(apiUrl: String, streamSessionId: String, offset: Int): Flow<StreamEvent> = flow {
-        emit(StreamEvent.Failed("BYOK 流暂不支持进程恢复"))
-    }.flowOn(dispatchers.io)
-
-    suspend fun checkStreamStatus(streamSessionId: String): StreamStatus? = null
-
     suspend fun uploadFile(
         bytes: ByteArray,
         fileName: String,

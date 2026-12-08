@@ -96,6 +96,7 @@ class ModelApi(
                     ?: modelName
                 ProviderModel(
                     id = modelName,
+                    molaGptModelKey = configKey,
                     displayName = displayName,
                     apiUrl = apiUrl,
                     supportsVision = entry.showImageUpload,

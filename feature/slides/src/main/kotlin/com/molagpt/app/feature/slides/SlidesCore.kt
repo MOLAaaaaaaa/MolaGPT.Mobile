@@ -20,9 +20,31 @@ internal class SlidesCore(private val context: Context) {
         Thread(null, task, "slides-core", 8L shl 20).apply { isDaemon = true }
     }.asCoroutineDispatcher()
     private var functions: Map<String, JSFunction>? = null
+    private lateinit var js: QuickJSContext
+    private var vectorSvg: JSFunction? = null
+    private var mathLoaded = false
 
     /** 页面 SVG：字体族名带「MolaSlides 」前缀，图片地址为 asset:<素材 ID>。 */
-    suspend fun svg(layout: String, slide: String): String = call("slideSvg", layout, slide) as String
+    suspend fun svg(layout: String, slide: String, hideTextOf: String? = null): String {
+        val math = "\"type\":\"math\"" in slide
+        if (hideTextOf == null && !usesExtendedLayout(layout, slide))
+            return call("slideSvg", layout, slide) as String
+        return withContext(dispatcher) {
+            load()
+            val render = vectorSvg ?: run {
+                evaluate("slides-vectors.js")
+                js.getGlobalObject().getJSFunction("molaSlidesSvgWithVectors").also { vectorSvg = it }
+            }
+            if (math && !mathLoaded) {
+                evaluate("math-browser.js")
+                mathLoaded = true
+            }
+            render.call(layout, slide, hideTextOf.orEmpty()) as String
+        }
+    }
+
+    fun usesExtendedLayout(layout: String, slide: String): Boolean =
+        "\"type\":\"math\"" in slide || "\"type\":\"path\"" in slide || "\"fonts\":[" in layout
 
     suspend fun diff(from: JsonObject, to: JsonObject): JsonArray =
         parseArray(call("diff", from.toString(), to.toString()) as String)
@@ -50,13 +72,17 @@ internal class SlidesCore(private val context: Context) {
     private fun load(): Map<String, JSFunction> {
         functions?.let { return it }
         QuickJSLoader.init()
-        val js = QuickJSContext.create()
+        js = QuickJSContext.create()
         js.setMaxStackSize(6 shl 20)
-        val script = context.assets.open("slides/slides-core.js").use { it.readBytes().toString(Charsets.UTF_8) }
-        js.evaluate(script, "slides-core.js")
+        evaluate("slides-core.js")
         val core = js.getGlobalObject().getJSObject("MolaSlidesCore")
         return listOf("slideSvg", "diff", "replay", "runLogFeed", "runLogDrop")
             .associateWith { core.getJSFunction(it) }
             .also { functions = it }
+    }
+
+    private fun evaluate(name: String) {
+        val script = context.assets.open("slides/$name").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        js.evaluate(script, name)
     }
 }

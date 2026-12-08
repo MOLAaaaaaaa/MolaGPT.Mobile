@@ -56,9 +56,13 @@ data class ConversationEntity(
     @ColumnInfo(defaultValue = "NULL") val remoteVersion: Long? = null,
     @ColumnInfo(defaultValue = "NULL") val bodyVersion: Long? = null,
     @ColumnInfo(defaultValue = "NULL") val bodyFingerprint: String? = null,
+    @ColumnInfo(defaultValue = "NULL") val contentRev: String? = null,
+    @ColumnInfo(defaultValue = "NULL") val remoteContentRev: String? = null,
 ) {
     val needsCloudBody: Boolean
-        get() = placeholder || remoteVersion != null && bodyVersion != remoteVersion
+        get() = placeholder ||
+            (remoteVersion != null && bodyVersion != remoteVersion) ||
+            (remoteVersion != null && remoteContentRev != null && contentRev != remoteContentRev)
 
     val hasBodyChanges: Boolean
         get() = syncChanges and CloudChange.BODY != 0 || !placeholder && syncChanges and CloudChange.LEGACY != 0

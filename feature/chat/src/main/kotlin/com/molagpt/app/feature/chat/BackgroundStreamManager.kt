@@ -9,6 +9,7 @@ import com.molagpt.app.core.model.MessageStatus
 import com.molagpt.app.core.model.ProviderKind
 import com.molagpt.app.core.model.RetryAttempt
 import com.molagpt.app.core.model.ToolStatus
+import com.molagpt.app.core.network.StreamRunPolicy
 import com.molagpt.app.core.storage.ChatRepository
 import com.molagpt.app.core.storage.HistoryIdentity
 import com.molagpt.app.core.storage.StreamTaskRecord
@@ -18,6 +19,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
@@ -66,6 +69,15 @@ class BackgroundStreamManager(
      */
     private val memoryConsolidator: suspend (sessionId: String) -> Unit = {},
     private val onOfficialSettled: (String) -> Unit = {},
+    private val onPlaceholderPersisted: (sessionId: String, expected: HistoryIdentity) -> Unit = { _, _ -> },
+    private val onOfficialSettledRun: (
+        sessionId: String,
+        runId: String,
+        privacy: Boolean,
+        dispatched: Boolean,
+        settledByOtherClient: Boolean,
+        expected: HistoryIdentity,
+    ) -> Unit = { sessionId, _, _, _, _, _ -> onOfficialSettled(sessionId) },
 ) {
     /** 一次生成正常完成（COMPLETE）的事件，供完成通知消费。 */
     data class Completion(
@@ -79,10 +91,18 @@ class BackgroundStreamManager(
         val record: StreamTaskRecord,
         val identity: HistoryIdentity,
         val generateTitle: Boolean,
+        val privacyMode: Boolean = false,
     ) {
         lateinit var owner: Job
         var worker: Job? = null
-        var stopRequested = false
+        var stopRetryJob: Job? = null
+        var leaseJob: Job? = null
+        @Volatile var stopRequested = false
+        @Volatile var dispatched = false
+        @Volatile var confirmedCursor = 0L
+        @Volatile var stopCursor: Long? = null
+        @Volatile var runEndStatus: String? = null
+        @Volatile var settledByOtherClient = false
         val official get() = record.providerKind == ProviderKind.MOLAGPT
     }
 
@@ -150,18 +170,51 @@ class BackgroundStreamManager(
             providerKind = request.providerKind,
             apiUrl = apiUrlResolver(request.providerId, request.modelId),
             createdAt = System.currentTimeMillis(),
+            kind = if (request.isRegen || priorAttempts.isNotEmpty()) "retry" else "turn",
         )
-        return launchTask(record, expected, throttleMs, generateTitleOnFinish) {
-            if (request.providerKind == ProviderKind.MOLAGPT && !chatRepository.persistStreamTask(record, expected, bodyVersion)) {
-                error("当前对话已更新，请重试")
+        return launchTask(record, expected, throttleMs, generateTitleOnFinish, privacyMode = request.privacyMode) { task ->
+            if (request.providerKind == ProviderKind.MOLAGPT) {
+                if (!chatRepository.persistStreamTask(record, expected, bodyVersion, priorAttempts)) {
+                    error("当前对话已更新，请重试")
+                }
+                if (!request.privacyMode) {
+                    onPlaceholderPersisted(request.sessionId, expected)
+                }
             }
-            chatRepository.streamAssistant(request, assistantMessageId, priorAttempts, expected)
+            chatRepository.streamAssistant(
+                request = request,
+                assistantMessageId = assistantMessageId,
+                priorAttempts = priorAttempts,
+                scope = expected,
+                onDispatched = {
+                    task.dispatched = true
+                    startLeaseRenewer(task)
+                },
+                onCursor = { cursor ->
+                    if (cursor > task.confirmedCursor) task.confirmedCursor = cursor
+                },
+                onRunEnded = { status, _ ->
+                    task.runEndStatus = status
+                    if (status == "completed") task.stopRequested = false
+                },
+                onSettledByOtherClient = {
+                    task.settledByOtherClient = true
+                },
+                wasExplicitStop = { task.stopRequested },
+            )
         }
     }
 
-    fun resume(record: StreamTaskRecord, expected: HistoryIdentity) {
+    fun resume(record: StreamTaskRecord, expected: HistoryIdentity, privacyMode: Boolean = false) {
         if (record.providerKind != ProviderKind.MOLAGPT) return
-        launchTask(record, expected, defaultThrottleMs, false) {
+        launchTask(record, expected, defaultThrottleMs, false, privacyMode = privacyMode, initiallyDispatched = true) { task ->
+            task.confirmedCursor = record.confirmedCursor
+            task.stopRequested = record.stopRequested
+            task.stopCursor = record.stopCursor
+            startLeaseRenewer(task)
+            if (record.stopRequested) {
+                startStopRetryLoop(task, record.stopCursor ?: record.confirmedCursor)
+            }
             chatRepository.resumeAssistant(
                 assistantMessageId = record.assistantMessageId,
                 sessionId = record.sessionId,
@@ -170,7 +223,90 @@ class BackgroundStreamManager(
                 model = record.modelId,
                 modelDisplayName = record.modelDisplayName,
                 scope = expected,
+                kind = record.kind,
+                continuePrefix = record.continuePrefix,
+                onCursor = { cursor ->
+                    if (cursor > task.confirmedCursor) task.confirmedCursor = cursor
+                },
+                onRunEnded = { status, _ ->
+                    task.runEndStatus = status
+                    if (status == "completed") task.stopRequested = false
+                },
+                onSettledByOtherClient = {
+                    task.settledByOtherClient = true
+                },
+                wasExplicitStop = { task.stopRequested },
             )
+        }
+    }
+
+    private fun startLeaseRenewer(task: Task) {
+        if (!task.official || task.privacyMode) return
+        synchronized(gate) {
+            if (task.leaseJob != null || tasks[task.record.sessionId] !== task) return
+            task.leaseJob = scope.launch {
+                while (isActive && synchronized(gate) { tasks[task.record.sessionId] === task }) {
+                    delay(StreamRunPolicy.LEASE_RENEW_MS)
+                    if (!task.dispatched) continue
+                    try {
+                        chatRepository.claimStreamRun(task.record.streamSessionId, release = false, scope = task.identity)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (e: Exception) {
+                        Logger.w("BackgroundStream", "续租失败 run=${task.record.streamSessionId}", e)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startStopRetryLoop(task: Task, stopCursor: Long) {
+        if (!task.official) return
+        val sessionId = task.record.sessionId
+        val runId = task.record.streamSessionId
+        synchronized(gate) {
+            if (task.stopRetryJob != null || tasks[sessionId] !== task) return
+            task.stopRetryJob = scope.launch {
+                var attempt = 0
+                while (isActive && synchronized(gate) { tasks[sessionId] === task && task.stopRequested }) {
+                    val resp = try {
+                        chatRepository.stopRun(sessionId, runId, stopCursor, task.identity)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (e: Exception) {
+                        Logger.w("BackgroundStream", "停止重试失败 run=$runId attempt=$attempt", e)
+                        null
+                    }
+                    if (resp != null) {
+                        if (resp.status == "completed") {
+                            synchronized(gate) {
+                                task.stopRequested = false
+                                states[sessionId]?.update { st ->
+                                    st.copy(inFlight = st.inFlight?.let { m ->
+                                        if (m.metadata["pending"]?.startsWith("停止待确认") == true) {
+                                            m.copy(metadata = m.metadata - setOf("pending", "pendingRecovery"))
+                                        } else m
+                                    })
+                                }
+                            }
+                            return@launch
+                        }
+                        if (resp.accepted) {
+                            synchronized(gate) {
+                                states[sessionId]?.update { st ->
+                                    st.copy(inFlight = st.inFlight?.let { m ->
+                                        if (m.metadata["pending"]?.startsWith("停止待确认") == true) {
+                                            m.copy(metadata = m.metadata - setOf("pending", "pendingRecovery"))
+                                        } else m
+                                    })
+                                }
+                            }
+                            return@launch
+                        }
+                    }
+                    delay(StreamRunPolicy.exponentialBackoffMs(attempt++))
+                }
+            }
         }
     }
 
@@ -179,10 +315,14 @@ class BackgroundStreamManager(
         expected: HistoryIdentity,
         throttleMs: Long,
         generateTitle: Boolean,
-        openStream: suspend () -> Flow<ChatMessage>,
+        privacyMode: Boolean = false,
+        initiallyDispatched: Boolean = false,
+        openStream: suspend (Task) -> Flow<ChatMessage>,
     ): Boolean {
         val id = record.sessionId
-        val task = Task(record, expected, generateTitle)
+        val task = Task(record, expected, generateTitle, privacyMode = privacyMode).apply {
+            dispatched = initiallyDispatched
+        }
         synchronized(gate) {
             if (id in tasks || task.official &&
                 (!expected.canReadOfficial || expected != chatRepository.identity.value || signingOut == expected)
@@ -193,7 +333,7 @@ class BackgroundStreamManager(
                     var receivedFrame = false
                     val worker = launch(start = CoroutineStart.LAZY) {
                         try {
-                            openStream().chunkedTimeWindow(
+                            openStream(task).chunkedTimeWindow(
                                 windowMillis = { StreamRenderPacing.windowMillis(throttleMs) },
                                 emitImmediately = {
                                     StreamRenderPacing.windowMillis(throttleMs) <= DIRECT_RENDER_WINDOW_MS ||
@@ -203,9 +343,16 @@ class BackgroundStreamManager(
                                 val message = batch.lastOrNull() ?: return@collect
                                 receivedFrame = true
                                 synchronized(gate) {
-                                    if (tasks[id] === task && !task.stopRequested &&
+                                    if (tasks[id] === task &&
                                         (!task.official || expected == chatRepository.identity.value)
-                                    ) state.update { it.copy(inFlight = message) }
+                                    ) {
+                                        val displayMsg = if (task.official && task.stopRequested && task.runEndStatus == null) {
+                                            message.copy(metadata = message.metadata + ("pending" to "停止待确认 · 等待网络恢复"))
+                                        } else {
+                                            message
+                                        }
+                                        state.update { it.copy(inFlight = displayMsg) }
+                                    }
                                 }
                             }
                         } catch (error: CancellationException) {
@@ -223,21 +370,13 @@ class BackgroundStreamManager(
                     }
                     synchronized(gate) {
                         task.worker = worker
-                        if (task.stopRequested) worker.cancel() else worker.start()
+                        if (task.stopRequested && !task.dispatched) worker.cancel() else worker.start()
                     }
                     try {
                         worker.join()
                     } finally {
                         withContext(NonCancellable) {
                             if (task.official && expected == chatRepository.identity.value) {
-                                val stopped = synchronized(gate) { task.stopRequested }
-                                if (stopped) {
-                                    try {
-                                        withTimeoutOrNull(5_000) { chatRepository.stop(id, record.streamSessionId, expected) }
-                                    } catch (error: Exception) {
-                                        Logger.w("BackgroundStream", "停止服务端任务失败", error)
-                                    }
-                                }
                                 if (!receivedFrame && state.value.error == null) {
                                     try {
                                         chatRepository.removeStreamTask(id, record.streamSessionId, expected)
@@ -261,10 +400,58 @@ class BackgroundStreamManager(
     }
 
     fun stop(sessionId: String) {
-        synchronized(gate) {
+        val officialToStop: Pair<Task, Long>? = synchronized(gate) {
             val task = tasks[sessionId] ?: return
+            if (!task.official) {
+                task.stopRequested = true
+                task.worker?.cancel()
+                return
+            }
+            if (!task.dispatched) {
+                // Still in Auto routing before chat POST: cancel locally without server stop.
+                task.stopRequested = true
+                task.worker?.cancel()
+                return
+            }
+            if (task.stopRequested) return
             task.stopRequested = true
-            task.worker?.cancel()
+            val cursor = task.stopCursor ?: task.confirmedCursor
+            task.stopCursor = cursor
+            states[sessionId]?.update { st ->
+                st.copy(inFlight = st.inFlight?.let { m ->
+                    m.copy(metadata = m.metadata + ("pending" to "停止待确认 · 等待网络恢复"))
+                })
+            }
+            task to cursor
+        }
+        if (officialToStop != null) {
+            val (task, cursor) = officialToStop
+            scope.launch {
+                runCatching {
+                    chatRepository.markStreamTaskStopRequested(sessionId, task.record.streamSessionId, cursor)
+                }
+            }
+            startStopRetryLoop(task, cursor)
+        }
+    }
+
+    suspend fun stopAndDiscardSession(sessionId: String, expected: HistoryIdentity) {
+        val activeTask = synchronized(gate) {
+            tasks[sessionId]?.also {
+                it.settledByOtherClient = true
+                it.stopRequested = true
+                it.stopRetryJob?.cancel()
+                it.leaseJob?.cancel()
+                it.worker?.cancel()
+                it.owner.cancel()
+            }
+        }
+        val storedTask = runCatching { chatRepository.getStreamTaskForSession(sessionId) }.getOrNull()
+        val runId = activeTask?.record?.streamSessionId ?: storedTask?.streamSessionId
+        val cursor = activeTask?.stopCursor ?: activeTask?.confirmedCursor ?: storedTask?.stopCursor ?: storedTask?.confirmedCursor
+        runCatching { chatRepository.deleteStreamTasksForSession(sessionId) }
+        if (runId != null) {
+            runCatching { chatRepository.stopRun(sessionId, runId, cursor, expected) }
         }
     }
 
@@ -295,11 +482,14 @@ class BackgroundStreamManager(
     private fun finishTask(task: Task, cause: Throwable?) {
         val record = task.record
         val id = record.sessionId
+        task.stopRetryJob?.cancel()
+        task.leaseJob?.cancel()
         val completed = synchronized(gate) {
             if (tasks[id] !== task) return
             val state = stateFor(id)
             val current = !task.official || task.identity == chatRepository.identity.value
-            val stopped = task.stopRequested || cause is CancellationException
+            val stopped = task.runEndStatus == "stopped" ||
+                (task.runEndStatus != "completed" && (task.stopRequested || cause is CancellationException))
             state.update {
                 if (!current) BackgroundStreamState()
                 else it.copy(
@@ -315,10 +505,12 @@ class BackgroundStreamManager(
             _activeCount.value = tasks.size
             settledAt[id] = System.nanoTime()
             pruneIdleStatesLocked(excludeSessionId = id)
-            current && !stopped && cause == null && state.value.inFlight?.status == MessageStatus.COMPLETE
+            current && !stopped && !task.settledByOtherClient && cause == null && state.value.inFlight?.status == MessageStatus.COMPLETE
         }
         val official = task.identity.takeIf { task.official }
-        if (official != null && official == chatRepository.identity.value) onOfficialSettled(id)
+        if (official != null && official == chatRepository.identity.value) {
+            onOfficialSettledRun(id, record.streamSessionId, task.privacyMode, task.dispatched, task.settledByOtherClient, official)
+        }
         if (!completed) return
         _completions.tryEmit(Completion(id, record.conversationId, record.modelDisplayName, official))
         if (task.generateTitle) scope.launch { runCatching { titleGenerator(id, task.identity) } }

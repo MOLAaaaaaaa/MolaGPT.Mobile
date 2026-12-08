@@ -121,6 +121,8 @@ internal fun ConversationEntity.toDomain(): Conversation = Conversation(
     byokMemoryWatermarkAt = byokMemoryWatermarkAt,
     needsCloudBody = needsCloudBody,
     bodyVersion = bodyVersion,
+    remoteVersion = remoteVersion,
+    remoteContentRev = remoteContentRev,
 )
 
 internal fun Conversation.toEntity(): ConversationEntity = ConversationEntity(
