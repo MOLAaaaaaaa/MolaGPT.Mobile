@@ -164,6 +164,7 @@ class AppContainer(
         dao = database.byokProviderDao(),
         credentialStore = credentialStore,
         dispatchers = dispatchers,
+        scope = applicationScope,
     )
 
     /** BYOK 首次 Room 快照到达后才允许创建聊天 VM，避免把“尚未加载”误判为“没有 BYOK”。 */

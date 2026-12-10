@@ -23,6 +23,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 
@@ -209,15 +210,27 @@ internal fun SettingsRowIcon(imageVector: ImageVector) {
     }
 }
 
-/** 进入子页面的箭头。 */
+/** 进入子页面的箭头。列表场景可传入外层复用的 [painter]，避免每项各自创建矢量位图缓存。 */
 @Composable
-internal fun ForwardChevron(modifier: Modifier = Modifier) {
-    Icon(
-        Icons.AutoMirrored.Filled.KeyboardArrowRight,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = modifier.size(20.dp),
-    )
+internal fun ForwardChevron(
+    modifier: Modifier = Modifier,
+    painter: Painter? = null,
+) {
+    if (painter != null) {
+        Icon(
+            painter = painter,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = modifier.size(20.dp),
+        )
+    } else {
+        Icon(
+            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = modifier.size(20.dp),
+        )
+    }
 }
 
 /**

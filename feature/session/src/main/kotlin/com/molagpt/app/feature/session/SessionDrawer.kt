@@ -3,7 +3,6 @@ package com.molagpt.app.feature.session
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -12,21 +11,18 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -37,15 +33,11 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.AddComment
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
@@ -70,11 +62,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -82,9 +70,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.LoadState
@@ -97,8 +83,8 @@ import com.molagpt.app.core.model.ConversationFilter
 import com.molagpt.app.core.model.ProviderKind
 import com.molagpt.app.core.model.isImageTask
 import com.molagpt.app.core.render.ImeDismissBackHandler
-import com.molagpt.app.core.render.MolaMotion
-import kotlin.math.absoluteValue
+import com.molagpt.app.core.render.MolaSearchField
+import com.molagpt.app.core.render.SegmentedTabs
 import kotlinx.coroutines.launch
 
 @Composable
@@ -494,142 +480,27 @@ private fun ConversationSearchField(
     query: String,
     onQueryChange: (String) -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(12.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 4.dp, bottom = 4.dp)
-            .height(40.dp)
-            .clip(shape)
-            .background(colors.surfaceContainer)
-            .then(if (focused) Modifier.border(1.dp, colors.primary, shape) else Modifier)
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = Icons.Filled.Search,
-            contentDescription = null,
-            tint = colors.onSurfaceVariant,
-            modifier = Modifier.size(18.dp),
-        )
-        Spacer(Modifier.width(8.dp))
-        BasicTextField(
-            value = query,
-            onValueChange = onQueryChange,
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
-            cursorBrush = SolidColor(colors.primary),
-            modifier = Modifier
-                .weight(1f)
-                .onFocusChanged { focused = it.isFocused }
-                .semantics { contentDescription = "搜索对话" },
-            decorationBox = { innerTextField ->
-                Box(contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) {
-                        Text(
-                            text = "搜索对话",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colors.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    innerTextField()
-                }
-            },
-        )
-        if (query.isNotEmpty()) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = { onQueryChange("") }),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Close,
-                    contentDescription = "清除搜索",
-                    tint = colors.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-        }
-    }
+    MolaSearchField(
+        query = query,
+        onQueryChange = onQueryChange,
+        placeholder = "搜索对话",
+        modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
+    )
 }
 
-/**
- * 来源筛选：等宽分段，一行放下全部选项，不横向滚动。
- *
- * 选中态是同一块滑块在分段间移动，而不是每段各自淡入淡出——后者在切换途中会同时亮两段。
- * 分段本身不带按压水波纹，滑块就是唯一的反馈；文字颜色随滑块走，字重不变，避免切换时宽度跳动。
- */
+/** 来源筛选：等宽分段，复用 [SegmentedTabs] 与模型选择器保持一致。 */
 @Composable
 private fun ConversationFilterRow(
     selected: ConversationFilter,
     onSelect: (ConversationFilter) -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
     val filters = ConversationFilter.entries
-    val selectedIndex = filters.indexOf(selected)
-    val thumbShape = RoundedCornerShape(8.dp)
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 4.dp, bottom = 6.dp)
-            .height(34.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(colors.surfaceContainer)
-            .padding(3.dp),
-    ) {
-        val segmentWidth = maxWidth / filters.size
-        val thumbOffset by animateDpAsState(
-            targetValue = segmentWidth * selectedIndex,
-            animationSpec = MolaMotion.spatialSettle(),
-            label = "filter-thumb",
-        )
-        Box(
-            modifier = Modifier
-                .offset { IntOffset(thumbOffset.roundToPx(), 0) }
-                .width(segmentWidth)
-                .fillMaxHeight()
-                .shadow(1.dp, thumbShape)
-                .background(colors.surfaceBright, thumbShape),
-        )
-        Row(modifier = Modifier.fillMaxSize()) {
-            filters.forEachIndexed { index, filter ->
-                val active = index == selectedIndex
-                // 文字颜色跟随滑块位置渐变：滑块盖住哪一段，哪一段才变成主色。
-                val coverage = 1f - ((thumbOffset - segmentWidth * index) / segmentWidth).absoluteValue.coerceAtMost(1f)
-                val textColor = lerp(colors.onSurfaceVariant, colors.primary, coverage)
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .selectable(
-                            selected = active,
-                            interactionSource = null,
-                            indication = null,
-                            role = Role.Tab,
-                            onClick = { onSelect(filter) },
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = filter.label,
-                        // 中英混排时按行框居中，而不是按各自字体的基线落位。
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.Both),
-                        ),
-                        color = textColor,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-    }
+    SegmentedTabs(
+        labels = remember { filters.map { it.label } },
+        selectedIndex = filters.indexOf(selected),
+        onSelect = { onSelect(filters[it]) },
+        modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
+    )
 }
 
 /** 会话行左侧的来源图标；所有行都占这一列，标题才能对齐。 */

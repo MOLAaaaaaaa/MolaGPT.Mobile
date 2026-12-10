@@ -40,8 +40,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.molagpt.app.LocalAppContainer
@@ -56,6 +54,7 @@ import com.molagpt.app.core.network.RemoteDesktopChannel
 import com.molagpt.app.core.model.Ids
 import com.molagpt.app.core.model.ProviderKind
 import com.molagpt.app.core.render.MolaMotion
+import com.molagpt.app.core.render.rememberPageTransitions
 import com.molagpt.app.core.storage.AppSettings
 import com.molagpt.app.core.storage.HistoryIdentity
 import com.molagpt.app.core.storage.SessionRepository
@@ -151,7 +150,8 @@ fun MolaNavHost(
 ) {
     val container = LocalAppContainer.current
     val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
-    val navController = rememberNavController()
+    val pageNavigator = remember { PageNavigator() }
+    val navController = rememberNavController(pageNavigator)
     val navScope = androidx.compose.runtime.rememberCoroutineScope()
     val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     val openSupport = {
@@ -240,19 +240,17 @@ fun MolaNavHost(
     // 游客可直接进入聊天；登录入口由设置页提供。
     val start = Routes.CHAT
 
+    val pageTransitions = rememberPageTransitions()
+
     Box(modifier = modifier.fillMaxSize()) {
-    NavHost(
+    PageNavHost(
         navController = navController,
+        navigator = pageNavigator,
         startDestination = start,
+        pageTransitions = pageTransitions,
         modifier = Modifier.fillMaxSize(),
-        // 全局转场：二级页面从右侧推入，返回时当前页滑出，下层页面带轻微视差（统一声明见 MolaMotion）。
-        // 返回手势会驱动 popExitTransition 的进度；目标页面不应额外拦截 BackHandler。
-        enterTransition = { MolaMotion.PushEnter },
-        exitTransition = { MolaMotion.PushExit },
-        popEnterTransition = { MolaMotion.PopEnter },
-        popExitTransition = { MolaMotion.PopExit },
     ) {
-        composable(Routes.LOGIN) {
+        page(Routes.LOGIN) {
             val vm: AuthViewModel = viewModel(factory = ViewModelFactories.auth(container))
             val previousState = remember { navController.previousBackStackEntry?.savedStateHandle }
             LoginScreen(
@@ -281,7 +279,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.REAUTHENTICATE) {
+        page(Routes.REAUTHENTICATE) {
             val vm: AuthViewModel = viewModel(factory = ViewModelFactories.auth(container))
             LoginScreen(
                 viewModel = vm,
@@ -292,7 +290,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.AGENT_LOGIN) {
+        page(Routes.AGENT_LOGIN) {
             val vm: AuthViewModel = viewModel(factory = ViewModelFactories.auth(container))
             // A notification target must survive a successful login so the Agent
             // route can select it, but backing out as a guest explicitly abandons it.
@@ -324,13 +322,13 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.CHAT) {
+        page(Routes.CHAT) {
             val identity by container.credentialStore.historyIdentity.collectAsStateWithLifecycle()
             if (identity.resetPending) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     androidx.compose.material3.CircularProgressIndicator()
                 }
-                return@composable
+                return@page
             }
             key(identity) {
             ChatHost(
@@ -391,7 +389,7 @@ fun MolaNavHost(
             }
         }
 
-        composable(Routes.SETTINGS) {
+        page(Routes.SETTINGS) {
             val vm: SettingsViewModel = viewModel(factory = ViewModelFactories.settings(container))
             val account by container.authService.account.collectAsStateWithLifecycle()
             var desktopStatus by remember { mutableStateOf<String?>(null) }
@@ -481,7 +479,7 @@ fun MolaNavHost(
 
         // MolaGPT 账户页：账户域（账户信息/配额/云同步/个性化记忆/账户工具）整体收在此二级页，
         // 设置根页只留一行入口。复用 SettingsViewModel（与图像工作台/BYOK 各页同一惯例）。
-        composable(Routes.MOLA_ACCOUNT) { entry ->
+        page(Routes.MOLA_ACCOUNT) { entry ->
             val settingsEntry = remember(entry) { navController.getBackStackEntry(Routes.SETTINGS) }
             val vm: SettingsViewModel = viewModel(
                 viewModelStoreOwner = settingsEntry,
@@ -537,7 +535,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.IMAGE_WORKBENCH) {
+        page(Routes.IMAGE_WORKBENCH) {
             val vm: ImageWorkbenchViewModel = viewModel(factory = ViewModelFactories.imageWorkbench(container))
             ImageWorkbenchScreen(
                 viewModel = vm,
@@ -566,7 +564,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.IMAGE_GALLERY) {
+        page(Routes.IMAGE_GALLERY) {
             val vm: ImageGalleryViewModel = viewModel(factory = ViewModelFactories.imageGallery(container))
             ImageGalleryScreen(
                 viewModel = vm,
@@ -581,7 +579,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.IMAGE_BASE64) {
+        page(Routes.IMAGE_BASE64) {
             Base64ToolScreen(
                 onBack = {
                     if (navController.currentDestination?.route == Routes.IMAGE_BASE64) navController.popBackStack()
@@ -590,7 +588,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.SLIDES_LIBRARY) {
+        page(Routes.SLIDES_LIBRARY) {
             val identity by container.credentialStore.historyIdentity.collectAsStateWithLifecycle()
             val signedInAccount = identity.owner?.takeIf { identity.canReadOfficial }
             SlidesLibraryScreen(
@@ -635,7 +633,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.DESKTOPS) {
+        page(Routes.DESKTOPS) {
             run {
                 val vm: DesktopsViewModel = viewModel(factory = ViewModelFactories.desktops(container))
                 DesktopsScreen(
@@ -654,7 +652,7 @@ fun MolaNavHost(
             }
         }
 
-        composable(Routes.AGENT_CONTROL) {
+        page(Routes.AGENT_CONTROL) {
             val account by container.authService.account.collectAsStateWithLifecycle()
             if (!account.loggedIn) {
                 // Route-level guard covers future/direct entry paths in addition to
@@ -696,8 +694,14 @@ fun MolaNavHost(
         }
 
         listOf(Routes.BYOK_PROVIDERS, Routes.IMAGE_PROVIDERS).forEach { route ->
-            composable(route) {
-                val vm: SettingsViewModel = viewModel(factory = ViewModelFactories.settings(container))
+            page(route) { entry ->
+                val vmOwner = remember(entry) {
+                    runCatching { navController.getBackStackEntry(Routes.SETTINGS) }.getOrElse { entry }
+                }
+                val vm: SettingsViewModel = viewModel(
+                    viewModelStoreOwner = vmOwner,
+                    factory = ViewModelFactories.settings(container),
+                )
                 ByokProvidersScreen(
                     viewModel = vm,
                     purpose = if (route == Routes.IMAGE_PROVIDERS) ByokPurpose.IMAGE else null,
@@ -716,7 +720,7 @@ fun MolaNavHost(
             }
         }
 
-        composable(
+        page(
             route = "${Routes.BYOK_PROVIDER_DETAIL}/{id}?editModel={editModel}&imageOnly={imageOnly}",
             arguments = listOf(
                 navArgument("id") { type = NavType.StringType },
@@ -757,7 +761,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.BYOK_TOOLS) {
+        page(Routes.BYOK_TOOLS) {
             val vm: SettingsViewModel = viewModel(factory = ViewModelFactories.settings(container))
             ByokToolsScreen(
                 viewModel = vm,
@@ -785,7 +789,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(
+        page(
             route = "${Routes.MCP_SERVER_DETAIL}/{id}",
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
         ) { backStackEntry ->
@@ -804,7 +808,7 @@ fun MolaNavHost(
 
         // BYOK 本地记忆页。与 PERSONALIZATION 是两条独立链路：那边是账户 Tracks（服务端），
         // 这边只读写本机 Room，不依赖登录。
-        composable(Routes.BYOK_MEMORY) {
+        page(Routes.BYOK_MEMORY) {
             val vm: ByokMemoryViewModel = viewModel(factory = ViewModelFactories.byokMemory(container))
             ByokMemoryScreen(
                 viewModel = vm,
@@ -824,7 +828,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.SKILLS) {
+        page(Routes.SKILLS) {
             SkillsScreen(
                 repository = container.skillRepository,
                 settingsStore = container.settingsStore,
@@ -833,7 +837,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(
+        page(
             route = "${Routes.SKILL_DETAIL}/{id}",
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
         ) { entry ->
@@ -846,8 +850,14 @@ fun MolaNavHost(
         }
 
         // 回答后处理页：规则在流结束后施加、处理结果直接落库，与 BYOK 无关，对所有模型生效。
-        composable(Routes.POST_PROCESSING) {
-            val vm: SettingsViewModel = viewModel(factory = ViewModelFactories.settings(container))
+        page(Routes.POST_PROCESSING) { entry ->
+            val vmOwner = remember(entry) {
+                runCatching { navController.getBackStackEntry(Routes.SETTINGS) }.getOrElse { entry }
+            }
+            val vm: SettingsViewModel = viewModel(
+                viewModelStoreOwner = vmOwner,
+                factory = ViewModelFactories.settings(container),
+            )
             PostProcessingScreen(
                 viewModel = vm,
                 onBack = {
@@ -861,7 +871,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.LOREBOOKS) {
+        page(Routes.LOREBOOKS) {
             LorebookScreen(
                 repository = container.lorebookRepository,
                 onBack = {
@@ -875,7 +885,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.PERSONALIZATION) {
+        page(Routes.PERSONALIZATION) {
             val vm: PersonalizationViewModel = viewModel(factory = ViewModelFactories.personalization(container))
             PersonalizationScreen(
                 viewModel = vm,
@@ -890,7 +900,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.ABOUT) {
+        page(Routes.ABOUT) {
             AboutScreen(
                 versionName = com.molagpt.app.BuildConfig.VERSION_NAME,
                 buildTime = com.molagpt.app.BuildConfig.BUILD_TIME,
@@ -907,7 +917,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.SUPPORT) { backStackEntry ->
+        page(Routes.SUPPORT) { backStackEntry ->
             val account by container.authService.account.collectAsStateWithLifecycle()
             val status by container.accountStatusCache.status.collectAsStateWithLifecycle()
             var openingMembership by remember { mutableStateOf(false) }
@@ -994,7 +1004,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(Routes.PERSONA_MANAGEMENT) {
+        page(Routes.PERSONA_MANAGEMENT) {
             PersonaManagementScreen(
                 repository = container.personaRepository,
                 avatars = container.personaAvatars,
@@ -1018,7 +1028,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(
+        page(
             route = "${Routes.PERSONA_VIEW}/{id}",
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
         ) { backStackEntry ->
@@ -1038,7 +1048,7 @@ fun MolaNavHost(
             )
         }
 
-        composable(
+        page(
             route = "${Routes.PERSONA_EDIT}?personaId={personaId}&copyFromId={copyFromId}",
             arguments = listOf(
                 navArgument("personaId") { type = NavType.StringType; nullable = true; defaultValue = null },
@@ -1528,7 +1538,7 @@ private fun ChatHost(
                                 localSessionId = currentSessionId,
                                 settings = settings,
                                 desktopTargets = desktopTargets,
-                                desktopModels = desktopModels,
+                                desktopModels = { desktopModels },
                                 onVisible = { modelMenuOpen = it },
                                 onOpenDesktopModels = ::openDesktopModels,
                                 onPickOtherDesktop = { target, providerId, modelId ->
@@ -1623,7 +1633,7 @@ private fun ChatHost(
                     },
                     drawerOpen = drawerOpen,
                     desktopTargets = desktopTargets,
-                    desktopModels = desktopModels,
+                    desktopModels = { desktopModels },
                     onModelMenuVisible = { modelMenuOpen = it },
                     onOpenDesktopModels = ::openDesktopModels,
                     onPickDesktopModel = { target, providerId, modelId ->
@@ -1811,7 +1821,7 @@ private fun DesktopDraftModelMenu(
     localSessionId: String?,
     settings: AppSettings,
     desktopTargets: List<DesktopRunTarget>,
-    desktopModels: DesktopModelsState?,
+    desktopModels: () -> DesktopModelsState?,
     onVisible: (Boolean) -> Unit,
     onOpenDesktopModels: (machineId: String) -> Unit,
     onPickOtherDesktop: (target: DesktopRunTarget, providerId: String, modelId: String) -> Unit,

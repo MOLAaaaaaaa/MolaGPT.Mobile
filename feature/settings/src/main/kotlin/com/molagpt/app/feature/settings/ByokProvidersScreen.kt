@@ -1,27 +1,35 @@
 package com.molagpt.app.feature.settings
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
@@ -34,6 +42,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchColors
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import com.molagpt.app.core.render.MolaTopBar
@@ -49,6 +58,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,12 +87,22 @@ fun ByokProvidersScreen(
     purpose: ByokPurpose? = null,
 ) {
     val allProviders by viewModel.byokProviderList.collectAsStateWithLifecycle()
-    val providers = allProviders.filter { purpose == null || it.purpose == purpose }
+    val providers = remember(allProviders, purpose) {
+        allProviders.filter { purpose == null || it.purpose == purpose }
+    }
     val imageOnly = purpose == ByokPurpose.IMAGE
     val status by viewModel.byokStatus.collectAsStateWithLifecycle()
     val molaApiAvailable by viewModel.molaApiAvailable.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     var showPresetSheet by remember { mutableStateOf(false) }
+    val chevronPainter = rememberVectorPainter(Icons.AutoMirrored.Filled.KeyboardArrowRight)
+    val switchColors = SwitchDefaults.colors(
+        checkedThumbColor = Color.White,
+        uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        checkedTrackColor = MaterialTheme.colorScheme.primary,
+        uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
+        uncheckedBorderColor = MaterialTheme.colorScheme.outline,
+    )
 
     LaunchedEffect(status) {
         status?.let {
@@ -115,23 +137,37 @@ fun ByokProvidersScreen(
             }
         },
     ) { inner ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(inner)
-                .padding(horizontal = 14.dp)
-                .navigationBarsPadding(),
+        val layoutDirection = LocalLayoutDirection.current
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = inner.calculateStartPadding(layoutDirection) + 14.dp,
+                end = inner.calculateEndPadding(layoutDirection) + 14.dp,
+                top = inner.calculateTopPadding(),
+                bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 16.dp,
+            ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (!imageOnly) ByokPricingActions(viewModel, snackbar)
-            SectionTitle("已添加的服务")
+            if (!imageOnly) {
+                item(key = "pricing_actions", contentType = "pricing") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ByokPricingActions(viewModel, snackbar)
+                    }
+                }
+            }
+            item(key = "section_providers", contentType = "section") {
+                SectionTitle("已添加的服务")
+            }
             if (providers.isEmpty()) {
-                EmptyProvidersHint(imageOnly)
+                item(key = "empty_hint", contentType = "empty") {
+                    EmptyProvidersHint(imageOnly)
+                }
             } else {
-                providers.forEach { provider ->
+                items(providers, key = { it.id }, contentType = { "provider" }) { provider ->
                     ProviderCard(
                         provider = provider,
+                        chevronPainter = chevronPainter,
+                        switchColors = switchColors,
                         onClick = { onOpenDetail(provider.id) },
                         onToggle = { enabled ->
                             viewModel.setByokProviderEnabled(provider.id, enabled)
@@ -141,19 +177,23 @@ fun ByokProvidersScreen(
             }
 
             if (!imageOnly) {
-                SectionTitle("说明")
-                Surface(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
-                ) {
-                    Text(
-                        "支持任意 OpenAI 兼容接口（DeepSeek、Qwen、Moonshot、OneAPI 等）以及 Anthropic、" +
-                            "Google Gemini 原生格式。添加并启用后，可在对话界面的模型选择器中切换使用，密钥仅保存在本机。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
-                        modifier = Modifier.padding(14.dp),
-                    )
+                item(key = "section_info", contentType = "section") {
+                    SectionTitle("说明")
+                }
+                item(key = "info_card", contentType = "info") {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.10f),
+                    ) {
+                        Text(
+                            "支持任意 OpenAI 兼容接口（DeepSeek、Qwen、Moonshot、OneAPI 等）以及 Anthropic、" +
+                                "Google Gemini 原生格式。添加并启用后，可在对话界面的模型选择器中切换使用，密钥仅保存在本机。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.86f),
+                            modifier = Modifier.padding(14.dp),
+                        )
+                    }
                 }
             }
         }
@@ -267,65 +307,60 @@ fun ByokProvidersScreen(
 @Composable
 private fun ProviderCard(
     provider: ByokProvider,
+    chevronPainter: Painter,
+    switchColors: SwitchColors,
     onClick: () -> Unit,
     onToggle: (Boolean) -> Unit,
 ) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.30f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+    val summary = remember(provider.purpose, provider.type, provider.imageFormat, provider.models) {
+        providerSummary(provider)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(ProviderCardShape)
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.30f))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), ProviderCardShape)
+            .clickable(onClick = onClick)
+            .padding(start = 14.dp, top = 12.dp, end = 12.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(onClick = onClick)
-                .padding(start = 14.dp, top = 12.dp, end = 12.dp, bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ProviderAvatar(provider)
-            Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        provider.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .padding(start = 7.dp)
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (provider.enabled) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                            ),
-                    )
-                }
+        ProviderAvatar(provider)
+        Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "${provider.models.size} 个模型 · ${providerSummary(provider)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    provider.name,
+                    style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(top = 3.dp),
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Box(
+                    modifier = Modifier
+                        .padding(start = 7.dp)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (provider.enabled) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                        ),
                 )
             }
-            Switch(
-                checked = provider.enabled,
-                onCheckedChange = onToggle,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.White,
-                    uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    checkedTrackColor = MaterialTheme.colorScheme.primary,
-                    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
-                    uncheckedBorderColor = MaterialTheme.colorScheme.outline,
-                ),
+            Text(
+                "${provider.models.size} 个模型 · $summary",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 3.dp),
             )
-            ForwardChevron(modifier = Modifier.padding(start = 4.dp))
         }
+        Switch(
+            checked = provider.enabled,
+            onCheckedChange = onToggle,
+            colors = switchColors,
+        )
+        ForwardChevron(modifier = Modifier.padding(start = 4.dp), painter = chevronPainter)
     }
 }
 
@@ -392,8 +427,8 @@ private fun ProviderAvatar(provider: ByokProvider) {
     Box(
         modifier = Modifier
             .size(38.dp)
-            .clip(RoundedCornerShape(11.dp))
-            .background(if (icon == null) protocolColor(provider.type) else Color(0xFF1C2030)),
+            .clip(ProviderAvatarShape)
+            .background(if (icon == null) protocolColor(provider.type) else ProviderAvatarDarkBg),
         contentAlignment = Alignment.Center,
     ) {
         if (icon != null) {
@@ -403,7 +438,7 @@ private fun ProviderAvatar(provider: ByokProvider) {
                 model = icon,
                 contentDescription = null,
                 modifier = Modifier.size(25.dp),
-                colorFilter = if (monochrome) ColorFilter.tint(Color.White) else null,
+                colorFilter = if (monochrome) MonochromeIconFilter else null,
             )
         } else {
             Text(
@@ -465,3 +500,8 @@ internal fun protocolColor(type: ByokProviderType): Color = when (type) {
     ByokProviderType.ANTHROPIC -> Color(0xFFD4763B)
     ByokProviderType.GEMINI -> Color(0xFF4285F4)
 }
+
+private val ProviderCardShape = RoundedCornerShape(18.dp)
+private val ProviderAvatarShape = RoundedCornerShape(11.dp)
+private val ProviderAvatarDarkBg = Color(0xFF1C2030)
+private val MonochromeIconFilter = ColorFilter.tint(Color.White)

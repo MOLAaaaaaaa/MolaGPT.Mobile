@@ -58,12 +58,13 @@ import com.molagpt.app.core.model.RelayMachine
 import com.molagpt.app.core.model.displayWorkspace
 import com.molagpt.app.core.model.wasInterrupted
 import com.molagpt.app.core.render.ImeDismissBackHandler
-import com.molagpt.app.core.render.MolaMotion
+import com.molagpt.app.core.render.PageTransitions
+import com.molagpt.app.core.render.rememberPageTransitions
 
 /**
  * Agent 控制主屏：Hub（会话列表）⇄ 单会话两态。
  * 两态各自是一个完整 Scaffold，由 [AnimatedContent] 用**统一的二级页转场声明**
- * （[MolaMotion.PushEnter] 等）整页推入/滑出——含顶栏，和全局 NavHost 转场完全一致。
+ * （[PageTransitions]）整页推入/滑出——含顶栏，和全局 NavHost 转场完全一致。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -120,13 +121,14 @@ fun AgentControlScreen(
     // 未启用预测式返回的机型上必现）。调整本文件顺序时注意别把这两行对调。
     ImeDismissBackHandler()
 
+    val pageTransitions = rememberPageTransitions()
     AnimatedContent(
         targetState = inSession,
         transitionSpec = {
             // 复用全局二级页转场声明，与 NavHost push/pop 完全一致。
             // 目标层置顶进入；返回时旧层（会话）保持在上向右滑出，露出下面的 Hub。
-            val ct = if (targetState) MolaMotion.PushEnter togetherWith MolaMotion.PushExit
-            else MolaMotion.PopEnter togetherWith MolaMotion.PopExit
+            val ct = if (targetState) pageTransitions.openEnter togetherWith pageTransitions.openExit
+            else pageTransitions.closeEnter togetherWith pageTransitions.closeExit
             ct.apply { targetContentZIndex = if (targetState) 1f else 0f }
         },
         label = "agentHubSession",

@@ -18,6 +18,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -48,11 +49,8 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.DesktopWindows
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -89,7 +87,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.molagpt.app.core.model.AttachmentMime
 import com.molagpt.app.core.model.EnabledTools
@@ -107,10 +104,12 @@ import com.molagpt.app.feature.agentcontrol.agentPalette
 import com.molagpt.app.feature.chat.Composer
 import com.molagpt.app.feature.chat.ComposerDraft
 import com.molagpt.app.core.model.Persona
-import com.molagpt.app.feature.chat.ModelMenuHeader
+import com.molagpt.app.feature.chat.ModelPickerMessage
+import com.molagpt.app.feature.chat.ModelPickerPanel
 import com.molagpt.app.feature.chat.persona.PersonaPickerSheet
 import com.molagpt.app.feature.chat.persona.PersonaWelcome
-import com.molagpt.app.feature.chat.ModelMenuItem
+import com.molagpt.app.feature.chat.remoteModelItems
+import com.molagpt.app.feature.chat.remoteInitialIndex
 import com.molagpt.app.feature.chat.ReadOnlyMessageList
 import com.molagpt.app.feature.chat.LocalSubagentLinks
 import com.molagpt.app.feature.chat.SubagentLinks
@@ -295,25 +294,6 @@ fun RemoteConversationScreen(
                                     )
                                 }
                             }
-                        }
-                        if (homeModelMenu != null) {
-                            DropdownMenu(
-                                expanded = modelMenuOpen,
-                                onDismissRequest = { modelMenuOpen = false },
-                                properties = PopupProperties(focusable = false),
-                            ) {
-                                homeModelMenu { modelMenuOpen = false }
-                            }
-                        } else {
-                            RemoteModelMenu(
-                                expanded = modelMenuOpen,
-                                state = state,
-                                onDismiss = { modelMenuOpen = false },
-                                onSelect = { group, model ->
-                                    modelMenuOpen = false
-                                    vm.selectModel(group, model)
-                                },
-                            )
                         }
                     },
                     navigationIcon = {
@@ -502,6 +482,20 @@ fun RemoteConversationScreen(
                 )
             }
         }
+        ModelPickerPanel(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
+            if (homeModelMenu != null) {
+                homeModelMenu { modelMenuOpen = false }
+            } else {
+                RemoteModelMenu(
+                    state = state,
+                    onDismiss = { modelMenuOpen = false },
+                    onSelect = { group, model ->
+                        modelMenuOpen = false
+                        vm.selectModel(group, model)
+                    },
+                )
+            }
+        }
         if (shownAgentPage != null) {
             // 阻止详情空白区域的点击穿透到底下的输入区。
             Box(Modifier.fillMaxSize().clickable(
@@ -540,45 +534,36 @@ private fun pickerTypes(rules: RemoteAttachmentRules?): Array<String> {
     return types.distinct().toTypedArray()
 }
 
-/** 模型菜单：电脑上可切换到的模型，按服务商分组，样式与聊天页的模型菜单相同。 */
+/** 模型面板的内容：电脑上可切换到的模型，按服务商分组，样式与聊天页的模型面板相同。 */
 @Composable
 private fun RemoteModelMenu(
-    expanded: Boolean,
     state: RemoteConversationUiState,
     onDismiss: () -> Unit,
     onSelect: (com.molagpt.app.core.model.RemoteModelGroup, com.molagpt.app.core.model.RemoteModelChoice) -> Unit,
 ) {
     val settings = state.settings
-    DropdownMenu(
-        expanded = expanded,
-        onDismissRequest = onDismiss,
-        properties = PopupProperties(focusable = false),
+    val isSelected = { group: com.molagpt.app.core.model.RemoteModelGroup, model: com.molagpt.app.core.model.RemoteModelChoice ->
+        settings?.providerId == group.providerId && settings.modelId == model.id
+    }
+    val listState = rememberLazyListState(remoteInitialIndex(state.modelGroups, isSelected))
+    LazyColumn(
+        state = listState,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        contentPadding = PaddingValues(top = 6.dp, bottom = 10.dp),
     ) {
         if (state.modelGroups.isEmpty()) {
-            DropdownMenuItem(
-                text = { Text(if (state.loadingModels) "正在获取模型..." else "暂无可用模型") },
-                onClick = {},
-                enabled = false,
+            item { ModelPickerMessage(if (state.loadingModels) "正在获取模型..." else "暂无可用模型") }
+        } else {
+            remoteModelItems(
+                groups = state.modelGroups,
+                isSelected = isSelected,
+                // 电脑正在回答时不换模型，与电脑端一致。
+                enabled = state.live && !state.busy,
+                onPick = { group, model -> if (isSelected(group, model)) onDismiss() else onSelect(group, model) },
             )
-            return@DropdownMenu
-        }
-        state.modelGroups.forEachIndexed { index, group ->
-            if (index > 0) HorizontalDivider()
-            ModelMenuHeader(if (group.family == "work") "Work" else "BYOK · ${group.provider}")
-            group.models.forEach { model ->
-                val selected = settings?.providerId == group.providerId && settings.modelId == model.id
-                ModelMenuItem(
-                    label = model.label,
-                    selected = selected,
-                    // 电脑正在回答时不换模型，与电脑端一致。
-                    enabled = state.live && !state.busy,
-                    onClick = { if (selected) onDismiss() else onSelect(group, model) },
-                )
-            }
         }
     }
 }
-
 
 /**
  * 输入区上方的状态提示：连接中、离线、错误、配对失效。

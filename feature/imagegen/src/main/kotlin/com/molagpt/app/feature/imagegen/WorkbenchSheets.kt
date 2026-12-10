@@ -84,24 +84,20 @@ import com.molagpt.app.core.model.ProviderModel
 import com.molagpt.app.core.network.isGptImageModel
 import com.molagpt.app.core.network.looksLikeByokImageReasoningModel
 import com.molagpt.app.core.render.ImeDismissBackHandler
+import com.molagpt.app.core.render.InlineBadge
 import com.molagpt.app.core.render.ToolChip
 import com.molagpt.app.core.storage.ImageParams
 import kotlin.math.roundToInt
 
-/** 模型能力小标：能不能接着改图。 */
+/** 模型能力小标：能不能接着改图。复用 [InlineBadge]。 */
 @Composable
 internal fun CapabilityBadge(editable: Boolean, modifier: Modifier = Modifier) {
     val color = if (editable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-    Text(
+    InlineBadge(
         text = if (editable) "可编辑" else "仅生成",
-        style = MaterialTheme.typography.labelSmall,
-        fontWeight = FontWeight.Bold,
         color = color,
-        maxLines = 1,
-        modifier = modifier
-            .clip(RoundedCornerShape(4.dp))
-            .background(color.copy(alpha = 0.14f))
-            .padding(horizontal = 4.dp, vertical = 1.dp),
+        fontWeight = FontWeight.Bold,
+        modifier = modifier,
     )
 }
 

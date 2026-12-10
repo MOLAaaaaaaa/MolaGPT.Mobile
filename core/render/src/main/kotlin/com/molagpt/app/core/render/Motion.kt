@@ -1,8 +1,11 @@
 package com.molagpt.app.core.render
 
+import android.graphics.Path
+import android.view.animation.PathInterpolator
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -14,6 +17,8 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
@@ -38,7 +43,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -93,15 +100,40 @@ object MolaMotion {
     /** 带回弹的 spring（开关圆点、对勾弹入等）。 */
     fun <T> springy() = spring<T>(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow)
 
-    // ---- 统一二级页转场（NavHost 的 push/pop 与页内 Hub⇄会话共用同一套，手感一致）----
-    /** 二级页推入：从右侧滑入。 */
-    val PushEnter: EnterTransition = slideInHorizontally(standardDecelerate()) { it }
-    /** 推入时下层页轻微左移视差。 */
-    val PushExit: ExitTransition = slideOutHorizontally(standardDecelerate()) { -it / 4 }
-    /** 返回：下层页从左侧轻微视差归位。 */
-    val PopEnter: EnterTransition = slideInHorizontally(standardDecelerate()) { -it / 4 }
-    /** 返回：当前页向右滑出。 */
-    val PopExit: ExitTransition = slideOutHorizontally(standardDecelerate()) { it }
+    /** 系统 `fast_out_extra_slow_in`（M3 Emphasized 的完整路径），Activity 转场和返回收尾都用它。 */
+    val FastOutExtraSlowIn: Easing = PathInterpolator(
+        Path().apply {
+            moveTo(0f, 0f)
+            cubicTo(0.05f, 0f, 0.133333f, 0.06f, 0.166666f, 0.4f)
+            cubicTo(0.208333f, 0.82f, 0.25f, 1f, 1f, 1f)
+        },
+    ).let { interpolator -> Easing { interpolator.getInterpolation(it) } }
+
+    /** 系统返回手势进度曲线（`BackGestureInterpolator`）。 */
+    val BackGesture = CubicBezierEasing(0.1f, 0.1f, 0f, 1f)
+}
+
+/**
+ * 二级页转场，取自系统 Activity 转场（`activity_open_*` / `activity_close_*`）：
+ * 新页从右侧 96dp 处滑入并快速淡入，旧页同时左移 96dp；返回时反过来，当前页右移并快速淡出。
+ * NavHost 与页内 Hub⇄会话共用这一套。
+ */
+@Immutable
+class PageTransitions(shiftPx: Int) {
+    private val slide = tween<IntOffset>(450, easing = MolaMotion.FastOutExtraSlowIn)
+
+    val openEnter: EnterTransition =
+        slideInHorizontally(slide) { shiftPx } + fadeIn(tween(83, delayMillis = 50, easing = LinearEasing))
+    val openExit: ExitTransition = slideOutHorizontally(slide) { -shiftPx }
+    val closeEnter: EnterTransition = slideInHorizontally(slide) { -shiftPx }
+    val closeExit: ExitTransition =
+        slideOutHorizontally(slide) { shiftPx } + fadeOut(tween(83, delayMillis = 35, easing = LinearEasing))
+}
+
+@Composable
+fun rememberPageTransitions(): PageTransitions {
+    val shiftPx = with(LocalDensity.current) { 96.dp.roundToPx() }
+    return remember(shiftPx) { PageTransitions(shiftPx) }
 }
 
 /**

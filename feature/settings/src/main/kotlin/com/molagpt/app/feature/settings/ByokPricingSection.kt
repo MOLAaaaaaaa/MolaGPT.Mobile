@@ -50,8 +50,9 @@ internal fun ByokPricingActions(viewModel: SettingsViewModel, snackbar: Snackbar
         }
         TextButton(onClick = { viewModel.fetchAllModelPrices(force = true) }, enabled = !state.busy) { Text("强制刷新") }
     }
-    state.cachedAt?.let {
-        Text("价目更新：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(it))}", style = MaterialTheme.typography.bodySmall)
+    state.cachedAt?.let { cachedAt ->
+        val label = remember(cachedAt) { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(cachedAt)) }
+        Text("价目更新：$label", style = MaterialTheme.typography.bodySmall)
     }
     state.result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     if (state.reviews.isNotEmpty()) {

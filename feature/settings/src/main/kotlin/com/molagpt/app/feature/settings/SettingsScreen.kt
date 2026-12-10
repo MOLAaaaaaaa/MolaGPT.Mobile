@@ -88,7 +88,6 @@ fun SettingsScreen(
 ) {
     val s by viewModel.settings.collectAsStateWithLifecycle()
     val byokProviders by viewModel.byokProviderList.collectAsStateWithLifecycle()
-    val byokStatus by viewModel.byokStatus.collectAsStateWithLifecycle()
 
     MolaScaffold(
         modifier = modifier.fillMaxSize(),

@@ -7,11 +7,19 @@ import com.molagpt.app.core.model.ByokProviderPresets
 import com.molagpt.app.core.model.ProviderKind
 import com.molagpt.app.core.model.ProviderModel
 import com.molagpt.app.core.storage.dao.ByokProviderDao
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import com.molagpt.app.core.storage.entity.ByokProviderEntity
@@ -20,6 +28,7 @@ class ByokProviderRepository(
     private val dao: ByokProviderDao,
     private val credentialStore: CredentialStore,
     private val dispatchers: DispatcherProvider,
+    scope: CoroutineScope = CoroutineScope(SupervisorJob() + dispatchers.io),
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -28,11 +37,28 @@ class ByokProviderRepository(
     }
 
     private val gate = Mutex()
+    private val _snapshot = MutableStateFlow<List<ByokProvider>?>(null)
 
-    val providers: Flow<List<ByokProvider>> = dao.observeAll().map { list() }
+    /** 最近一次解码完成的内存快照；首次加载完成前为 null。 */
+    val currentProviders: List<ByokProvider>? get() = _snapshot.value
+
+    /** 进程内共享的 BYOK 提供商流：单次 Room 订阅与解码供多页面复用，避免切换页面重复查库与解密。 */
+    val providers: Flow<List<ByokProvider>> = dao.observeAll()
+        .conflate()
+        .map { list() }
+        .onEach { _snapshot.value = it }
+        .catch { error ->
+            Logger.w("ByokProviders", "读取 BYOK 服务列表失败: ${error.message}", error)
+            val fallback = _snapshot.value ?: emptyList()
+            _snapshot.value = fallback
+            emit(fallback)
+        }
+        .shareIn(scope, SharingStarted.Lazily, replay = 1)
 
     suspend fun list(): List<ByokProvider> = withContext(dispatchers.io) {
-        gate.withLock { dao.list().map(::decode) }
+        gate.withLock {
+            dao.list().map(::decode).also { _snapshot.value = it }
+        }
     }
 
     suspend fun get(id: String): ByokProvider? = withContext(dispatchers.io) {

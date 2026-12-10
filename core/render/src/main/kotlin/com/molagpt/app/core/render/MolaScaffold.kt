@@ -65,8 +65,8 @@ private val OverlapDistance = 24.dp
 /** 顶栏玻璃下沿的渐隐长度：模糊和底色在这段里逐渐消失，没有硬边。 */
 private val TopEdgeFade = 32.dp
 
-/** 与 M3 TopAppBar 的默认高度一致。 */
-private val BarHeight = 64.dp
+/** 顶栏高度（不含状态栏），与 M3 TopAppBar 的默认高度一致。挂在顶栏下沿的浮层按它定位。 */
+val MolaTopBarHeight = 64.dp
 
 private const val EdgeTintAlpha = 0.66f
 private const val GlassTintAlpha = 0.80f
@@ -190,7 +190,7 @@ fun MolaTopEdge(
 ) {
     val haze = LocalMolaHaze.current ?: return
     val density = LocalDensity.current
-    val solidPx = with(density) { WindowInsets.statusBars.getTop(this) + BarHeight.toPx() }
+    val solidPx = with(density) { WindowInsets.statusBars.getTop(this) + MolaTopBarHeight.toPx() }
     val fadePx = with(density) { TopEdgeFade.toPx() }
     val style = remember(color, solidPx, fadePx) {
         val total = solidPx + fadePx

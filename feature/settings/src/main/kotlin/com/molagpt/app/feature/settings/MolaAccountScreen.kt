@@ -51,7 +51,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,6 +58,7 @@ import com.molagpt.app.core.model.AccountStatus
 import com.molagpt.app.core.model.CreditsInfo
 import com.molagpt.app.core.model.QuotaItem
 import com.molagpt.app.core.model.WebSearchUsage
+import com.molagpt.app.core.render.CreditSymbol
 import com.molagpt.app.core.render.shimmer
 import kotlinx.coroutines.delay
 
@@ -505,31 +505,6 @@ private fun WebSearchRow(search: WebSearchUsage, credits: CreditsInfo) {
             )
         }
     }
-}
-
-/** 档位符号：`""`=限免，`"$"`..`"$$$$"`，null=未定价（不画）。分级由服务端决定。 */
-@Composable
-private fun CreditSymbol(symbol: String?) {
-    if (symbol == null) return
-    if (symbol.isEmpty()) {
-        Text(
-            // 「限免」而非「免费」：免费额度池只在池子没烧完时把倍率压到 0。
-            text = "限免",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.tertiary,
-        )
-        return
-    }
-    Text(
-        text = symbol,
-        style = MaterialTheme.typography.labelMedium,
-        fontFamily = FontFamily.Monospace,
-        color = when (symbol.length) {
-            1 -> MaterialTheme.colorScheme.tertiary
-            2 -> MaterialTheme.colorScheme.onSurfaceVariant
-            else -> MaterialTheme.colorScheme.error
-        },
-    )
 }
 
 @Composable

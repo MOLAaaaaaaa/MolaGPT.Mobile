@@ -9,11 +9,14 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
+import androidx.activity.BackEventCompat
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -33,24 +36,34 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
+import com.molagpt.app.core.render.CrossActivityBack
+import com.molagpt.app.core.render.MolaMotion
+import com.molagpt.app.core.render.applyBackFrame
 import com.molagpt.app.core.render.decodeImageModel
+import com.molagpt.app.core.render.displayCornerRadius
 import coil3.ImageLoader
 import coil3.asDrawable
 import coil3.imageLoader
@@ -59,6 +72,7 @@ import coil3.request.crossfade
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.cancellation.CancellationException
 import me.saket.telephoto.zoomable.ZoomableState
 import me.saket.telephoto.zoomable.coil3.ZoomableAsyncImage
 import me.saket.telephoto.zoomable.rememberZoomableImageState
@@ -96,6 +110,7 @@ interface ImagePreviewUrlHolder {
  * - ZoomableAsyncImage 双指/双击缩放；
  * - [gallery] 多于一张时左右滑动切换，顶部显示序号；
  * - 单指下滑关闭：未放大时下拉拖动，超过 15% 阈值则非线性动画收起到原位；未达阈值弹回；
+ * - 返回手势：和二级页一样缩成卡片跟手（[CrossActivityBack]），松手后右移淡出再关闭；
  * - 顶栏「返回」+「保存到相册」，可再挂一个 [extraAction]（如画廊里的「查看任务」）。
  *
  * 共享元素只挂在打开时的那一张上：划到别的图再关，就只淡出，不去找另一张缩略图的位置。
@@ -127,9 +142,75 @@ fun SharedTransitionScope.ImagePreviewOverlay(
     val dismissProgress = remember { Animatable(0f) }
     var isDismissing by remember { mutableStateOf(false) }
 
+    // ── 返回手势 ──
+    // backProgress 是缓动后的手势进度；backSettle 是松手后的收尾进度，0 表示还没松手。
+    val backProgress = remember { Animatable(0f) }
+    val backSettle = remember { Animatable(0f) }
+    var backFromRight by remember { mutableStateOf(false) }
+    var backDy by remember { mutableFloatStateOf(0f) }
+    var backCommitted by remember { mutableStateOf(false) }
+    val backMetrics = CrossActivityBack.Metrics(LocalDensity.current)
+    val view = LocalView.current
+    val scrimMax = CrossActivityBack.scrim(dark = MaterialTheme.colorScheme.background.luminance() < 0.5f)
+
+    PredictiveBackHandler { events ->
+        if (isDismissing) {
+            events.collect {}
+            return@PredictiveBackHandler
+        }
+        var startY: Float? = null
+        try {
+            events.collect { event ->
+                val y0 = startY ?: event.touchY.also { startY = it }
+                backFromRight = event.swipeEdge == BackEventCompat.EDGE_RIGHT
+                backDy = event.touchY - y0
+                backProgress.snapTo(MolaMotion.BackGesture.transform(event.progress))
+            }
+        } catch (e: CancellationException) {
+            scope.launch { backProgress.animateTo(0f, MolaMotion.spatialSettle()) }
+            throw e
+        }
+        isDismissing = true
+        backCommitted = true
+        // 收尾放在独立协程里：再来一次返回会取消这个处理协程，关闭不能跟着被取消。
+        scope.launch {
+            backSettle.animateTo(1f, tween(OverlayBackSettleMillis, easing = LinearEasing))
+            onDismiss()
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
+            .drawWithContent {
+                val scrim = when {
+                    backSettle.value > 0f -> scrimMax * (1f - backSettle.value)
+                    backProgress.value > 0f -> scrimMax
+                    else -> 0f
+                }
+                if (scrim > 0f) drawRect(Color.Black.copy(alpha = scrim))
+                drawContent()
+            }
+            .graphicsLayer {
+                val p = backProgress.value
+                val settle = backSettle.value
+                if (p == 0f && settle == 0f) {
+                    applyBackFrame(null, 0f)
+                } else {
+                    val frame = CrossActivityBack.closing(p, backFromRight, backDy, size.width, size.height, backMetrics)
+                    // 收尾按系统的时间尺度算：卡片在 90ms 内淡出，遮罩随整段收尾褪去。
+                    val elapsed = settle * OverlayBackSettleMillis
+                    applyBackFrame(
+                        if (settle > 0f) {
+                            CrossActivityBack.closingSettle(frame, elapsed / CrossActivityBack.SettleMillis, backMetrics)
+                        } else {
+                            frame
+                        },
+                        view.displayCornerRadius(),
+                        alpha = (1f - elapsed / CrossActivityBack.ClosingFadeMillis).coerceIn(0f, 1f),
+                    )
+                }
+            }
             .background(Color.Black)
             .graphicsLayer {
                 val p = dismissProgress.value
@@ -197,7 +278,8 @@ fun SharedTransitionScope.ImagePreviewOverlay(
             )
         }
 
-        if (!isDismissing) {
+        // 返回手势收尾时顶栏跟着卡片一起淡出，不提前撤掉。
+        if (!isDismissing || backCommitted) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -252,6 +334,9 @@ fun SharedTransitionScope.ImagePreviewOverlay(
         }
     }
 }
+
+/** 返回手势松手后的收尾时长。比页面的 450ms 短：缩略图要等预览关闭才显示，那一格会空着。 */
+private const val OverlayBackSettleMillis = 200
 
 /** 预览顶栏上的附加操作，拿到的是当前正在看的那一张。 */
 class ImagePreviewAction(val label: String, val onClick: (url: String) -> Unit)

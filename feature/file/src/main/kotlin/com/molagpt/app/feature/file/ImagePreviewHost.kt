@@ -1,6 +1,5 @@
 package com.molagpt.app.feature.file
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
@@ -28,7 +27,7 @@ import com.molagpt.app.core.render.decodeImageModel
  * 页面级的图片预览宿主：共享元素过渡的 scope、预览目标、全屏 overlay 一次接好。
  *
  * 包在 Scaffold 外面，overlay 才能盖住顶栏和输入框。[content] 里任何 [RemoteImage] /
- * [PreviewableImage] 点开都会从原位展开到全屏，关闭时收回。预览打开时返回键先关预览。
+ * [PreviewableImage] 点开都会从原位展开到全屏，关闭时收回。预览打开时返回先关预览（预览自己处理返回）。
  */
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -79,7 +78,6 @@ fun ImagePreviewHost(
 private fun rememberPreviewUrlHolder(): ImagePreviewUrlHolder {
     var url by remember { mutableStateOf<String?>(null) }
     var group by remember { mutableStateOf<List<String>>(emptyList()) }
-    BackHandler(enabled = url != null) { url = null }
     return remember(url, group) {
         object : ImagePreviewUrlHolder {
             override val current: String? get() = url

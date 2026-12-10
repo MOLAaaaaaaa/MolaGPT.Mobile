@@ -53,6 +53,8 @@ class SettingsViewModel(
     molaLoginState: Flow<Boolean>,
     /** 「添加服务」里的 MolaGPT API：用账户会话取回或新建 API 密钥。 */
     private val authApi: AuthApi,
+    initialSettings: AppSettings = AppSettings(),
+    initialSignedIn: Boolean? = null,
 ) : ViewModel() {
 
     private val _syncing = MutableStateFlow(false)
@@ -60,9 +62,11 @@ class SettingsViewModel(
     val historyIdentity = credentialStore.historyIdentity
 
     val settings: StateFlow<AppSettings> =
-        store.settings.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())
+        store.settings.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), initialSettings)
     val molaSignedIn: StateFlow<Boolean> = molaLoginState.stateIn(
-        viewModelScope, SharingStarted.Eagerly, !credentialStore.jwt.isNullOrBlank(),
+        viewModelScope,
+        SharingStarted.Eagerly,
+        initialSignedIn ?: !credentialStore.jwt.isNullOrBlank(),
     )
 
     // 配额状态直接转发容器级缓存：导航返回不再重拉，仅显式刷新/登录态变化才打网络。
@@ -70,14 +74,27 @@ class SettingsViewModel(
     val statusLoading: StateFlow<Boolean> = accountStatus.loading
     val statusError: StateFlow<String?> = accountStatus.error
     val byokProviderList: StateFlow<List<ByokProvider>> =
-        byokProviders.providers.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        byokProviders.providers.stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            byokProviders.currentProviders.orEmpty(),
+        )
     private val _byokStatus = MutableStateFlow<String?>(null)
     val byokStatus: StateFlow<String?> = _byokStatus.asStateFlow()
+
+    private val _pricingRefresh = MutableStateFlow(PricingRefreshState())
+    val pricingRefresh: StateFlow<PricingRefreshState> = _pricingRefresh.asStateFlow()
 
     init {
         // 仅在缓存为空/过期时拉取；新鲜则直接复用，不重刷整张额度表。
         accountStatus.ensure(force = false)
         migratePlainMcpTokens()
+        viewModelScope.launch {
+            val cachedAt = withContext(dispatchers.io) { modelsDevCatalog.cachedAt }
+            if (cachedAt != null && _pricingRefresh.value.cachedAt == null) {
+                _pricingRefresh.value = _pricingRefresh.value.copy(cachedAt = cachedAt)
+            }
+        }
     }
 
     /** 用户主动点“刷新”才强制重拉；屏幕进入只调 [ensureStatus]（命中缓存即跳过）。 */
@@ -206,9 +223,6 @@ class SettingsViewModel(
             current.chatPath.trimStart('/') == requested.chatPath.trimStart('/') &&
             current.type == requested.type && current.purpose == requested.purpose &&
             current.apiKey == requested.apiKey && current.customHeaders == requested.customHeaders
-
-    private val _pricingRefresh = MutableStateFlow(PricingRefreshState(cachedAt = modelsDevCatalog.cachedAt))
-    val pricingRefresh: StateFlow<PricingRefreshState> = _pricingRefresh.asStateFlow()
 
     suspend fun fetchModelPriceCandidates(modelIds: Collection<String>): Map<String, List<com.molagpt.app.core.model.ModelsDevPrice>> {
         val providers = modelsDevCatalog.load().providers

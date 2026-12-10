@@ -61,10 +61,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -83,6 +80,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.outlined.SmartToy
+import com.molagpt.app.core.render.InlineBadge
 import com.molagpt.app.core.render.StatusModel
 import com.molagpt.app.core.render.StatusPill
 import androidx.compose.material.icons.filled.ArrowDropDown
@@ -127,12 +125,10 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.molagpt.app.core.model.AttachmentMime
 import com.molagpt.app.core.model.ChatMessage
@@ -140,8 +136,6 @@ import com.molagpt.app.core.model.MessageFragment
 import com.molagpt.app.core.model.Persona
 import com.molagpt.app.core.model.ProviderKind
 import com.molagpt.app.core.model.ProviderModel
-import com.molagpt.app.core.model.RemoteModelChoice
-import com.molagpt.app.core.model.RemoteModelGroup
 import com.molagpt.app.core.render.MolaMotion
 import com.molagpt.app.core.render.MolaBottomEdge
 import com.molagpt.app.feature.chat.persona.PersonaPickerSheet
@@ -188,10 +182,10 @@ fun ChatScreen(
     drawerOpen: Boolean = false,
     /** 设置「网页以卡片显示」。 */
     htmlAsCard: Boolean = true,
-    /** 模型菜单最上方「在电脑上运行」的电脑；为空时不显示这一节。 */
+    /** 模型菜单「电脑」页的电脑；为空时不显示这一页。 */
     desktopTargets: List<DesktopRunTarget> = emptyList(),
     /** 菜单里点开的那台电脑的模型。 */
-    desktopModels: DesktopModelsState? = null,
+    desktopModels: () -> DesktopModelsState? = { null },
     /** 模型菜单开合：打开期间宿主保持电脑连接、刷新电脑列表。 */
     onModelMenuVisible: (Boolean) -> Unit = {},
     onOpenDesktopModels: (machineId: String) -> Unit = {},
@@ -237,17 +231,11 @@ fun ChatScreen(
         subagentPanelOpen = true
     }
     var modelMenuOpen by remember { mutableStateOf(false) }
-    /** 模型菜单里点开的电脑；为 null 时显示菜单首页。 */
-    var desktopPage by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(modelMenuOpen) {
-        onModelMenuVisible(modelMenuOpen)
-        if (!modelMenuOpen) desktopPage = null
-    }
+    LaunchedEffect(modelMenuOpen) { onModelMenuVisible(modelMenuOpen) }
     var personaSheetOpen by remember { mutableStateOf(false) }
     /** 正在改写的助手消息 id。编辑回答走独立弹层而不是输入框——输入框的按钮是「发送」，语义不同。 */
     var editingAssistantId by remember { mutableStateOf<String?>(null) }
     var memoryPanelOpen by remember { mutableStateOf(false) }
-    var pendingCrossModel by remember { mutableStateOf<ProviderModel?>(null) }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val textToolbar = LocalTextToolbar.current
@@ -269,7 +257,7 @@ fun ChatScreen(
             "选择模型"
         }
     val conversationTitle = state.title.ifBlank { "新对话" }
-    /** 空白会话：无消息、无未发送附件、且不在加载历史中；此时跨阵营切换模型不弹确认窗。 */
+    /** 空白会话：无消息、无未发送附件、且不在加载历史中；此时跨阵营切换模型直接生效，不新建对话。 */
     val isBlankConversation = state.messages.isEmpty() &&
         state.pendingAttachments.isEmpty() &&
         !state.isLoadingHistory
@@ -520,11 +508,9 @@ fun ChatScreen(
 
     BackHandler(
         enabled = !drawerOpen && slidesId == null &&
-            (imeVisible || modelMenuOpen || slidesComposer != null || isActiveConversation),
+            (imeVisible || slidesComposer != null || isActiveConversation),
     ) {
-        if (modelMenuOpen) {
-            modelMenuOpen = false
-        } else if (imeVisible) {
+        if (imeVisible) {
             keyboard?.hide()
             focusManager.clearFocus()
         } else if (slidesComposer != null) {
@@ -532,27 +518,6 @@ fun ChatScreen(
         } else if (isActiveConversation) {
             startNewChat()
         }
-    }
-
-    pendingCrossModel?.let { model ->
-        val targetLabel = if (model.providerKind == ProviderKind.BYOK) "自定义 API · ${model.providerName}" else "MolaGPT"
-        AlertDialog(
-            onDismissRequest = { pendingCrossModel = null },
-            title = { Text("切换到 $targetLabel") },
-            text = { Text("切换到该模型将开始一个新对话，当前对话会保留在历史里。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingCrossModel = null
-                    onNewChatWithModel(
-                        model.id,
-                        model.providerId,
-                        model.providerKind,
-                        activePersona?.id.takeIf { model.providerKind == ProviderKind.BYOK },
-                    )
-                }) { Text("新建对话") }
-            },
-            dismissButton = { TextButton(onClick = { pendingCrossModel = null }) { Text("取消") } },
-        )
     }
 
     if (personaSheetOpen) {
@@ -672,16 +637,10 @@ fun ChatScreen(
                         ) {
                             // 徽章宽度固定，不参与压缩，把剩余空间全留给模型名。
                             if (state.selectedModel != null) {
-                                Text(
+                                InlineBadge(
                                     text = modelKindLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.primary,
-                                    maxLines = 1,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
-                                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                                    fontWeight = FontWeight.Bold,
                                 )
                                 Spacer(Modifier.width(5.dp))
                             }
@@ -699,49 +658,6 @@ fun ChatScreen(
                                 tint = MaterialTheme.colorScheme.primary,
                             )
                         }
-                    }
-                    DropdownMenu(
-                        expanded = modelMenuOpen,
-                        onDismissRequest = { modelMenuOpen = false },
-                        properties = PopupProperties(focusable = false),
-                    ) {
-                        ModelMenuContent(
-                            state = state,
-                            desktopPage = desktopPage,
-                            onDesktopPageChange = { desktopPage = it },
-                            desktopTargets = desktopTargets,
-                            desktopModels = desktopModels,
-                            onOpenDesktopModels = onOpenDesktopModels,
-                            onPickDesktopModel = { target, group, model ->
-                                modelMenuOpen = false
-                                onPickDesktopModel(target, group.providerId, model.id)
-                            },
-                            onPickModel = { model ->
-                                modelMenuOpen = false
-                                if (slidesComposer != null && (model.providerKind != ProviderKind.MOLAGPT ||
-                                        model.molaGptModelKey !in slidesComposer.models)
-                                ) {
-                                    Toast.makeText(context, "当前 PPT 制作模式不支持该模型", Toast.LENGTH_SHORT).show()
-                                } else if (model.loginRequired) {
-                                    onAuthExpired()
-                                } else if (model.providerKind == state.providerKind || isBlankConversation) {
-                                    // 同阵营直接切换；空白会话跨阵营切换也直接生效，不弹新建确认。
-                                    viewModel.selectModel(model.id, model.providerId)
-                                } else {
-                                    // 跨阵营：历史不互通，弹确认后新建对话。
-                                    pendingCrossModel = model
-                                }
-                            },
-                            onRefreshModels = {
-                                if (state.isMolaModelConfigLoaded) viewModel.refreshModels()
-                                else viewModel.ensureMolaModelsLoaded()
-                            },
-                            onOpenProvider = { providerId ->
-                                modelMenuOpen = false
-                                onOpenByokProvider(providerId)
-                            },
-                            slidesAllowedModelKeys = slidesComposer?.models,
-                        )
                     }
                 },
                 navigationIcon = {
@@ -1074,6 +990,55 @@ fun ChatScreen(
         }
     } // Scaffold content lambda
 
+                // 模型面板盖住正文和输入框，从顶栏下沿展开；在顶栏之后、全屏 overlay 之前。
+                ModelPickerPanel(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
+                    /** 面板里点开的电脑；为 null 时显示首页。每次打开都从首页开始。 */
+                    var desktopPage by remember { mutableStateOf<String?>(null) }
+                    ModelMenuContent(
+                        state = state,
+                        desktopPage = desktopPage,
+                        onDesktopPageChange = { desktopPage = it },
+                        desktopTargets = desktopTargets,
+                        desktopModels = desktopModels,
+                        onOpenDesktopModels = onOpenDesktopModels,
+                        onPickDesktopModel = { target, group, model ->
+                            modelMenuOpen = false
+                            onPickDesktopModel(target, group.providerId, model.id)
+                        },
+                        onPickModel = { model ->
+                            modelMenuOpen = false
+                            if (slidesComposer != null && (model.providerKind != ProviderKind.MOLAGPT ||
+                                    model.molaGptModelKey !in slidesComposer.models)
+                            ) {
+                                Toast.makeText(context, "当前 PPT 制作模式不支持该模型", Toast.LENGTH_SHORT).show()
+                            } else if (model.loginRequired) {
+                                onAuthExpired()
+                            } else if (model.providerKind == state.providerKind || isBlankConversation) {
+                                // 同阵营直接切换；空白会话跨阵营切换也直接生效。
+                                viewModel.selectModel(model.id, model.providerId)
+                            } else {
+                                // 跨阵营：历史不互通，新建对话。那一页顶上已经说明。
+                                onNewChatWithModel(
+                                    model.id,
+                                    model.providerId,
+                                    model.providerKind,
+                                    activePersona?.id.takeIf { model.providerKind == ProviderKind.BYOK },
+                                )
+                            }
+                        },
+                        onRefreshModels = {
+                            if (state.isMolaModelConfigLoaded) viewModel.refreshModels()
+                            else viewModel.ensureMolaModelsLoaded()
+                        },
+                        onOpenProvider = { providerId ->
+                            modelMenuOpen = false
+                            onOpenByokProvider(providerId)
+                        },
+                        campSwitchStartsNewChat = !isBlankConversation,
+                        slidesAllowedModelKeys = slidesComposer?.models,
+                    )
+                }
+
                 // ── 网页运行 / 组件全屏 overlay ──
                 // 与图片预览同一层：盖住顶栏和输入框。空 pointerInput 阻挡触摸穿透，
                 // 不消费子控件的事件，让全屏正文仍能长按选字。
@@ -1368,157 +1333,4 @@ private fun ChatMessage.editableMarkdown(): String {
         }
     }.trim()
     return fromFragments.ifBlank { rawText.orEmpty() }
-}
-
-/**
- * 模型菜单的内容：「在电脑上运行」的电脑（点开后是那台电脑的模型），然后是本机模型。
- * 首页与电脑上的新对话共用这一份，两边可以来回切换。[desktopPage] 为 null 时显示首页。
- */
-@Composable
-fun ModelMenuContent(
-    state: ChatUiState,
-    desktopPage: String?,
-    onDesktopPageChange: (String?) -> Unit,
-    desktopTargets: List<DesktopRunTarget>,
-    desktopModels: DesktopModelsState?,
-    onOpenDesktopModels: (machineId: String) -> Unit,
-    onPickDesktopModel: (DesktopRunTarget, RemoteModelGroup, RemoteModelChoice) -> Unit,
-    onPickModel: (ProviderModel) -> Unit,
-    onRefreshModels: () -> Unit,
-    /** 点 BYOK 提供商标题，进入该提供商的管理页。 */
-    onOpenProvider: (providerId: String) -> Unit = {},
-    /** 本机模型是否标出当前选中项；在电脑对话里打开时不标。 */
-    showSelection: Boolean = true,
-    isDesktopModelSelected: (machineId: String, providerId: String, modelId: String) -> Boolean = { _, _, _ -> false },
-    /** PPT 制作模式下允许的模型配置键集合；非 null 时其余模型在菜单中禁用并说明。 */
-    slidesAllowedModelKeys: Set<String>? = null,
-) {
-    val openDesktop = desktopPage?.let { id -> desktopTargets.firstOrNull { it.machineId == id } }
-    if (openDesktop != null) {
-        DesktopModelMenuPage(
-            target = openDesktop,
-            state = desktopModels?.takeIf { it.machineId == openDesktop.machineId },
-            onBack = { onDesktopPageChange(null) },
-            onRetry = { onOpenDesktopModels(openDesktop.machineId) },
-            selected = { group, model -> isDesktopModelSelected(openDesktop.machineId, group.providerId, model.id) },
-            onPick = { group, model -> onPickDesktopModel(openDesktop, group, model) },
-        )
-    } else {
-        // 在电脑上运行：对话由那台电脑执行，放在本机模型之前。
-        if (desktopTargets.isNotEmpty()) {
-            ModelMenuHeader("在电脑上运行")
-            desktopTargets.forEach { target ->
-                DesktopTargetMenuItem(target) {
-                    onDesktopPageChange(target.machineId)
-                    onOpenDesktopModels(target.machineId)
-                }
-            }
-            HorizontalDivider()
-        }
-        if (state.modelGroups.isEmpty()) {
-            DropdownMenuItem(
-                text = {
-                    Text(
-                        when {
-                            state.isModelRefreshing -> "正在获取 MolaGPT 模型..."
-                            state.isMolaModelConfigLoaded -> "暂无可用 MolaGPT 模型 · 点此刷新"
-                            else -> "未获取到 MolaGPT 模型 · 点此重试"
-                        },
-                    )
-                },
-                onClick = {
-                    if (!state.isModelRefreshing) {
-                        onRefreshModels()
-                    }
-                },
-                enabled = !state.isModelRefreshing,
-            )
-        } else {
-            state.modelGroups.forEachIndexed { index, group ->
-                if (index > 0) HorizontalDivider()
-                ModelMenuHeader(
-                    group.title,
-                    onClick = group.providerId?.let { id -> { onOpenProvider(id) } },
-                )
-                group.models.forEach { model ->
-                    val selected = showSelection && state.selectedModel?.let {
-                        it.id == model.id && it.providerId == model.providerId
-                    } == true
-                    val slidesIncompatible = slidesAllowedModelKeys != null &&
-                        (model.providerKind != ProviderKind.MOLAGPT || model.molaGptModelKey !in slidesAllowedModelKeys)
-                    val quotaNote = model.quotaMessage
-                        ?.lineSequence()
-                        ?.firstOrNull { it.isNotBlank() }
-                    val noteText = quotaNote ?: if (slidesIncompatible) "暂不支持制作 PPT" else null
-                    val noteIsError = quotaNote != null && !model.loginRequired
-                    ModelMenuItem(
-                        label = model.displayName,
-                        selected = selected,
-                        trailing = {
-                            // 点数档位：$ 越多扣得越狠。服务端给什么画什么。
-                            model.creditSymbol?.takeIf { it.isNotEmpty() }?.let { sym ->
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    sym,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            // 峰谷计价的模型标出当前时段，档位随时段变化（与 Web 一致）。
-                            model.pricingPeriodLabel?.let { period ->
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    period,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        },
-                        // 挡住的原因直接用服务端文案。首行是标题（如「今日点数已用完」），
-                        // 菜单项里只放得下这一行。
-                        note = noteText?.let { msg ->
-                            {
-                                Text(
-                                    msg,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    // 「请登录后使用」「暂不支持制作 PPT」不是故障，不用错误色
-                                    color = if (noteIsError) {
-                                        MaterialTheme.colorScheme.error
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        },
-                        // 额度/风控挡住的模型留在列表里但不可选（与 Web 一致）。
-                        // 直接从列表删掉会让「点数用完」表现为模型凭空消失。
-                        // 需要登录的例外：点了直接去登录页。
-                        enabled = !slidesIncompatible && (!model.quotaBlocked || model.loginRequired),
-                        onClick = { onPickModel(model) },
-                    )
-                }
-            }
-            HorizontalDivider()
-            DropdownMenuItem(
-                text = {
-                    Text(
-                        when {
-                            state.isModelRefreshing -> "正在获取 MolaGPT 模型..."
-                            state.isMolaModelConfigLoaded -> "刷新 MolaGPT 模型列表"
-                            else -> "加载 MolaGPT 模型"
-                        },
-                    )
-                },
-                onClick = {
-                    if (!state.isModelRefreshing) {
-                        onRefreshModels()
-                    }
-                },
-                enabled = !state.isModelRefreshing,
-            )
-        }
-    }
 }
