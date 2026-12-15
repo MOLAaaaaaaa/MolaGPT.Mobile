@@ -9,6 +9,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.net.URL
+import com.molagpt.app.core.network.MolaPublicHttp
 
 data class UpdateInfo(val version: String, val url: String, val notes: String?)
 
@@ -67,11 +68,7 @@ private suspend fun fetchGitHub(): UpdateInfo? = withContext(Dispatchers.IO) {
 
 private suspend fun fetchManifest(): UpdateInfo? = withContext(Dispatchers.IO) {
     runCatching {
-        val conn = URL(ManifestUrl).openConnection()
-        conn.setRequestProperty("User-Agent", UserAgentProvider.FIXED_UA)
-        conn.connectTimeout = 8_000
-        conn.readTimeout = 8_000
-        val obj = remoteFeedJson.parseToJsonElement(conn.getInputStream().bufferedReader().readText()).jsonObject
+        val obj = remoteFeedJson.parseToJsonElement(MolaPublicHttp.get(ManifestUrl)).jsonObject
         val ver = obj["version"]?.jsonPrimitive?.content ?: return@runCatching null
         val url = obj["url"]?.jsonPrimitive?.content
             ?: "https://github.com/MOLAaaaaaaa/MolaGPT.Mobile/releases"

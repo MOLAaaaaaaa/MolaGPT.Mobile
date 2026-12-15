@@ -63,7 +63,7 @@ class SyncEngine(
                 checkCurrent(expected)
                 if (!settingsStore.cloudSyncEnabled()) return@withLock false
                 val previous = lastSync
-                if (foreground && previous?.first == expected && previous.second.elapsedNow() < 15.seconds)
+                if (foreground && previous?.first == expected && previous.second.elapsedNow() < 3.seconds)
                     return@withLock true
                 val synced = doSync(session)
                 if (synced) lastSync = expected to TimeSource.Monotonic.markNow()

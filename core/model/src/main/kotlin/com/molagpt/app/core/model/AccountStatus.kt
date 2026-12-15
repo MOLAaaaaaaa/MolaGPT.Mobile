@@ -25,6 +25,7 @@ data class AccountStatus(
     val securityStatus: String? = null,
     /** 服务端 `user.api_access.state`；null = 账户未开放用户 API，入口保持隐藏而不是猜。 */
     val apiAccessState: String? = null,
+    val voice: VoiceAllowance? = null,
 ) {
     val isRegistered: Boolean get() = userType.equals("registered", ignoreCase = true)
 

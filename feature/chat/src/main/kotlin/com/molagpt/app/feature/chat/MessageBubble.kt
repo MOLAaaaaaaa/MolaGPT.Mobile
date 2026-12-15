@@ -34,6 +34,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -73,23 +75,42 @@ fun MessageBubble(message: ChatMessage, modifier: Modifier = Modifier) {
         if (files.isNotEmpty()) {
             AttachmentStrip(files = files)
         }
-        val text = message.rawText.orEmpty()
-        if (text.isNotBlank()) {
-            var expanded by rememberSaveable(message.messageId, text) { mutableStateOf(false) }
-            var canExpand by remember(text) { mutableStateOf(false) }
+        val rawText = message.rawText.orEmpty()
+        if (rawText.isNotBlank()) {
+            val (quote, text) = remember(rawText) { splitQuote(rawText) }
+            var expanded by rememberSaveable(message.messageId, rawText) { mutableStateOf(false) }
+            var canExpand by remember(rawText) { mutableStateOf(false) }
+            var quoteOverflow by remember(rawText) { mutableStateOf(false) }
             SelectionContainer {
-                Text(
-                    text = text,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    style = MaterialTheme.typography.bodyLarge,
-                    maxLines = if (expanded) Int.MAX_VALUE else 8,
-                    overflow = TextOverflow.Ellipsis,
-                    onTextLayout = { layout ->
-                        canExpand = layout.hasVisualOverflow || layout.lineCount > 8
-                    },
-                )
+                Column {
+                    if (quote != null) {
+                        val bar = MaterialTheme.colorScheme.primary.copy(alpha = 0.36f)
+                        Text(
+                            text = quote,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = if (expanded) Int.MAX_VALUE else 3,
+                            overflow = TextOverflow.Ellipsis,
+                            onTextLayout = { layout -> quoteOverflow = layout.hasVisualOverflow || layout.lineCount > 3 },
+                            modifier = Modifier
+                                .padding(bottom = 6.dp)
+                                .drawBehind { drawRect(bar, size = Size(2.dp.toPx(), size.height)) }
+                                .padding(start = 10.dp),
+                        )
+                    }
+                    Text(
+                        text = text,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = if (expanded) Int.MAX_VALUE else 8,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { layout ->
+                            canExpand = layout.hasVisualOverflow || layout.lineCount > 8
+                        },
+                    )
+                }
             }
-            if (canExpand) {
+            if (canExpand || quoteOverflow) {
                 Row(
                     modifier = Modifier
                         .clickable { expanded = !expanded }

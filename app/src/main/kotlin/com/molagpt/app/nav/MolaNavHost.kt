@@ -100,6 +100,7 @@ import com.molagpt.app.feature.settings.PersonalizationScreen
 import com.molagpt.app.feature.settings.PersonalizationViewModel
 import com.molagpt.app.feature.settings.PostProcessingScreen
 import com.molagpt.app.feature.settings.SettingsScreen
+import com.molagpt.app.feature.settings.VoiceInputSettingsScreen
 import com.molagpt.app.feature.settings.SkillDetailScreen
 import com.molagpt.app.feature.settings.SkillsScreen
 import com.molagpt.app.feature.settings.SettingsViewModel
@@ -131,6 +132,7 @@ private object Routes {
     const val IMAGE_PROVIDERS = "image_providers"
     const val BYOK_PROVIDER_DETAIL = "byok_provider_detail"
     const val BYOK_TOOLS = "byok_tools"
+    const val VOICE_INPUT = "voice_input"
     const val BYOK_MEMORY = "byok_memory"
     const val SKILLS = "skills"
     const val SKILL_DETAIL = "skill_detail"
@@ -154,6 +156,7 @@ fun MolaNavHost(
     val navController = rememberNavController(pageNavigator)
     val navScope = androidx.compose.runtime.rememberCoroutineScope()
     val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+    val openLogin = { navController.navigate(Routes.LOGIN) { launchSingleTop = true } }
     val openSupport = {
         if (navController.currentDestination?.route != Routes.SUPPORT) {
             navController.navigate(Routes.SUPPORT) { launchSingleTop = true }
@@ -333,6 +336,9 @@ fun MolaNavHost(
             key(identity) {
             ChatHost(
                 historyScope = identity,
+                onOpenLogin = openLogin,
+                onOpenVoiceInput = { navController.navigate("${Routes.VOICE_INPUT}?configureKey=true") { launchSingleTop = true } },
+                onOpenSupport = openSupport,
                 settings = settings,
                 onOpenSettings = {
                     if (navController.currentDestination?.route != Routes.SETTINGS) {
@@ -452,6 +458,7 @@ fun MolaNavHost(
                         navController.navigate(Routes.BYOK_TOOLS) { launchSingleTop = true }
                     }
                 },
+                onOpenVoiceInput = { navController.navigate(Routes.VOICE_INPUT) { launchSingleTop = true } },
                 onOpenPersonaManagement = {
                     if (navController.currentDestination?.route != Routes.PERSONA_MANAGEMENT) {
                         navController.navigate(Routes.PERSONA_MANAGEMENT) { launchSingleTop = true }
@@ -502,6 +509,15 @@ fun MolaNavHost(
                 onOpenApiKeys = {
                     navScope.launch {
                         openApiKeys(container, securityContext) {
+                            if (navController.currentDestination?.route != Routes.REAUTHENTICATE) {
+                                navController.navigate(Routes.REAUTHENTICATE) { launchSingleTop = true }
+                            }
+                        }
+                    }
+                },
+                onOpenLibrary = {
+                    navScope.launch {
+                        openLibrary(container, securityContext) {
                             if (navController.currentDestination?.route != Routes.REAUTHENTICATE) {
                                 navController.navigate(Routes.REAUTHENTICATE) { launchSingleTop = true }
                             }
@@ -758,6 +774,21 @@ fun MolaNavHost(
                     }
                 },
                 modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        page(
+            route = "${Routes.VOICE_INPUT}?configureKey={configureKey}",
+            arguments = listOf(navArgument("configureKey") {
+                type = NavType.BoolType
+                defaultValue = false
+            }),
+        ) { entry ->
+            val vm: SettingsViewModel = viewModel(factory = ViewModelFactories.settings(container))
+            VoiceInputSettingsScreen(
+                vm, onBack = { navController.popBackStack() }, onOpenSupport = openSupport,
+                onOpenLogin = openLogin,
+                configureKey = entry.arguments?.getBoolean("configureKey") == true,
             )
         }
 
@@ -1087,6 +1118,9 @@ fun MolaNavHost(
 @OptIn(ExperimentalMaterial3Api::class, FlowPreview::class)
 @Composable
 private fun ChatHost(
+    onOpenLogin: () -> Unit,
+    onOpenVoiceInput: () -> Unit,
+    onOpenSupport: () -> Unit,
     historyScope: HistoryIdentity,
     settings: AppSettings,
     onOpenSettings: () -> Unit,
@@ -1596,6 +1630,10 @@ private fun ChatHost(
                     )
                 ChatScreen(
                     viewModel = chatVm,
+                    voice = com.molagpt.app.feature.chat.rememberVoiceInput(
+                        chatVm, container.voiceStandby, container.credentialStore, container.settingsStore,
+                        container.settingsFlow, container.accountStatusCache, onOpenVoiceInput, onOpenSupport, onOpenLogin,
+                    ),
                     securityStatus = accountStatus?.securityStatus,
                     onOpenAccountSecurity = {
                         scope.launch { openAccountSecurity(container, securityContext, onAuthExpired) }
@@ -1914,6 +1952,32 @@ private suspend fun openAccountSecurity(
         onAuthExpired()
     } catch (error: Exception) {
         android.widget.Toast.makeText(context, "暂时无法打开账户安全，请稍后重试。", android.widget.Toast.LENGTH_SHORT).show()
+    }
+}
+
+/** 打开 Web 资料库页。链接只在点击时申请；申请期间换了账号就丢弃旧链接。 */
+private suspend fun openLibrary(
+    container: com.molagpt.app.di.AppContainer,
+    context: android.content.Context,
+    onAuthExpired: () -> Unit,
+) {
+    try {
+        val session = container.credentialStore.sessionTokens()
+            ?: throw MolaAuthExpiredException("请重新登录后打开资料库。")
+        val url = container.authApi.libraryLink(session.accessToken)
+        if (container.credentialStore.sessionTokens()?.generation != session.generation) {
+            android.widget.Toast.makeText(context, "登录账户已变化，请重试。", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        openAccountSecurityTab(context, url)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: MolaAuthExpiredException) {
+        onAuthExpired()
+    } catch (_: android.content.ActivityNotFoundException) {
+        android.widget.Toast.makeText(context, "没有可用的浏览器，请安装或启用浏览器后重试。", android.widget.Toast.LENGTH_SHORT).show()
+    } catch (_: Exception) {
+        android.widget.Toast.makeText(context, "暂时无法打开资料库，请稍后重试。", android.widget.Toast.LENGTH_SHORT).show()
     }
 }
 

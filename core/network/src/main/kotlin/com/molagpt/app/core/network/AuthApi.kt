@@ -65,6 +65,23 @@ class AuthApi(private val http: MolaHttp) {
         "https://chatgpt.wljay.cn" + path
     } ?: throw MolaApiException(null, "打开 API 密钥管理超时，请重试。")
 
+    /** 资料库页的一次性登录交接：票据两分钟内有效、只能打开这一页。 */
+    suspend fun libraryLink(jwt: String): String = withTimeoutOrNull(20_000L) {
+        val response = http.accountClient.post(MolaEndpoints.absolute("api/auth/library.php")) {
+            contentType(ContentType.Application.Json)
+            header(HttpHeaders.Authorization, "Bearer $jwt")
+            setBody(buildJsonObject { put("operation", kotlinx.serialization.json.JsonPrimitive("handoff")) })
+        }
+        if (response.status.value == 401) throw MolaAuthExpiredException()
+        if (!response.status.isSuccess()) {
+            throw MolaApiException(response.status.value, "暂时无法打开资料库，请稍后重试。")
+        }
+        val path = http.json.parseToJsonElement(response.bodyAsText()).jsonObject["path"]?.jsonPrimitive?.contentOrNull
+        val prefix = "/v2/api/auth/library.php?handoff="
+        if (path == null || !path.startsWith(prefix)) throw MolaApiException(null, "资料库入口无效。")
+        "https://chatgpt.wljay.cn" + path
+    } ?: throw MolaApiException(null, "打开资料库超时，请重试。")
+
     /**
      * 给 BYOK 服务填入账户的 MolaGPT API 密钥。名为 [keyName] 的密钥服务端还能取回时直接复用，
      * 同一台设备反复填写不会越积越多；否则新建一把。账户不能使用 API 时抛出服务端给的原因。

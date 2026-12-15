@@ -18,6 +18,8 @@ data class HistoryIdentity(val owner: String?, val generation: Long, val resetPe
 
 class SyncSession(val identity: HistoryIdentity, val jwt: String)
 
+const val VOICE_API_KEY = "voice.doubao.api_key"
+
 /**
  * 加密凭据存储：JWT、用户名、登录时的 UA hash。
  * UA hash 用于启动时校验 UA 是否漂移——漂移则静默清 token，避免无限 401。

@@ -25,7 +25,10 @@ class MolaHttp(
     saveDeviceCookie: (String?) -> Unit = {},
     resolveAccountToken: (String) -> String = { it },
     onAccountTokenRejected: (String) -> Unit = {},
+    connectivity: android.net.ConnectivityManager? = null,
 ) {
+    init { if (connectivity != null) MolaDns.connectivity = connectivity }
+
     val json: Json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -34,6 +37,8 @@ class MolaHttp(
     }
 
     val okHttp: OkHttpClient = OkHttpClient.Builder()
+        .dns(MolaDns)
+        .eventListenerFactory(MolaDns.events)
         .cookieJar(MolaDeviceCookieJar(loadDeviceCookie, saveDeviceCookie))
         .retryOnConnectionFailure(true)
         .connectTimeout(30, TimeUnit.SECONDS)

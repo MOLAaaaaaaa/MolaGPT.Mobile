@@ -102,6 +102,7 @@ object ViewModelFactories {
             dispatchers = container.dispatchers,
             molaLoginState = container.authService.account.map { it.loggedIn },
             authApi = container.authApi,
+            voiceClient = container.voiceClient,
             initialSettings = container.settingsFlow.value ?: AppSettings(),
             initialSignedIn = container.authService.account.value.loggedIn,
         )

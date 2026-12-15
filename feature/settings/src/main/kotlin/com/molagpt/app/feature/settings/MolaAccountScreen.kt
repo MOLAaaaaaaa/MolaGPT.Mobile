@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -82,6 +83,7 @@ fun MolaAccountScreen(
     onOpenSupport: () -> Unit = {},
     onOpenAccountSecurity: () -> Unit = {},
     onOpenApiKeys: () -> Unit = {},
+    onOpenLibrary: () -> Unit = {},
     viewModel: SettingsViewModel,
     loggedIn: Boolean,
     username: String?,
@@ -144,6 +146,7 @@ fun MolaAccountScreen(
                 if (status?.apiAccessState != null) {
                     ApiKeysEntryCard(onClick = onOpenApiKeys)
                 }
+                LibraryEntryCard(onClick = onOpenLibrary)
             }
 
             SectionTitle("配额用量")
@@ -684,7 +687,37 @@ private fun ApiKeysEntryCard(onClick: () -> Unit) {
             Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
                 Text("API 密钥", style = MaterialTheme.typography.bodyLarge)
                 Text(
-                    text = "创建与管理密钥，在浏览器中打开",
+                    text = "创建和管理 API 密钥",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            ForwardChevron()
+        }
+    }
+}
+
+/** 资料库入口卡：与 API 密钥卡同款；查看和删除都在 Web 页里完成。 */
+@Composable
+private fun LibraryEntryCard(onClick: () -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.30f),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onClick)
+                .padding(start = 16.dp, top = 13.dp, end = 16.dp, bottom = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SettingsRowIcon(Icons.Outlined.FolderOpen)
+            Column(modifier = Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                Text("资料库", style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    text = "管理上传和生成的文件",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 2.dp),

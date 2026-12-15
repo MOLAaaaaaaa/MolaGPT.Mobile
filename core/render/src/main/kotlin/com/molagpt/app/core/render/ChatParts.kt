@@ -187,9 +187,10 @@ fun RoundIconButton(
     } else {
         colorScheme.onSurfaceVariant
     }
-    val animatedContainer by animateColorAsState(targetContainer, label = "roundButtonContainer")
+    val animatedContainer by animateColorAsState(targetContainer, MolaMotion.effects(), label = "roundButtonContainer")
     val animatedContent by animateColorAsState(
         if (enabled) targetContent else targetContent.copy(alpha = 0.48f),
+        MolaMotion.effects(),
         label = "roundButtonContent",
     )
 

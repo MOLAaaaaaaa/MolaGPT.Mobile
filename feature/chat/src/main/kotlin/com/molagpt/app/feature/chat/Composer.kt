@@ -1,7 +1,13 @@
 package com.molagpt.app.feature.chat
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -13,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -35,6 +42,8 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.CollectionsBookmark
@@ -59,9 +68,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -75,6 +93,7 @@ import com.molagpt.app.core.model.ProviderKind
 import com.molagpt.app.core.model.ProviderModel
 import com.molagpt.app.core.model.UploadStatus
 import com.molagpt.app.core.render.ComposerSurface
+import com.molagpt.app.core.render.MolaMotion
 import com.molagpt.app.core.render.PersonaIcons
 import com.molagpt.app.core.render.RoundIconButton
 import com.molagpt.app.core.render.ToolChip
@@ -155,6 +174,10 @@ fun Composer(
     onCreateSlides: (() -> Unit)? = null,
     onOpenSlidesLibrary: (() -> Unit)? = null,
     slidesModeLabel: String? = null,
+    /** 从消息里选出、随下一条消息发出的引用；发送拼接由调用方负责。 */
+    quote: String? = null,
+    onClearQuote: () -> Unit = {},
+    voice: VoiceInputController? = null,
     modifier: Modifier = Modifier,
 ) {
     var localText by rememberSaveable { mutableStateOf("") }
@@ -164,8 +187,33 @@ fun Composer(
     var showReasoningSheet by remember { mutableStateOf(false) }
     var attachMenuOpen by remember { mutableStateOf(false) }
     val isEditing = editingMessage != null
+    val inputFocus = remember { FocusRequester() }
+    val focus = LocalFocusManager.current
+    val voiceMode = voice?.voiceMode == true
+    // 长按时原输入栏随浮层淡出，保留布局和正在接收手势的节点。
+    val run = voice?.recording?.takeUnless { it.holding }
+    val recording = voice?.recording != null
+    var focusAfterVoice by remember { mutableStateOf(false) }
+    val appendEdit: (String) -> Unit = { editedText = mergeVoiceText(editedText, it) }
+    val voiceEnabled = enabled && sendEnabled && !isStreaming
+    val starter = if (voice != null) rememberVoiceStarter(voice, voiceEnabled, appendEdit) else null
+    val regions = remember { VoiceRegions() }
+    LaunchedEffect(voiceMode) {
+        if (!voiceMode && focusAfterVoice) {
+            focusAfterVoice = false
+            kotlinx.coroutines.delay(90)
+            inputFocus.requestFocus()
+        }
+    }
+    LaunchedEffect(quote) {
+        if (quote != null && !voiceMode) inputFocus.requestFocus()
+    }
     val normalText = draftText?.collectAsState()?.value ?: localText
     val text = if (isEditing) editedText else normalText
+    // 自动提交可能在建会话或保存消息时失败，恢复显示保留下来的转写。
+    LaunchedEffect(sendEnabled, text.isNotEmpty()) {
+        if (sendEnabled && text.isNotEmpty() && voice?.recording == null) voice?.voiceMode = false
+    }
     LaunchedEffect(restoreDraft?.revision) {
         val draft = restoreDraft ?: return@LaunchedEffect
         if (text.isBlank()) {
@@ -174,9 +222,9 @@ fun Composer(
     }
     val hasReadyAttachment = pendingAttachments.any { it.isReadyToSend }
     val attachmentsUnsettled = holdSendForAttachments && pendingAttachments.any { !it.isReadyToSend }
-    val canSend = enabled && sendEnabled && !attachmentsUnsettled && (text.isNotBlank() || hasReadyAttachment)
+    val canSend = !voiceMode && enabled && sendEnabled && !attachmentsUnsettled && (text.isNotBlank() || hasReadyAttachment)
     val colorScheme = MaterialTheme.colorScheme
-    val toolsEnabled = enabled && !isStreaming
+    val toolsEnabled = enabled && !isStreaming && !recording
     val showThinking = selectedModel?.let { it.supportsThinking || it.supportsReasoningEffort } == true
     // 推理档位来源：模型 ThinkingConfig（可含 max/ultra 等自定义档，resolveEffortLevels 空则回落方言默认）；
     // 无 ThinkingConfig 的遗留模型按 supportsReasoningEffort 走标准 reasoning_effort 三档。
@@ -207,7 +255,31 @@ fun Composer(
         }
     }
 
-    ComposerSurface(modifier = modifier, glass = glass) {
+    val notice = voice?.notice
+    // 文字模式下的提示优先放进空输入框的占位文字，输入框有内容时放在卡片顶部。
+    val noticeInField = notice != null && notice.error && !voiceMode && text.isEmpty()
+
+    if (voice != null) {
+        AnimatedVisibility(
+            visible = voice.setupOpen && !recording,
+            enter = fadeIn(MolaMotion.standard(150)) + expandVertically(MolaMotion.emphasized(MolaMotion.Short)),
+            exit = fadeOut(MolaMotion.standard(120)) + shrinkVertically(MolaMotion.standard(MolaMotion.Short)),
+        ) {
+            VoiceSetupCard(voice)
+        }
+    }
+
+    ComposerSurface(modifier = modifier.voiceGestures(voice, starter, regions, text.isEmpty()), glass = glass) {
+        if (notice != null && !voiceMode && !noticeInField && !recording) {
+            Text(
+                text = notice.text,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (notice.error) colorScheme.error else colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .padding(horizontal = 4.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
         if (isEditing) {
             Row(
                 modifier = Modifier
@@ -234,172 +306,261 @@ fun Composer(
                 )
             }
         }
-        if (showTools) Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                // 固定高度：推理开关切换时 SegmentedControl（36dp）出现/消失不再改变整行高度（避免上方按钮抖动）。
-                .height(40.dp)
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (isByok && showPersonaChip) {
-                PersonaChip(
-                    persona = activePersona,
-                    enabled = toolsEnabled,
-                    onClick = onOpenPersonaPicker,
-                )
-            }
-            if (isByok && showMemoryChip) {
+        // 固定高度：推理开关切换时 SegmentedControl（36dp）出现/消失不再改变整行高度（避免上方按钮抖动）。
+        // 录音时这一行换成取消、编辑等录音操作。
+        if (showTools || run != null) Crossfade(
+            targetState = run,
+            modifier = Modifier.fillMaxWidth().height(40.dp),
+            animationSpec = MolaMotion.standard(MolaMotion.Short),
+            label = "composerTopRow",
+        ) { current ->
+            if (current != null && voice != null) VoiceTopRow(voice, current, appendEdit)
+            else if (showTools) Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (isByok && showPersonaChip) {
+                    PersonaChip(
+                        persona = activePersona,
+                        enabled = toolsEnabled,
+                        onClick = onOpenPersonaPicker,
+                    )
+                }
+                if (isByok && showMemoryChip) {
+                    ToolChip(
+                        label = "记忆",
+                        checked = memoryEnabled,
+                        enabled = toolsEnabled,
+                        onClick = { onSetMemory(!memoryEnabled) },
+                    )
+                }
+                val webOn = enabledTools.network || enabledTools.steelBrowser
                 ToolChip(
-                    label = "记忆",
-                    checked = memoryEnabled,
-                    enabled = toolsEnabled,
-                    onClick = { onSetMemory(!memoryEnabled) },
+                    label = if (isByok) "网络访问" else "联网搜索",
+                    checked = webOn,
+                    enabled = networkEnabled,
+                    onClick = { onSetWebAccess(!webOn) },
                 )
-            }
-            val webOn = enabledTools.network || enabledTools.steelBrowser
-            ToolChip(
-                label = if (isByok) "网络访问" else "联网搜索",
-                checked = webOn,
-                enabled = networkEnabled,
-                onClick = { onSetWebAccess(!webOn) },
-            )
-            if (showThinking) {
-                val toggleOnly = effortLevels.isEmpty()
-                val alwaysOn = thinkingConfig != null &&
-                    com.molagpt.app.core.model.ThinkingKinds.isAlwaysOn(thinkingConfig, providerBaseUrl)
-                val chipOn = alwaysOn || useThinking
-                ReasoningChip(
-                    checked = chipOn,
-                    effortLabel = if (!toggleOnly && chipOn) {
-                        com.molagpt.app.core.model.ThinkingKinds.effortLabel(reasoningEffort)
-                    } else {
-                        null
-                    },
-                    hasLevels = !toggleOnly,
-                    enabled = toolsEnabled,
-                    onToggle = {
-                        when {
-                            toggleOnly -> onToggleThinking(!useThinking)
-                            alwaysOn -> showReasoningSheet = true // 常开模型无法关闭，点主体开强度面板
-                            useThinking -> onToggleThinking(false)
-                            else -> {
-                                // 关→开：默认档，不弹层
-                                onToggleThinking(true)
-                                thinkingConfig?.let {
-                                    onSetReasoningEffort(
-                                        com.molagpt.app.core.model.ThinkingKinds
-                                            .resolveDefaultEffort(it, providerBaseUrl),
-                                    )
+                if (showThinking) {
+                    val toggleOnly = effortLevels.isEmpty()
+                    val alwaysOn = thinkingConfig != null &&
+                        com.molagpt.app.core.model.ThinkingKinds.isAlwaysOn(thinkingConfig, providerBaseUrl)
+                    val chipOn = alwaysOn || useThinking
+                    ReasoningChip(
+                        checked = chipOn,
+                        effortLabel = if (!toggleOnly && chipOn) {
+                            com.molagpt.app.core.model.ThinkingKinds.effortLabel(reasoningEffort)
+                        } else {
+                            null
+                        },
+                        hasLevels = !toggleOnly,
+                        enabled = toolsEnabled,
+                        onToggle = {
+                            when {
+                                toggleOnly -> onToggleThinking(!useThinking)
+                                alwaysOn -> showReasoningSheet = true // 常开模型无法关闭，点主体开强度面板
+                                useThinking -> onToggleThinking(false)
+                                else -> {
+                                    // 关→开：默认档，不弹层
+                                    onToggleThinking(true)
+                                    thinkingConfig?.let {
+                                        onSetReasoningEffort(
+                                            com.molagpt.app.core.model.ThinkingKinds
+                                                .resolveDefaultEffort(it, providerBaseUrl),
+                                        )
+                                    }
                                 }
                             }
-                        }
-                    },
-                    onOpenLevels = { showReasoningSheet = true },
-                )
+                        },
+                        onOpenLevels = { showReasoningSheet = true },
+                    )
+                }
+                extraTools?.invoke()
             }
-            extraTools?.invoke()
         }
 
         if (pendingAttachments.isNotEmpty()) {
             PendingAttachmentRow(files = pendingAttachments, onRemove = onRemoveAttachment, onRetry = onRetryAttachment)
         }
 
-        BasicTextField(
-            value = text,
-            onValueChange = {
-                when {
-                    isEditing -> editedText = it
-                    onDraftChange != null -> onDraftChange(it)
-                    else -> localText = it
+        if (quote != null) {
+            ComposerQuoteCard(quote = quote, onClear = onClearQuote)
+        }
+
+        Column(modifier = Modifier.fillMaxWidth()) {
+        if (run != null) {
+            VoiceTranscript(run)
+            if (run.failure == null) {
+                Spacer(Modifier.height(8.dp))
+                VoiceListenArea(run)
+            }
+        } else {
+            AnimatedVisibility(
+                visible = !voiceMode,
+                enter = fadeIn(MolaMotion.effects()) + expandVertically(MolaMotion.spatialSettle(), expandFrom = Alignment.Bottom),
+                exit = fadeOut(MolaMotion.effects()) + shrinkVertically(MolaMotion.spatialSettle(), shrinkTowards = Alignment.Bottom),
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    BasicTextField(
+                        value = text,
+                        onValueChange = {
+                            when {
+                                isEditing -> editedText = it
+                                onDraftChange != null -> onDraftChange(it)
+                                else -> localText = it
+                            }
+                        },
+                        enabled = enabled && !recording && !voiceMode,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onGloballyPositioned { regions.field = it.boundsInWindow() }
+                            .onFocusChanged { if (it.isFocused && voice?.setupOpen == true) voice.setupOpen = false }
+                            .focusRequester(inputFocus)
+                            .heightIn(min = 48.dp, max = 126.dp)
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colorScheme.onSurface),
+                        cursorBrush = SolidColor(colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(
+                            imeAction = if (enterToSend) ImeAction.Send else ImeAction.Default,
+                        ),
+                        keyboardActions = KeyboardActions(onSend = { submit() }),
+                        maxLines = 6,
+                        decorationBox = { innerTextField ->
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                if (noticeInField) {
+                                    Text(
+                                        text = notice.text,
+                                        color = colorScheme.error,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                    )
+                                } else if (text.isEmpty()) {
+                                    Text(
+                                        text = when {
+                                            isEditing -> "修改输入..."
+                                            isStreaming && sendWhileStreaming -> "补充消息..."
+                                            slidesModeLabel != null -> "描述演示文稿的主题和要求…"
+                                            voice != null -> "发消息"
+                                            else -> "输入消息..."
+                                        },
+                                        color = colorScheme.onSurfaceVariant.copy(alpha = 0.68f),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        },
+                    )
+                    Spacer(Modifier.height(8.dp))
                 }
-            },
-            enabled = enabled,
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp, max = 126.dp)
-                .padding(horizontal = 4.dp, vertical = 2.dp),
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colorScheme.onSurface),
-            cursorBrush = SolidColor(colorScheme.primary),
-            keyboardOptions = KeyboardOptions(
-                imeAction = if (enterToSend) ImeAction.Send else ImeAction.Default,
-            ),
-            keyboardActions = KeyboardActions(onSend = { submit() }),
-            maxLines = 6,
-            decorationBox = { innerTextField ->
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    if (text.isEmpty()) {
-                        Text(
-                            text = when {
-                                isEditing -> "修改输入..."
-                                isStreaming && sendWhileStreaming -> "补充消息..."
-                                slidesModeLabel != null -> "描述演示文稿的主题和要求…"
-                                else -> "输入消息..."
-                            },
-                            color = colorScheme.onSurfaceVariant.copy(alpha = 0.68f),
-                            style = MaterialTheme.typography.bodyLarge,
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().height(40.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (showAttachments) Box {
+                    RoundIconButton(
+                        icon = Icons.Filled.Add,
+                        contentDescription = "添加附件",
+                        selected = attachMenuOpen,
+                        enabled = toolsEnabled,
+                        onClick = { attachMenuOpen = true },
+                    )
+                    AttachmentMenu(
+                        expanded = attachMenuOpen,
+                        onDismiss = { attachMenuOpen = false },
+                        onTakePhoto = onTakePhoto,
+                        onPickImages = onPickImages,
+                        onPickFiles = onPickFiles,
+                        onCreateSlides = onCreateSlides,
+                        onOpenSlidesLibrary = onOpenSlidesLibrary,
+                        slidesActive = slidesModeLabel != null,
+                    )
+                }
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    if (voice != null && starter != null) androidx.compose.animation.AnimatedVisibility(
+                        visible = voiceMode,
+                        enter = fadeIn(MolaMotion.effects()),
+                        exit = fadeOut(MolaMotion.effects()),
+                    ) {
+                        VoiceBar(
+                            voice, voiceEnabled && voiceMode, starter,
+                            Modifier.fillMaxWidth().onGloballyPositioned { regions.bar = it.boundsInWindow() },
                         )
                     }
-                    innerTextField()
                 }
-            },
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (showAttachments) Box {
-                RoundIconButton(
-                    icon = Icons.Filled.Add,
-                    contentDescription = "添加附件",
-                    selected = attachMenuOpen,
-                    enabled = toolsEnabled,
-                    onClick = { attachMenuOpen = true },
-                )
-                AttachmentMenu(
-                    expanded = attachMenuOpen,
-                    onDismiss = { attachMenuOpen = false },
-                    onTakePhoto = onTakePhoto,
-                    onPickImages = onPickImages,
-                    onPickFiles = onPickFiles,
-                    onCreateSlides = onCreateSlides,
-                    onOpenSlidesLibrary = onOpenSlidesLibrary,
-                    slidesActive = slidesModeLabel != null,
-                )
-            }
-            Spacer(modifier = Modifier.weight(1f))
-            if (contextGauge != null) {
-                contextGauge()
-                Spacer(modifier = Modifier.width(6.dp))
-            }
-            Crossfade(
-                targetState = isStreaming && !(sendWhileStreaming && canSend),
-                animationSpec = com.molagpt.app.core.render.MolaMotion.standard(com.molagpt.app.core.render.MolaMotion.Medium),
-                label = "sendStop",
-            ) { streaming ->
-                if (streaming) {
-                    RoundIconButton(
-                        icon = Icons.Filled.Stop,
-                        contentDescription = "停止生成",
-                        selected = true,
-                        containerColor = colorScheme.error,
-                        contentColor = colorScheme.onError,
-                        onClick = onStop,
-                    )
-                } else {
-                    RoundIconButton(
-                        icon = Icons.AutoMirrored.Filled.Send,
-                        contentDescription = if (isStreaming) "补充消息" else "发送",
-                        selected = canSend,
-                        enabled = canSend,
-                        containerColor = if (canSend) colorScheme.primary else colorScheme.surfaceVariant,
-                        contentColor = if (canSend) colorScheme.onPrimary else colorScheme.onSurfaceVariant.copy(alpha = 0.54f),
-                        onClick = { submit() },
-                    )
+                contextGauge?.invoke()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (voice != null) {
+                        RoundIconButton(
+                            icon = if (voiceMode) Icons.Outlined.Keyboard else Icons.Outlined.Mic,
+                            contentDescription = if (voiceMode) "切换到文字输入" else "语音输入",
+                            selected = voiceMode,
+                            enabled = voiceMode || voiceEnabled,
+                            modifier = Modifier.onGloballyPositioned { regions.mic = it.boundsInWindow() },
+                            onClick = {
+                                when {
+                                    voiceMode -> {
+                                        voice.clearNotice()
+                                        focusAfterVoice = true
+                                        voice.voiceMode = false
+                                    }
+                                    voice.ready() -> {
+                                        focus.clearFocus()
+                                        voice.enterVoiceMode()
+                                    }
+                                    voice.setupOpen -> voice.setupOpen = false
+                                    else -> {
+                                        focus.clearFocus()
+                                        voice.openSetup()
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    // 语音模式没有发送键，生成中仍保留停止键；把 6dp 间距放进动画内避免首尾跳变。
+                    AnimatedVisibility(
+                        visible = !voiceMode || isStreaming,
+                        enter = fadeIn(MolaMotion.effects()) + expandHorizontally(MolaMotion.spatialSettle(), expandFrom = Alignment.Start),
+                        exit = fadeOut(MolaMotion.effects()) + shrinkHorizontally(MolaMotion.spatialSettle(), shrinkTowards = Alignment.Start),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (voice != null) Spacer(Modifier.width(6.dp))
+                            Crossfade(
+                                targetState = isStreaming && !(sendWhileStreaming && canSend),
+                                animationSpec = MolaMotion.effects(),
+                                label = "sendStop",
+                            ) { streaming ->
+                                if (streaming) {
+                                    RoundIconButton(
+                                        icon = Icons.Filled.Stop,
+                                        contentDescription = "停止生成",
+                                        selected = true,
+                                        containerColor = colorScheme.error,
+                                        contentColor = colorScheme.onError,
+                                        onClick = onStop,
+                                    )
+                                } else {
+                                    RoundIconButton(
+                                        icon = Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = if (isStreaming) "补充消息" else "发送",
+                                        selected = canSend,
+                                        enabled = canSend,
+                                        containerColor = if (canSend) colorScheme.primary else colorScheme.surfaceVariant,
+                                        contentColor = if (canSend) colorScheme.onPrimary else colorScheme.onSurfaceVariant.copy(alpha = 0.54f),
+                                        onClick = { submit() },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
+        }
         }
     }
 

@@ -1,7 +1,6 @@
 package com.molagpt.app.feature.settings
 
-import com.molagpt.app.core.network.UserAgentProvider
-import java.net.URL
+import com.molagpt.app.core.network.MolaPublicHttp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -24,12 +23,8 @@ data class MembershipProduct(val id: String, val name: String, val price: String
 
 suspend fun fetchMembershipProducts(): Result<List<MembershipProduct>> = withContext(Dispatchers.IO) {
     runCatching {
-        val conn = URL("https://chatgpt.wljay.cn/v2/api/auth/membership_products.php").openConnection()
-        conn.setRequestProperty("User-Agent", UserAgentProvider.FIXED_UA)
-        conn.setRequestProperty("X-MolaGPT-Client", UserAgentProvider.CLIENT_MARKER)
-        conn.connectTimeout = 10_000
-        conn.readTimeout = 10_000
-        val root = remoteFeedJson.parseToJsonElement(conn.getInputStream().bufferedReader().readText().trimStart(Char(0xFEFF))) as JsonObject
+        val text = MolaPublicHttp.get("https://chatgpt.wljay.cn/v2/api/auth/membership_products.php", 10, clientMarker = true)
+        val root = remoteFeedJson.parseToJsonElement(text) as JsonObject
         check((root["success"] as? JsonPrimitive)?.contentOrNull == "true")
         (root["products"] as JsonArray).map { item ->
             val product = item as JsonObject
@@ -56,11 +51,7 @@ data class SponsorsSnapshot(
 
 suspend fun fetchSponsors(): Result<SponsorsSnapshot> = withContext(Dispatchers.IO) {
     runCatching {
-        val conn = URL(CommunityUrls.SponsorsApiUrl).openConnection()
-        conn.setRequestProperty("User-Agent", UserAgentProvider.FIXED_UA)
-        conn.connectTimeout = 10_000
-        conn.readTimeout = 10_000
-        val text = conn.getInputStream().bufferedReader().readText().trimStart(Char(0xFEFF))
+        val text = MolaPublicHttp.get(CommunityUrls.SponsorsApiUrl, 10)
         val root = remoteFeedJson.parseToJsonElement(text) as? JsonObject
             ?: error("服务返回格式异常")
         val ec = (root["ec"] as? JsonPrimitive)?.intOrNull ?: 0

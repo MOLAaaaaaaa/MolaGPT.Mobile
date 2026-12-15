@@ -264,7 +264,7 @@ internal class ReaderSession(
 
 /** 阅读层。盖住整个聊天页（含顶栏、输入框），由 [AssistantReaderState.open] 触发。 */
 @Composable
-internal fun AssistantReaderOverlay(state: AssistantReaderState) {
+internal fun AssistantReaderOverlay(state: AssistantReaderState, onQuote: ((String) -> Unit)? = null) {
     val session = state.session ?: return
     val density = LocalDensity.current
     val clipboard = LocalClipboardManager.current
@@ -358,7 +358,8 @@ internal fun AssistantReaderOverlay(state: AssistantReaderState) {
                 modifier = Modifier.fillMaxSize(),
                 content = {
                     // 不用 LazyColumn：未组合的段落无法加入 SelectionContainer 的连续选区。
-                    SelectionContainer(Modifier.fillMaxSize()) {
+                    QuoteMenu(onQuote?.let { quote -> { text: String -> close(); quote(text) } }) { quoteMenu ->
+                    SelectionContainer(Modifier.fillMaxSize().then(quoteMenu)) {
                         Column(
                             Modifier
                                 .fillMaxSize()
@@ -412,6 +413,7 @@ internal fun AssistantReaderOverlay(state: AssistantReaderState) {
                                 )
                             }
                         }
+                    }
                     }
                 },
                 overlay = {

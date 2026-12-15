@@ -26,6 +26,7 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -53,6 +54,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.systemGestures
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -116,6 +118,8 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
@@ -161,6 +165,7 @@ private const val MAX_IMAGES_PER_PICK = 9
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
+    voice: VoiceInputController,
     enterToSend: Boolean,
     showAgentControlShortcut: Boolean,
     showImageWorkbenchShortcut: Boolean,
@@ -216,6 +221,7 @@ fun ChatScreen(
     val memoryProjection by viewModel.memoryProjection.collectAsStateWithLifecycle()
     val memoryHint by viewModel.memoryHint.collectAsStateWithLifecycle()
     val contextUsage by viewModel.contextUsage.collectAsStateWithLifecycle()
+    val quote by viewModel.quote.collectAsStateWithLifecycle()
     val serverAgents = remember(state.messages) {
         state.messages.flatMap { message ->
             val batches = com.molagpt.app.core.model.ServerSubagents.read(message.metadata)
@@ -560,6 +566,12 @@ fun ChatScreen(
     val systemGestureInsets = WindowInsets.systemGestures
     val layoutDirection = LocalLayoutDirection.current
     val drawerSwipeEnabled = !drawerOpen && !visualOverlayVisible && !reader.visible && slidesId == null
+    val voiceBlocked = !drawerSwipeEnabled || editingAssistantId != null || subagentPanelOpen || memoryPanelOpen
+    LaunchedEffect(voiceBlocked, state.editingMessage?.revision, state.inputEnabled) {
+        if (voiceBlocked || !state.inputEnabled || voice.recording?.target?.editRevision != state.editingMessage?.revision) {
+            voice.cancel()
+        }
+    }
     val drawerSwipeModifier = Modifier.pointerInput(drawerSwipeEnabled, density, layoutDirection) {
         if (!drawerSwipeEnabled) return@pointerInput
         val minimumDeadZone = 32.dp.toPx()
@@ -596,10 +608,41 @@ fun ChatScreen(
     ImagePreviewHost(modifier = modifier.fillMaxSize()) {
         CompositionLocalProvider(LocalVisualHost provides visualHost, LocalSubagentLinks provides subagentLinks, LocalServerToolActions provides toolActions) {
             Box(modifier = Modifier.fillMaxSize().onGloballyPositioned { chatCoordinates = it }) {
+                val hold = voice.recording?.takeIf { it.holding }
+                val holdTransition = updateTransition(hold, label = "voiceHold")
+                val holdFade = holdTransition.animateFloat(
+                    transitionSpec = { MolaMotion.effects() },
+                    label = "voiceHoldFade",
+                ) { if (it == null) 0f else 1f }
+                val holdMotion = holdTransition.animateFloat(
+                    transitionSpec = { MolaMotion.spatialSettle() },
+                    label = "voiceHoldMotion",
+                ) { if (it == null) 0f else 1f }
+                // 语音/文字切换期间冻结列表底距，避免每帧高度变化反复脏掉整屏 hazeSource。
+                var voiceModeSwitching by remember { mutableStateOf(false) }
+                var lastVoiceMode by remember { mutableStateOf(voice.voiceMode) }
+                LaunchedEffect(voice.voiceMode) {
+                    if (lastVoiceMode != voice.voiceMode) {
+                        lastVoiceMode = voice.voiceMode
+                        voiceModeSwitching = true
+                        kotlinx.coroutines.delay(220)
+                        voiceModeSwitching = false
+                    }
+                }
+                var rawBottomPx by remember { mutableIntStateOf(0) }
+                var settledBottomPx by remember { mutableIntStateOf(0) }
+                LaunchedEffect(rawBottomPx, voiceModeSwitching) {
+                    if (!voiceModeSwitching && rawBottomPx > 0) settledBottomPx = rawBottomPx
+                }
+                val navBottomDp = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+                val settledBottomDp = if (settledBottomPx > 0) with(density) { settledBottomPx.toDp() } else navBottomDp + 156.dp
+                // 松手立即处理录音，退场期间仅保留上一轮的画面。
+                val overlayRun = hold ?: holdTransition.currentState
                 MolaScaffold(
-                    modifier = Modifier.fillMaxSize().then(drawerSwipeModifier).then(
-                        if (visualOverlayVisible || reader.visible || slidesId != null) Modifier.clearAndSetSemantics { } else Modifier,
-                    ),
+                    modifier = Modifier.fillMaxSize()
+                        .then(drawerSwipeModifier).then(
+                            if (hold != null || visualOverlayVisible || reader.visible || slidesId != null) Modifier.clearAndSetSemantics { } else Modifier,
+                        ),
                     contentWindowInsets = WindowInsets.systemBars.only(
                         WindowInsetsSides.Top + WindowInsetsSides.Horizontal,
                     ),
@@ -688,22 +731,28 @@ fun ChatScreen(
             )
         },
         bottomBar = {
-          // 输入框浮在消息上方：背后一段软边缘铺到屏幕底，滚过手势条的正文渐隐而不是被色带切断。
-          // 全屏阅读打开时随之淡出、下沉。
+          // 输入框浮在消息上方：软边缘单独避开输入法区域，避免模糊键盘背后的不可见区域；
+          // 底栏与软边缘作为同级各自消费窗口边距，互不干扰。全屏阅读打开时随之淡出、下沉。
           Box(
               Modifier
+                  .onSizeChanged { rawBottomPx = it.height }
                   .onGloballyPositioned { reader.chromeBottom = it.positionInRoot().y }
                   .graphicsLayer {
                       val a = reader.chromeAlpha()
-                      alpha = a
+                      alpha = a * (1f - holdFade.value)
                       translationY = (1f - a) * 24.dp.toPx()
                   },
           ) {
-            MolaBottomEdge(Modifier.matchParentSize())
+            MolaBottomEdge(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .windowInsetsPadding(WindowInsets.ime.exclude(WindowInsets.navigationBars))
+                    .fillMaxWidth()
+                    .height(navBottomDp + 108.dp),
+            )
             // 底栏内边距 = ime 与 navigationBars 的**并集**（取较大者），再用 windowInsetsPadding 一次性消费：
             //  - 无键盘：等于导航栏高度，输入框浮在导航栏上方；
             //  - 键盘弹出：ime 已含底部系统栏区域，union 取 ime，逐帧跟随键盘动画，零额外动画层。
-            // 不能把 navigationBarsPadding()+imePadding() 链式叠加——那是两段 padding 相加，键盘弹出时会多垫一个导航栏高度。
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -802,6 +851,7 @@ fun ChatScreen(
                 }
                 Composer(
                     glass = true,
+                    voice = voice,
                     enabled = state.inputEnabled && contextUsage?.manualCompacting != true &&
                         !(viewModel.isSubmitting && state.editingMessage != null),
                     isStreaming = state.isStreaming,
@@ -878,6 +928,8 @@ fun ChatScreen(
                     },
                     onSend = viewModel::send,
                     onStop = viewModel::stop,
+                    quote = quote,
+                    onClearQuote = viewModel::clearQuote,
                     editingMessage = state.editingMessage,
                     onCancelEdit = viewModel::cancelEdit,
                     draftText = viewModel.draftText,
@@ -920,7 +972,7 @@ fun ChatScreen(
                             start = 16.dp,
                             end = 16.dp,
                             top = inner.calculateTopPadding() + 12.dp,
-                            bottom = inner.calculateBottomPadding() + 20.dp,
+                            bottom = settledBottomDp + 20.dp,
                         ),
                         onPickStyle = { style, brand -> viewModel.updateSlidesStyle(style, brand) },
                         onOpenLibrary = onOpenSlidesLibrary,
@@ -931,7 +983,10 @@ fun ChatScreen(
                         isByok = state.providerKind == ProviderKind.BYOK,
                         avatar = viewModel.personaAvatarFile(activePersona),
                         onOpenPersonaPicker = { personaSheetOpen = true },
-                        modifier = Modifier.fillMaxSize().padding(inner),
+                        modifier = Modifier.fillMaxSize().padding(
+                            top = inner.calculateTopPadding(),
+                            bottom = navBottomDp + 148.dp,
+                        ),
                         footer = if (showDesktopHint) {
                             { DesktopHint(onOpen = onOpenAgentControl, onDismiss = onDismissDesktopHint) }
                         } else {
@@ -945,9 +1000,9 @@ fun ChatScreen(
                         start = 16.dp,
                         end = 16.dp,
                         top = inner.calculateTopPadding() + 12.dp,
-                        bottom = inner.calculateBottomPadding() + 16.dp,
+                        bottom = settledBottomDp + 16.dp,
                     ),
-                    bottomOverlayPadding = inner.calculateBottomPadding(),
+                    bottomOverlayPadding = settledBottomDp,
                     messages = state.messages,
                     spend = state.spend.takeIf { state.providerKind == ProviderKind.BYOK },
                     models = state.models,
@@ -971,6 +1026,7 @@ fun ChatScreen(
                     compacting = state.compacting,
                     onCancelCompaction = viewModel::cancelCompaction,
                     reader = reader,
+                    onQuote = viewModel::setQuote,
                 )
             }
             if (state.isLoadingHistory && state.messages.isEmpty()) {
@@ -1036,6 +1092,16 @@ fun ChatScreen(
                         },
                         campSwitchStartsNewChat = !isBlankConversation,
                         slidesAllowedModelKeys = slidesComposer?.models,
+                    )
+                }
+
+                if (overlayRun != null) {
+                    val top = chatCoordinates?.positionInWindow()?.y ?: 0f
+                    VoiceHoldOverlay(
+                        run = overlayRun,
+                        downY = overlayRun.downWindowY - top,
+                        fade = { holdFade.value },
+                        motion = { holdMotion.value },
                     )
                 }
 
@@ -1118,7 +1184,7 @@ fun ChatScreen(
                     }
                 }
                 if (subagentPanelOpen) ServerSubagentSheet(serverAgents, subagentBatch) { subagentPanelOpen = false }
-                AssistantReaderOverlay(reader)
+                AssistantReaderOverlay(reader, onQuote = viewModel::setQuote)
                 val openSlidesId = slidesId?.takeIf { officialSlidesIdentityValid && slidesAllowed }
                 val slidesAccount = if (openSlidesId != null) viewModel.slidesAccount() else null
                 if (openSlidesId != null && slidesAccount != null) {

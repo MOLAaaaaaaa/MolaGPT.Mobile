@@ -22,6 +22,9 @@ import com.molagpt.app.core.network.MolaAuthExpiredException
 import com.molagpt.app.core.storage.ByokProviderRepository
 import com.molagpt.app.core.storage.AppSettings
 import com.molagpt.app.core.storage.CredentialStore
+import com.molagpt.app.core.storage.VOICE_API_KEY
+import com.molagpt.app.core.model.VoiceRoute
+import com.molagpt.app.core.network.VoiceClient
 import com.molagpt.app.core.storage.SettingsStore
 import com.molagpt.app.core.storage.SyncEngine
 import com.molagpt.app.core.storage.TracksToggle
@@ -53,6 +56,7 @@ class SettingsViewModel(
     molaLoginState: Flow<Boolean>,
     /** 「添加服务」里的 MolaGPT API：用账户会话取回或新建 API 密钥。 */
     private val authApi: AuthApi,
+    private val voiceClient: VoiceClient,
     initialSettings: AppSettings = AppSettings(),
     initialSignedIn: Boolean? = null,
 ) : ViewModel() {
@@ -105,6 +109,24 @@ class SettingsViewModel(
 
     fun setThemeMode(v: String) = viewModelScope.launch { store.setThemeMode(v) }
     fun setEnterToSend(v: Boolean) = viewModelScope.launch { store.setEnterToSend(v) }
+    fun setVoiceSendOnRelease(send: Boolean) = viewModelScope.launch { store.setVoiceSendOnRelease(send) }
+    fun setVoiceRoute(route: VoiceRoute) =
+        viewModelScope.launch { store.setVoiceRoute(route) }
+    fun setOfficialVoiceConsent(accepted: Boolean) = viewModelScope.launch { store.setOfficialVoiceConsent(accepted) }
+
+    /** 已保存密钥的末四位，用于确认是哪一把；没有密钥时为 null。 */
+    fun voiceKeySuffix() = credentialStore.loadSecret(VOICE_API_KEY)?.takeIf { it.isNotBlank() }?.takeLast(4)
+
+    suspend fun saveVoiceKey(input: String) = withContext(dispatchers.io) {
+        val key = input.trim()
+        voiceClient.verify(key)
+        credentialStore.saveSecret(VOICE_API_KEY, key, synchronous = true)
+        store.setVoiceRoute(VoiceRoute.CUSTOM)
+    }
+
+    suspend fun deleteVoiceKey() = withContext(dispatchers.io) {
+        credentialStore.saveSecret(VOICE_API_KEY, null, synchronous = true)
+    }
     fun setShowAgentControlShortcut(v: Boolean) =
         viewModelScope.launch { store.setShowAgentControlShortcut(v) }
     fun setShowImageWorkbenchShortcut(v: Boolean) =

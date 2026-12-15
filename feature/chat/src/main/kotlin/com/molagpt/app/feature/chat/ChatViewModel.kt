@@ -535,10 +535,48 @@ class ChatViewModel(
     private val currentAttachments
         get() = if (_editingMessage.value == null) draft.attachments else editAttachments
 
+    private val _quote = MutableStateFlow<String?>(null)
+    /** 从消息里选出的一段文字，作为引用块随下一条消息发出。 */
+    val quote = _quote.asStateFlow()
+
+    fun setQuote(text: String) {
+        _quote.value = text.trim()
+    }
+
+    fun clearQuote() {
+        _quote.value = null
+    }
+
     fun saveDraftText(text: String) {
         draft.byok = _conversationProviderKind.value == ProviderKind.BYOK
         draft.setText(text)
         savedState["draftText"] = text
+    }
+
+    internal fun voiceTarget(): VoiceTarget? {
+        if (sessionRepository.identity.value != openingIdentity) return null
+        val visible = modelsFlow.value.filter { it.providerKind == _conversationProviderKind.value && it.supportsChat }
+        val model = selectedModelFor(_selectedModel.value, _conversationProviderId.value, visible)
+        return VoiceTarget(
+            sessionId, openingIdentity.generation, _editingMessage.value?.revision, draft.textRevision,
+            model?.id, model?.providerId, _conversationProviderKind.value,
+            plain = draft.text.value.isBlank() && _quote.value == null && draft.attachments.value.isEmpty() &&
+                slidesComposer == null && _editingMessage.value == null && model != null && !model.loginRequired,
+        )
+    }
+
+    /** 在主线程一次性校验并写入，不等 Compose 重组。发送失败或受阻时保留已经写入的草稿。 */
+    internal fun commitVoiceTranscript(start: VoiceTarget, text: String, auto: Boolean, appendEdit: (String) -> Unit) {
+        val current = voiceTarget() ?: return
+        if (!start.sameDraft(current) || text.isBlank()) return
+        if (current.editRevision != null) {
+            appendEdit(text)
+            return
+        }
+        val submit = auto && start.canAutoSend(current) && !historyBlocked() && !historyConflict &&
+            !_manualCompacting.value && !isSubmitting && !backgroundStreams.isStreaming(sessionId)
+        saveDraftText(mergeVoiceText(draft.text.value, text))
+        if (submit) send(draft.text.value)
     }
     private val conversationFlow = sessionRepository.observe(sessionId)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -1305,10 +1343,11 @@ class ChatViewModel(
         if (historyBlocked()) return
         val bodyVersion = conversationFlow.value?.bodyVersion
         val editing = _editingMessage.value
-        val content = (if (editing == null) draft.text.value else text).trim()
+        val typed = (if (editing == null) draft.text.value else text).trim()
         val attachments = currentAttachments.value
         if (isSubmitting || backgroundStreams.isStreaming(sessionId)) return
-        if ((content.isEmpty() && attachments.isEmpty()) || attachments.any { !it.isReadyToSend }) return
+        if ((typed.isEmpty() && attachments.isEmpty()) || attachments.any { !it.isReadyToSend }) return
+        val content = withQuote(_quote.value, typed)
         // 手动压缩还没写完检查点时发送，两边会各自压一遍。
         if (_manualCompacting.value) return
         val visibleModels = modelsFlow.value.filter { it.providerKind == _conversationProviderKind.value && it.supportsChat }
@@ -1361,7 +1400,7 @@ class ChatViewModel(
                 // 用总条数判断会让首轮标题永远生成不出来。
                 val shouldGenerateTitle = historyBeforeEdit?.none { it.role == Role.USER }
                     ?: (chatRepository.userMessageCount(sessionId) == 0)
-                val titleSeed = content.ifBlank { attachments.firstOrNull()?.name ?: "附件" }
+                val titleSeed = typed.ifBlank { attachments.firstOrNull()?.name ?: "附件" }
                 val allowed = sessionRepository.ensure(
                     sessionId = sessionId,
                     title = titleFallback(titleSeed),
@@ -1440,6 +1479,7 @@ class ChatViewModel(
                     draft.attachments.update { files -> files.filterNot { it.id in sentIds } }
                     if (draft.clearText(submittedDraftRevision)) savedState["draftText"] = ""
                 }
+                _quote.value = null
                 startStream(
                     bodyVersion = bodyVersion,
                     modelId = modelId,

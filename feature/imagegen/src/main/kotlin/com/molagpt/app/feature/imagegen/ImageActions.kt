@@ -56,6 +56,7 @@ internal object ImageActions {
     fun readBytes(url: String): ByteArray? = runCatching {
         when {
             url.startsWith("file://") -> Uri.parse(url).path?.let { File(it).readBytes() }
+            url.startsWith("https://chatgpt.wljay.cn/") -> com.molagpt.app.core.network.MolaPublicHttp.image(url)
             url.startsWith("http://") || url.startsWith("https://") ->
                 (URL(url).openConnection() as HttpURLConnection).run {
                     connectTimeout = 20_000

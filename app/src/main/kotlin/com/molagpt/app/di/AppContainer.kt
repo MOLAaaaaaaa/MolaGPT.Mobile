@@ -126,6 +126,7 @@ class AppContainer(
 
     val credentialStore = CredentialStore(context)
     private val http: MolaHttp = MolaHttp(
+        connectivity = appContext.getSystemService(android.net.ConnectivityManager::class.java),
         userAgent = userAgent,
         enableLogging = isDebug,
         loadDeviceCookie = { credentialStore.loadSecret("molagpt.device_cookie") },
@@ -197,6 +198,11 @@ class AppContainer(
         )
 
     val authApi = AuthApi(http)
+    val voiceClient = com.molagpt.app.core.network.VoiceClient(
+        http,
+        log = { android.util.Log.i("MolaVoice", it) },
+    )
+    val voiceStandby = com.molagpt.app.feature.chat.VoiceStandby(applicationScope, voiceClient)
 
     private val altchaSolver = AltchaSolver(http.json)
 
@@ -817,6 +823,15 @@ class AppContainer(
     }
 
     init {
+        applicationScope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
+            combine(settingsFlow, credentialStore.historyIdentity, accountStatusCache.status) { settings, identity, status ->
+                identity.generation.takeIf {
+                    settings?.voiceOfficialConsent == true &&
+                        settings.voiceRoute != com.molagpt.app.core.model.VoiceRoute.CUSTOM &&
+                        status?.voice?.available == true && identity.owner != null
+                }
+            }.distinctUntilChanged().collect { voiceStandby.invalidateUnless(it) }
+        }
         if (isDebug) {
             Logger.sink = object : Logger.Sink {
                 override fun log(level: Logger.Level, tag: String, message: String, throwable: Throwable?) {
@@ -896,12 +911,28 @@ class AppContainer(
             }
         }
 
+        // 前台首刷由上面的回调触发，停留期间继续检查其他设备的会话变更。
+        applicationScope.launch {
+            combine(appForeground, credentialStore.historyIdentity, settingsFlow) { foreground, expected, settings ->
+                expected.takeIf { foreground && it.canSync && settings?.cloudSyncEnabled == true }
+            }.distinctUntilChanged().collectLatest { expected ->
+                if (expected == null) return@collectLatest
+                while (true) {
+                    delay(15_000)
+                    syncEngine.syncIfStale(expected)
+                }
+            }
+        }
+
         // 网络恢复后重新对账离线停止意图、在途流与跨端 Run。
         runCatching {
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
+                        applicationScope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                            voiceStandby.networkAvailable()
+                        }
                         val expected = credentialStore.historyIdentity.value
                         if (!expected.canReadOfficial) return
                         if (expected.canSync) applicationScope.launch { syncEngine.syncNow(expected) }

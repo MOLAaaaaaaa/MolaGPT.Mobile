@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.filled.Palette
@@ -43,6 +44,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import com.molagpt.app.core.render.MolaScaffold
+import com.molagpt.app.core.model.VoiceRoute
+import com.molagpt.app.core.network.officialSelectable
+import com.molagpt.app.core.network.voiceAllowanceText
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import com.molagpt.app.core.render.MolaTopBar
@@ -78,6 +82,7 @@ fun SettingsScreen(
     desktopStatus: String? = null,
     onOpenByokProviders: () -> Unit,
     onOpenByokTools: () -> Unit,
+    onOpenVoiceInput: () -> Unit,
     onOpenPersonaManagement: () -> Unit,
     onOpenLorebooks: () -> Unit,
     onOpenByokMemory: () -> Unit,
@@ -88,6 +93,7 @@ fun SettingsScreen(
 ) {
     val s by viewModel.settings.collectAsStateWithLifecycle()
     val byokProviders by viewModel.byokProviderList.collectAsStateWithLifecycle()
+    val account by viewModel.status.collectAsStateWithLifecycle()
 
     MolaScaffold(
         modifier = modifier.fillMaxSize(),
@@ -172,6 +178,19 @@ fun SettingsScreen(
             item { SectionTitle("外观与输入") }
             item {
                 SettingsGroup {
+                    SettingsEntryRow(
+                        icon = Icons.Outlined.Mic,
+                        title = "语音输入",
+                        subtitle = when {
+                            s.voiceRoute == VoiceRoute.CUSTOM ->
+                                if (viewModel.voiceKeySuffix() != null) "自备 API Key · 豆包语音" else "未配置"
+                            !loggedIn || !account?.voice.officialSelectable() -> "未配置"
+                            !s.voiceOfficialConsent -> "MolaGPT 语音识别 · 未授权"
+                            else -> "MolaGPT 语音识别 · " + voiceAllowanceText(true, account?.voice, withReset = false)
+                        },
+                        onClick = onOpenVoiceInput,
+                        showDivider = true,
+                    )
                     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                         SegmentedRow(
                             label = "主题",
@@ -400,7 +419,7 @@ private fun RoleplayCard(
 }
 
 @Composable
-private fun SettingsGroup(content: @Composable ColumnScope.() -> Unit) {
+internal fun SettingsGroup(content: @Composable ColumnScope.() -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp),
         shape = RoundedCornerShape(18.dp),

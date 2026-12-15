@@ -14,6 +14,7 @@ import com.molagpt.app.core.model.ProviderKind
 import com.molagpt.app.core.model.ResponseRegexRule
 import com.molagpt.app.core.model.ResponseRegexRules
 import com.molagpt.app.core.model.WebSearchProvider
+import com.molagpt.app.core.model.VoiceRoute
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -35,6 +36,9 @@ data class AppSettings(
     val defaultProviderId: String? = null,
     val throttleMs: Long = 16L,
     val enterToSend: Boolean = false,
+    val voiceRoute: VoiceRoute = VoiceRoute.OFFICIAL,
+    val voiceSendOnRelease: Boolean = true,
+    val voiceOfficialConsent: Boolean = false,
     /** 是否在聊天页顶栏显示 Agent 控制快捷按钮。 */
     val showAgentControlShortcut: Boolean = true,
     /** 首页「在手机上继续电脑上的对话」引导被用户关掉。 */
@@ -154,6 +158,9 @@ class SettingsStore(
             defaultProviderId = p[Keys.DEFAULT_PROVIDER_ID],
             throttleMs = p[Keys.THROTTLE_MS] ?: 16L,
             enterToSend = p[Keys.ENTER_TO_SEND] ?: false,
+            voiceRoute = VoiceRoute.entries.find { it.name == p[Keys.VOICE_ROUTE] } ?: VoiceRoute.OFFICIAL,
+            voiceSendOnRelease = p[Keys.VOICE_SEND] ?: true,
+            voiceOfficialConsent = p[Keys.VOICE_CONSENT] ?: false,
             showAgentControlShortcut = p[Keys.SHOW_AGENT_CONTROL_SHORTCUT] ?: true,
             desktopHintDismissed = p[Keys.DESKTOP_HINT_DISMISSED] ?: false,
             showImageWorkbenchShortcut = p[Keys.SHOW_IMAGE_WORKBENCH_SHORTCUT] ?: true,
@@ -224,6 +231,9 @@ class SettingsStore(
 
     suspend fun setThrottleMs(v: Long) = edit { it[Keys.THROTTLE_MS] = v }
     suspend fun setEnterToSend(v: Boolean) = edit { it[Keys.ENTER_TO_SEND] = v }
+    suspend fun setVoiceRoute(route: VoiceRoute) = edit { it[Keys.VOICE_ROUTE] = route.name }
+    suspend fun setVoiceSendOnRelease(send: Boolean) = edit { it[Keys.VOICE_SEND] = send }
+    suspend fun setOfficialVoiceConsent(accepted: Boolean) = edit { it[Keys.VOICE_CONSENT] = accepted }
     suspend fun setShowAgentControlShortcut(v: Boolean) = edit { it[Keys.SHOW_AGENT_CONTROL_SHORTCUT] = v }
     suspend fun setShowImageWorkbenchShortcut(v: Boolean) = edit { it[Keys.SHOW_IMAGE_WORKBENCH_SHORTCUT] = v }
     suspend fun setDesktopHintDismissed(v: Boolean) = edit { it[Keys.DESKTOP_HINT_DISMISSED] = v }
@@ -460,6 +470,9 @@ class SettingsStore(
         val DEFAULT_PROVIDER_ID = stringPreferencesKey("default_provider_id")
         val THROTTLE_MS = longPreferencesKey("throttle_ms")
         val ENTER_TO_SEND = booleanPreferencesKey("enter_to_send")
+        val VOICE_ROUTE = stringPreferencesKey("voice_route")
+        val VOICE_SEND = booleanPreferencesKey("voice_send_on_release")
+        val VOICE_CONSENT = booleanPreferencesKey("voice_official_consent")
         val SHOW_AGENT_CONTROL_SHORTCUT = booleanPreferencesKey("show_agent_control_shortcut")
         val SHOW_IMAGE_WORKBENCH_SHORTCUT = booleanPreferencesKey("show_image_workbench_shortcut")
         val DESKTOP_HINT_DISMISSED = booleanPreferencesKey("desktop_hint_dismissed")

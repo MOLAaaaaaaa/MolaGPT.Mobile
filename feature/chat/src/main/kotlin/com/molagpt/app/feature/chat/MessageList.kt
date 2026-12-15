@@ -119,6 +119,8 @@ internal fun MessageList(
     onCancelCompaction: () -> Unit = {},
     /** 全屏阅读；为空时不提供「选择」入口。 */
     reader: AssistantReaderState? = null,
+    /** 选中文字后菜单里的「引用」；为空时不提供。 */
+    onQuote: ((String) -> Unit)? = null,
     /** 远程对话页只读：回答由电脑生成，这里不提供重新生成。 */
     canRegenerate: Boolean = true,
     /** 仅手机本地的官方会话展示演示文稿产物卡（BYOK 与远程电脑页关闭）。 */
@@ -400,7 +402,8 @@ internal fun MessageList(
             RemoteFavicon(url, imgModifier)
         },
     ) {
-        Box(modifier = modifier.fillMaxSize()) {
+        QuoteMenu(onQuote) { quoteMenu ->
+        Box(modifier = modifier.fillMaxSize().then(quoteMenu)) {
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -652,6 +655,7 @@ internal fun MessageList(
                 scope.launch { listState.scrollToBottom(animated = true) }
             },
         )
+        }
         }
     }
 }

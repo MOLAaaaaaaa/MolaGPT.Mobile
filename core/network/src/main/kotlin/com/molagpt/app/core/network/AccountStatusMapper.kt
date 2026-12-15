@@ -1,6 +1,7 @@
 package com.molagpt.app.core.network
 
 import com.molagpt.app.core.model.AccountStatus
+import com.molagpt.app.core.model.VoiceAllowance
 import com.molagpt.app.core.model.CreditsInfo
 import com.molagpt.app.core.model.MembershipInfo
 import com.molagpt.app.core.model.WebSearchUsage
@@ -121,6 +122,14 @@ fun JsonObject.toAccountStatus(displayNameOf: (String) -> String? = { null }): A
         username = username,
         isDonor = membership?.isMember ?: (user?.get("is_donor").boolish() || credits?.tier in setOf("donor", "premium")),
         membership = membership,
+        voice = (user?.get("voice") as? JsonObject)?.let {
+            VoiceAllowance(
+                available = it["official_available"].boolish(),
+                reason = it["reason"]?.prim()?.contentOrNull,
+                remainingMs = it["remaining_audio_ms"]?.prim()?.longOrNull,
+                resetAt = it["reset_at"]?.prim()?.longOrNull,
+            )
+        },
         quotas = quotas,
         credits = credits,
         personalizedMemoryEnabled = (user?.get("settings") as? JsonObject)

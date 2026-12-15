@@ -372,6 +372,9 @@ object MarkdownParser {
 
     private data class PreparedInlineMath(val markdown: String, val inlineMath: InlineMathContext)
 
+    private val cjkBoundary = Regex("[㐀-鿿豈-﫿ぁ-ヿ가-힣]")
+    private val punctuation = Regex("[\\p{P}\\p{S}]")
+
     private fun extractInlineMath(src: String): PreparedInlineMath {
         val tokens = ArrayList<InlineMathToken>()
         val out = StringBuilder(src.length)
@@ -451,6 +454,19 @@ object MarkdownParser {
                 }
             }
 
+            // 让“这是**‘重点’**内容”两侧的 ** 都能参与匹配。临时字符只用于解析，
+            // 复用不会与原文冲突的公式前缀，代码和公式已在上面跳过。
+            if (src[i] == '*' && i > 0 && i + 2 < src.length && src[i + 1] == '*' &&
+                src[i - 1] != '*' && src[i + 2] != '*' && !isEscaped(src, i)
+            ) {
+                val before = src[i - 1].toString()
+                val after = src[i + 2].toString()
+                if (punctuation.matches(before) && cjkBoundary.matches(after)) out.append(markerStart).append('B')
+                out.append("**")
+                if (cjkBoundary.matches(before) && punctuation.matches(after)) out.append(markerStart).append('B')
+                i += 2
+                continue
+            }
             out.append(src[i])
             i++
         }
@@ -461,13 +477,14 @@ object MarkdownParser {
     }
 
     private fun appendTextAndInlineMath(
-        text: String,
+        raw: String,
         inlineMath: InlineMathContext,
         bold: Boolean,
         italic: Boolean,
         strike: Boolean,
         out: MutableList<MdInline>,
     ) {
+        val text = raw.replace(inlineMath.markerStart + "B", "")
         var emittedCursor = 0
         var searchCursor = 0
         while (searchCursor < text.length) {
@@ -607,7 +624,7 @@ object MarkdownParser {
     }
 
     private fun expandInlineMathMarkers(text: String, inlineMath: InlineMathContext): String {
-        var expanded = text
+        var expanded = text.replace(inlineMath.markerStart + "B", "")
         inlineMath.tokens.forEachIndexed { index, token ->
             expanded = expanded.replace(
                 "${inlineMath.markerStart}$index$INLINE_MATH_MARKER_END",
