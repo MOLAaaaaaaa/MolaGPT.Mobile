@@ -119,6 +119,7 @@ internal fun ConversationEntity.toDomain(): Conversation = Conversation(
     byokMemoryEnabled = byokMemoryEnabled,
     byokConversationRecallEnabled = byokConversationRecallEnabled,
     byokMemoryWatermarkAt = byokMemoryWatermarkAt,
+    thinking = thinking,
     needsCloudBody = needsCloudBody,
     bodyVersion = bodyVersion,
     remoteVersion = remoteVersion,
@@ -146,6 +147,7 @@ internal fun Conversation.toEntity(): ConversationEntity = ConversationEntity(
     byokMemoryEnabled = byokMemoryEnabled,
     byokConversationRecallEnabled = byokConversationRecallEnabled,
     byokMemoryWatermarkAt = byokMemoryWatermarkAt,
+    thinking = thinking,
 )
 
 // ── BYOK 本地记忆 ───────────────────────────────────────────────────────────

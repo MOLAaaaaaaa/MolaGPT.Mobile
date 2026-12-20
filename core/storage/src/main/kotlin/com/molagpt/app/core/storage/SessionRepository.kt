@@ -134,6 +134,17 @@ class SessionRepository(
             conversationDao.rename(sessionId, title, System.currentTimeMillis(), expected == identity.value && expected.canReadOfficial)
         }
 
+    suspend fun updateThinking(sessionId: String, choice: com.molagpt.app.core.model.ConversationThinking, expected: HistoryIdentity) =
+        database.withTransaction {
+            if (identity.value != expected || !expected.canReadOfficial) return@withTransaction
+            val row = conversationDao.officialById(sessionId) ?: return@withTransaction
+            if (row.deletedAt != null || (row.thinking?.updatedAt ?: 0) >= choice.updatedAt) return@withTransaction
+            conversationDao.update(row.copy(
+                thinking = choice,
+                syncChanges = row.syncChanges or CloudChange.THINKING, localRevision = row.localRevision + 1,
+            ))
+        }
+
     suspend fun updateModel(
         sessionId: String,
         model: String?,

@@ -39,6 +39,13 @@ data class Conversation(
     val bodyVersion: Long? = null,
     val remoteVersion: Long? = null,
     val remoteContentRev: String? = null,
+    val thinking: ConversationThinking? = null,
+)
+
+data class ConversationThinking(
+    val enabled: Boolean,
+    val effort: String?,
+    val updatedAt: Long,
 )
 
 /** 侧边栏会话来源筛选。电脑 Work 会话不存入本地会话表，由侧边栏单独合并。 */

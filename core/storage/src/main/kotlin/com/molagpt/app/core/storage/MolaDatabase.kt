@@ -51,7 +51,7 @@ import com.molagpt.app.core.storage.entity.StreamTaskEntity
         ImageRunEntity::class,
         ImageVersionEntity::class,
     ],
-    version = 23,
+    version = 24,
     exportSchema = true,
 )
 abstract class MolaDatabase : RoomDatabase() {
@@ -72,8 +72,16 @@ abstract class MolaDatabase : RoomDatabase() {
                 .addMigrations(object : Migration(19, 20) {
                     override fun migrate(db: SupportSQLiteDatabase) = wireHistoryStore.migrate(db)
                 })
-                .addMigrations(MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23)
+                .addMigrations(MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24)
                 .build()
+
+        private val MIGRATION_23_24 = object : Migration(23, 24) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE conversations ADD COLUMN thinking_enabled INTEGER")
+                db.execSQL("ALTER TABLE conversations ADD COLUMN thinking_effort TEXT")
+                db.execSQL("ALTER TABLE conversations ADD COLUMN thinking_updatedAt INTEGER")
+            }
+        }
 
         private val MIGRATION_22_23 = object : Migration(22, 23) {
             override fun migrate(db: SupportSQLiteDatabase) {

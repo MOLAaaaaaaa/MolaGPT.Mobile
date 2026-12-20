@@ -58,6 +58,8 @@ data class ConversationEntity(
     @ColumnInfo(defaultValue = "NULL") val bodyFingerprint: String? = null,
     @ColumnInfo(defaultValue = "NULL") val contentRev: String? = null,
     @ColumnInfo(defaultValue = "NULL") val remoteContentRev: String? = null,
+    @androidx.room.Embedded(prefix = "thinking_")
+    val thinking: com.molagpt.app.core.model.ConversationThinking? = null,
 ) {
     val needsCloudBody: Boolean
         get() = placeholder ||

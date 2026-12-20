@@ -29,6 +29,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.longOrNull
+import com.molagpt.app.core.model.ConversationThinking
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -309,7 +311,10 @@ class SyncEngine(
                         val (mergedJson, needsReupload) = mergeConflictMessages(latest.messages, body, targetRunId)
                         baseRev = latest.meta.contentRev ?: itemRev
                         if (!needsReupload || baseRev.isNullOrEmpty()) return@withLock PushOutcome(PushStatus.CONFLICT)
-                        metadata = latest.meta.raw
+                        metadata = buildJsonObject {
+                            latest.meta.raw.forEach { (key, value) -> put(key, value) }
+                            newerThinking(row, latest.meta)?.let { put("thinking", SyncMapper.thinkingJson(it)) }
+                        }
                         body = mergedJson
                     }
                     else -> {
@@ -510,12 +515,13 @@ class SyncEngine(
                             sessionId = id, title = meta.title, model = meta.model,
                             createdAt = meta.createdAt, updatedAt = meta.version,
                             pinned = meta.pinned ?: false, visibleInList = true, placeholder = true,
-                            remoteVersion = meta.version,
+                            remoteVersion = meta.version, thinking = meta.thinking,
                             remoteContentRev = meta.contentRev,
                         ),
                     )
                 } else if (local.deletedAt == null &&
                     (local.remoteVersion == null || meta.version > local.remoteVersion ||
+                        (meta.thinking?.updatedAt ?: 0) > (local.thinking?.updatedAt ?: 0) ||
                         (meta.contentRev != null && local.contentRev != meta.contentRev))
                 ) {
                     if (hasActiveStream(id)) {
@@ -523,7 +529,7 @@ class SyncEngine(
                         continue
                     }
                     conversations.update(
-                        if (local.hasBodyChanges) local.copy(remoteVersion = meta.version, remoteContentRev = meta.contentRev ?: local.remoteContentRev)
+                        if (local.hasBodyChanges) local.copy(thinking = newerThinking(local, meta), remoteVersion = meta.version, remoteContentRev = meta.contentRev ?: local.remoteContentRev)
                         else merge(local, meta),
                     )
                 }
@@ -604,18 +610,21 @@ class SyncEngine(
                 }
             }
             val now = System.currentTimeMillis()
-            val baseRev: String? = row.contentRev ?: if (remote == null && row.remoteVersion == null) "" else null
+            val thinkingOnly = body == null && row.syncChanges == CloudChange.THINKING
+            val baseRev = if (body == null) remote?.contentRev ?: row.remoteContentRev
+                else row.contentRev ?: if (remote == null && row.remoteVersion == null) "" else null
             // With base_content_rev, server checks body hash CAS directly (allows same-second updates).
-            val version = if (baseRev != null) maxOf(row.updatedAt, now)
+            val version = if (thinkingOnly) remote?.version ?: row.updatedAt else if (baseRev != null) maxOf(row.updatedAt, now)
                 else if (remote == null) row.updatedAt else (remote.version / 1_000 + 1) * 1_000
-            if (baseRev == null && version > now) continue
+            if (!thinkingOnly && baseRev == null && version > now) continue
             val metadata = outgoingMeta(row, remote, version)
             if (!transaction(session.identity) { matches(row) }) continue
             val convId = SyncMapper.conversationIdOf(id)
             val sent = syncApi.fullSync(session.jwt, payload(cursor, JsonArray(listOf(buildJsonObject {
                 put("metadata", metadata)
                 put("messages", body ?: JsonArray(emptyList()))
-                if (body != null && baseRev != null) put("base_content_rev", baseRev)
+                if (thinkingOnly) put("thinking_only", true)
+                else if (baseRev != null) put("base_content_rev", baseRev)
             }))))
             if (sent?.get("success") != JsonPrimitive(true)) {
                 valid = false
@@ -626,8 +635,9 @@ class SyncEngine(
             val itemRev = itemResult?.string("content_rev")
             when (itemStatus) {
                 "ok", "unchanged_same_body" -> {
-                    val parsedMeta = parseMetadata(metadata)?.copy(contentRev = itemRev ?: row.contentRev)
-                    val verified = body?.let(::fingerprint) ?: row.bodyFingerprint
+                    val parsedMeta = parseMetadata(metadata)?.copy(contentRev = itemRev ?: remote?.contentRev ?: row.contentRev)
+                    val verified = if (body != null) fingerprint(body)
+                        else row.bodyFingerprint.takeIf { !row.needsCloudBody && (itemRev == null || itemRev == row.contentRev) }
                     if (parsedMeta != null) confirm(session.identity, row, parsedMeta, verified)
                     if (itemStatus == "ok") pushedChanges = true
                 }
@@ -682,8 +692,12 @@ class SyncEngine(
         }
     }
 
+    private fun newerThinking(local: ConversationEntity, cloud: RemoteMeta): ConversationThinking? =
+        cloud.thinking?.takeIf { it.updatedAt >= (local.thinking?.updatedAt ?: 0) } ?: local.thinking
+
     private fun merge(local: ConversationEntity, cloud: RemoteMeta): ConversationEntity =
         local.copy(
+            thinking = newerThinking(local, cloud),
             title = if (local.changed(CloudChange.TITLE or CloudChange.LEGACY)) local.title else cloud.title,
             model = if (local.changed(CloudChange.MODEL or CloudChange.LEGACY)) local.model else cloud.model,
             pinned = if (local.changed(CloudChange.PIN or CloudChange.LEGACY)) local.pinned else
@@ -697,6 +711,7 @@ class SyncEngine(
         if (remote == null) SyncMapper.conversationMetadata(row.copy(updatedAt = version))
         else buildJsonObject {
             remote.raw.forEach { (key, value) -> put(key, value) }
+            newerThinking(row, remote)?.let { put("thinking", SyncMapper.thinkingJson(it)) }
             put("updated_at", SyncMapper.formatIso(version))
             if (row.changed(CloudChange.TITLE) || row.changed(CloudChange.LEGACY)) put("title", row.title)
             if (row.changed(CloudChange.MODEL) || row.changed(CloudChange.LEGACY)) put("model", row.model ?: "auto")
@@ -768,7 +783,13 @@ class SyncEngine(
     private data class RemoteMeta(
         val id: String, val title: String, val model: String?, val pinned: Boolean?,
         val version: Long, val createdAt: Long, val raw: JsonObject, val contentRev: String? = null,
-    )
+    ) {
+        val thinking = (raw["thinking"] as? JsonObject)?.let { value ->
+            val on = (value["enabled"] as? JsonPrimitive)?.booleanOrNull ?: return@let null
+            val stamp = (value["updated_at"] as? JsonPrimitive)?.longOrNull ?: return@let null
+            ConversationThinking(on, (value["effort"] as? JsonPrimitive)?.takeIf { it.isString }?.content, stamp)
+        }
+    }
     private data class Detail(val meta: RemoteMeta, val messages: JsonArray)
     private data class Pull(
         val rows: Map<String, RemoteMeta>,

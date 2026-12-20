@@ -150,6 +150,13 @@ object SyncMapper {
         put("updated_at", formatIso(c.updatedAt))
         put("model", c.model ?: "auto")
         put("pinned", c.pinned)
+        c.thinking?.let { put("thinking", thinkingJson(it)) }
+    }
+
+    fun thinkingJson(choice: com.molagpt.app.core.model.ConversationThinking) = buildJsonObject {
+        put("enabled", choice.enabled)
+        choice.effort?.let { put("effort", it) }
+        put("updated_at", choice.updatedAt)
     }
 
     /**

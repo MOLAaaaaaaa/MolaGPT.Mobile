@@ -64,6 +64,8 @@ import com.molagpt.app.core.storage.RetryAttempts
 import com.molagpt.app.core.storage.SessionRepository
 import com.molagpt.app.core.storage.SkillRepository
 import com.molagpt.app.core.storage.SyncEngine
+import com.molagpt.app.core.model.ConversationThinking
+import com.molagpt.app.core.model.ThinkingKinds
 import com.molagpt.app.core.storage.SyncMapper
 import com.molagpt.app.feature.file.AttachmentEncoder
 import com.molagpt.app.feature.file.AttachmentStore
@@ -261,14 +263,17 @@ class ChatViewModel(
         )
     }
 
-    internal fun exitSlidesMode() { slidesComposer = null }
+    internal fun exitSlidesMode() {
+        slidesComposer = null
+        uiState.value.selectedModel?.let { adaptThinkingStateTo(it) }
+    }
 
     private fun applySlidesReasoning(model: ProviderModel) {
         val levels = model.thinkingConfig?.let { com.molagpt.app.core.model.ThinkingKinds.resolveEffortLevels(it) }.orEmpty()
         val preferred = if (model.molaGptModelKey == "qwen36p") "xhigh" else "high"
-        setUseThinking(true)
+        _useThinking.value = true
         val effort = preferred.takeIf { it in levels } ?: "high".takeIf { it in levels }
-        if (effort != null) setReasoningEffort(effort)
+        if (effort != null) _reasoningEffort.value = effort
     }
     /** 打开本对话时的账户；登录账户变化后为 null，编辑器随即停止读写云端。 */
     internal fun slidesAccount(): String? =
@@ -520,6 +525,7 @@ class ChatViewModel(
     private val _authExpired = MutableStateFlow(false)
     private val _enabledTools = MutableStateFlow(tools)
     // 推理开关/强度为**运行时**会话级状态（初值取自设置）：composer 可即时切换，不回写设置。
+    private var conversationThinking: ConversationThinking? = null
     private val _useThinking = MutableStateFlow(useThinking)
     private val _reasoningEffort = MutableStateFlow(reasoningEffort)
     /** 本次回复未检测到推理内容时的自校正提示（低置信配置更易触发）。 */
@@ -1032,10 +1038,17 @@ class ChatViewModel(
         // 模型列表异步就绪 / 切换模型后，把推理开关与档位适配到当前模型
         // （覆盖「恢复会话早于模型加载」导致 adaptThinkingStateTo 从未运行、K3 常开态/档位未生效的场景）。
         viewModelScope.launch {
-            uiState
-                .map { it.selectedModel }
-                .distinctUntilChanged { a, b -> a?.id == b?.id && a?.thinkingConfig == b?.thinkingConfig }
-                .collect { m -> m?.let { adaptThinkingStateTo(it) } }
+            combine(
+                uiState.map { it.selectedModel }.distinctUntilChanged(),
+                conversationFlow.map { it?.thinking }.distinctUntilChanged(),
+                settingsFlow.map { it?.takeIf { s -> s.hasThinkingPreference }?.let { s -> s.useThinking to s.reasoningEffort } }
+                    .distinctUntilChanged(),
+            ) { model, saved, _ -> model to saved }.collect { (model, saved) ->
+                if (saved != null && saved.updatedAt >= (conversationThinking?.updatedAt ?: 0)) {
+                    conversationThinking = saved
+                }
+                model?.let { adaptThinkingStateTo(it) }
+            }
         }
     }
 
@@ -1099,6 +1112,18 @@ class ChatViewModel(
      */
     private fun adaptThinkingStateTo(model: ProviderModel) {
         val tc = model.thinkingConfig
+        if (model.providerKind == ProviderKind.MOLAGPT) {
+            if (slidesComposer != null) return
+            val choice = conversationThinking
+            val legacy = settingsFlow.value?.takeIf { it.hasThinkingPreference }
+            val enabled = choice?.enabled ?: legacy?.useThinking
+                ?: (tc != null && tc.defaultEffort != "none")
+            _useThinking.value = tc?.alwaysOn == true || (model.supportsThinking && enabled)
+            if (tc != null) {
+                _reasoningEffort.value = ThinkingKinds.resolveEffort(tc, choice?.effort ?: legacy?.reasoningEffort)
+            }
+            return
+        }
         val kind = tc?.kind ?: com.molagpt.app.core.model.ThinkingParamKind.NONE
         if (tc == null || kind == com.molagpt.app.core.model.ThinkingParamKind.NONE) {
             if (!model.supportsReasoningEffort && !model.supportsThinking) {
@@ -1170,11 +1195,27 @@ class ChatViewModel(
         } == true
         if (alwaysOn && !enabled) return
         _useThinking.value = enabled
+        rememberThinking()
         if (!enabled) dismissReasoningMismatchHint()
     }
 
     fun setReasoningEffort(effort: String) {
         _reasoningEffort.value = effort
+        rememberThinking()
+    }
+
+    private fun rememberThinking() {
+        val model = uiState.value.selectedModel ?: return
+        if (model.providerKind != ProviderKind.MOLAGPT) return
+        val choice = ConversationThinking(
+            _useThinking.value, if (model.supportsReasoningEffort) _reasoningEffort.value else conversationThinking?.effort,
+            maxOf(System.currentTimeMillis(), (conversationThinking?.updatedAt ?: 0) + 1),
+        )
+        conversationThinking = choice
+        viewModelScope.launch {
+            sessionRepository.updateThinking(sessionId, choice, openingIdentity)
+            syncEngine.schedulePush(sessionId)
+        }
     }
 
     fun dismissReasoningMismatchHint() {
@@ -1415,6 +1456,9 @@ class ChatViewModel(
                     return@launch
                 }
                 sessionRepository.updateModel(sessionId, modelId, selectedModel.providerId, selectedModel.providerKind, openingIdentity)
+                if (selectedModel.providerKind == ProviderKind.MOLAGPT) {
+                    conversationThinking?.let { sessionRepository.updateThinking(sessionId, it, openingIdentity) }
+                }
                 // 会话行到这里才第一次落库。用户在首轮之前关掉的记忆开关必须跟着写进去——
                 // 否则进程重建后它会退回全局开关，用户以为关着的记忆又开了。
                 persistMemoryOverrides()
@@ -2165,6 +2209,7 @@ class ChatViewModel(
 
     private suspend fun restoreConversationModel(): Boolean {
         val conversation = sessionRepository.get(sessionId) ?: return false
+        conversation.thinking?.let { if (it.updatedAt > (conversationThinking?.updatedAt ?: 0)) conversationThinking = it }
         if (!manuallySelectedModel) {
             _conversationProviderId.value = conversation.providerId ?: ProviderIds.MOLAGPT
             _conversationProviderKind.value = conversation.providerKind

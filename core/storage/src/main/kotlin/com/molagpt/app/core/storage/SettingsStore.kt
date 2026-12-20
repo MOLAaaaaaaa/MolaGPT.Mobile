@@ -46,6 +46,7 @@ data class AppSettings(
     /** 是否在聊天页顶栏显示图像工作台快捷按钮。 */
     val showImageWorkbenchShortcut: Boolean = true,
     val useThinking: Boolean = false,
+    val hasThinkingPreference: Boolean = false,
     val reasoningEffort: String = "medium",
     val toolNetwork: Boolean = true,
     val toolSteel: Boolean = true,
@@ -165,6 +166,7 @@ class SettingsStore(
             desktopHintDismissed = p[Keys.DESKTOP_HINT_DISMISSED] ?: false,
             showImageWorkbenchShortcut = p[Keys.SHOW_IMAGE_WORKBENCH_SHORTCUT] ?: true,
             useThinking = p[Keys.USE_THINKING] ?: false,
+            hasThinkingPreference = p[Keys.USE_THINKING] != null,
             reasoningEffort = p[Keys.REASONING_EFFORT] ?: "medium",
             toolNetwork = p[Keys.TOOL_NETWORK] ?: true,
             toolSteel = p[Keys.TOOL_STEEL] ?: true,
