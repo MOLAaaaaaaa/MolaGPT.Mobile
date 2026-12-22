@@ -18,12 +18,18 @@ import com.molagpt.app.core.model.RemoteModelChoice
 import com.molagpt.app.core.model.RemoteModelGroup
 import com.molagpt.app.core.model.RemotePersona
 import com.molagpt.app.core.model.RemoteSettings
+import com.molagpt.app.core.model.PendingUserQuestion
+import com.molagpt.app.core.model.UserQuestion
+import com.molagpt.app.core.model.UserQuestionAnswer
 import com.molagpt.app.core.model.Role
 import com.molagpt.app.core.model.UploadStatus
 import com.molagpt.app.core.network.DesktopPush
 import com.molagpt.app.core.network.DesktopRemoteException
 import com.molagpt.app.core.network.DesktopRemoteService
+import com.molagpt.app.core.network.DesktopUserQuestions
 import com.molagpt.app.core.network.RemoteDesktopChannel
+import com.molagpt.app.core.network.UserQuestionSnapshot
+import com.molagpt.app.core.network.UserQuestionsOpen
 import com.molagpt.app.feature.chat.StreamRenderPacing
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -74,6 +80,10 @@ data class RemoteConversationUiState(
     val hasOlder: Boolean = false,
     val loadingOlder: Boolean = false,
     val approvals: List<RemoteApproval> = emptyList(),
+    /** 当前会话唯一尚未处理的结构化提问；断线或切会话后保留本端草稿与页码。 */
+    val pendingQuestion: RemotePendingQuestionUi? = null,
+    /** 仅来自电脑 open 的 userQuestionsV1 声明；从不根据消息或计数推断。 */
+    val userQuestionsSupported: Boolean = false,
     /** 显示的是本机缓存，何时保存的。 */
     val cachedAtMs: Long? = null,
     val unpaired: Boolean = false,
@@ -98,6 +108,17 @@ data class RemoteConversationUiState(
 /** 草稿可选的角色，来自电脑。 */
 data class RemoteDraftUi(val personas: List<RemotePersona>, val personaId: String?)
 
+data class RemotePendingQuestionUi(
+    val pending: PendingUserQuestion,
+    /** 收到载荷或最近一次单调时钟刷新后的剩余毫秒；零即本机停止作答。 */
+    val remainingMs: Long,
+    val page: Int = 0,
+    val drafts: Map<String, UserQuestionDraft> = emptyMap(),
+    val submitting: Boolean = false,
+) {
+    val expired: Boolean get() = remainingMs <= 0
+}
+
 data class RemoteAgentPage(
     val agentId: String,
     val activities: List<RemoteAgentActivity> = emptyList(),
@@ -115,7 +136,7 @@ data class RemoteAgentPage(
 class RemoteConversationViewModel(
     private val service: RemoteDesktopChannel,
     private val cache: DesktopSnapshotCache,
-    private val files: RemoteAttachmentFiles,
+    private val files: RemoteAttachmentStorage,
     private val machineId: String,
     existingConversationId: String?,
     private val dispatchers: DispatcherProvider,
@@ -124,6 +145,10 @@ class RemoteConversationViewModel(
     private val draftModelId: String? = null,
     /** 消息已交给电脑：用于在回合结束时提醒。 */
     private val onSent: (conversationId: String) -> Unit = {},
+    /** 默认随应用进程共享；测试传独立实例即可按 key 验证隔离。 */
+    private val questionDrafts: RemoteQuestionDraftStore = RemoteQuestionDraftStore.shared,
+    /** 单调时钟（毫秒），只用于倒计时；测试可注入与虚拟时间同步的时钟。 */
+    private val elapsedRealtimeMs: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : ViewModel() {
     /** 草稿的 id 由手机生成，重发时电脑据此认出已建好的对话。 */
     private val conversationId: String = existingConversationId ?: newConversationId()
@@ -141,6 +166,8 @@ class RemoteConversationViewModel(
     private var opened = false
     private var openJob: Job? = null
     private val openingPushes = mutableListOf<DesktopPush>()
+    /** 后台续订中：界面仍保持 live，期间到达的推送先缓冲，快照回来后再按序应用。 */
+    private var quietOpening = false
     private var saveJob: Job? = null
 
     /** 正在逐字放出的回答：消息 id → 进度。见 [trackReveal]。 */
@@ -192,6 +219,13 @@ class RemoteConversationViewModel(
 
     private val outgoing = mutableListOf<Outgoing>()
     private val uploadLock = Mutex()
+
+    private var questionTicker: Job? = null
+    private var questionDeadlineMonoMs = 0L
+    /** 同一请求到零后只自动重取一次快照，防止定时刷新循环发 open。 */
+    private var expiredSyncedFor: String? = null
+    /** 本进程本会话中已经处理过的请求 ID；乱序响应和迟到推送不能复活旧卡片。 */
+    private val endedQuestionIds = LinkedHashSet<String>()
 
     private val _state = MutableStateFlow(RemoteConversationUiState())
     val state: StateFlow<RemoteConversationUiState> = _state.asStateFlow()
@@ -260,27 +294,37 @@ class RemoteConversationViewModel(
                 )
             }
         } else {
+            if (error.code in listOf("unpaired", "not_found", "auth")) clearPendingQuestion()
             publish { it.copy(opening = false, retrying = false, unpaired = error.code == "unpaired", notice = error.message) }
         }
     }
 
-    private fun open() {
+    private fun open(noticeAfterOpen: String? = null, quiet: Boolean = false) {
         openJob?.cancel()
-        opened = false
         openingPushes.clear()
         agentJob?.cancel()
         agentWatch = null
         pendingAgentPushes.clear()
-        publish { it.copy(live = false, opening = true) }
+        quietOpening = quiet
+        if (!quiet) {
+            opened = false
+            publish { it.copy(live = false, opening = true) }
+        }
         openJob = viewModelScope.launch {
             try {
-                val data = service.request(machineId, "open", buildJsonObject {
+                val data = service.request(machineId, "open", DesktopUserQuestions.withCapability(buildJsonObject {
                     put("conversationId", conversationId)
                     put("limit", 30)
-                })
+                }))
                 conversation = data["conversation"] as? JsonObject ?: JsonObject(emptyMap())
+                val snapshotMessages = (data["messages"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+                val firstSnapshotId = snapshotMessages.firstOrNull()?.string("id")
+                val anchor = if (firstSnapshotId == null) -1 else raw.indexOfFirst { it.string("id") == firstSnapshotId }
+                // 静默续订不打断正在翻看的历史：保留快照窗口之前的本机旧消息。
+                val older = if (quiet && anchor > 0) raw.take(anchor) else emptyList()
                 raw.clear()
-                raw += (data["messages"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+                raw += older
+                raw += snapshotMessages
                 optimistic.removeAll { pending -> pending.messageId != null && raw.any { it.string("id") == pending.messageId } }
                 seq = data.long("seq") ?: 0
                 opened = true
@@ -291,6 +335,7 @@ class RemoteConversationViewModel(
                     .mapNotNull { (it as? JsonObject)?.let(DesktopRemoteService::parseApproval) }
                 val tasks = data["tasks"] as? JsonObject
                 val receivedAt = monotonicMs()
+                applyQuestionSnapshot(DesktopUserQuestions.parseOpen(data, conversationId), receivedAt)
                 publish {
                     it.copy(
                         live = true,
@@ -301,13 +346,14 @@ class RemoteConversationViewModel(
                         hasOlder = data.bool("hasOlder") == true,
                         approvals = approvals,
                         unpaired = false,
-                        notice = null,
+                        notice = if (quiet) it.notice else noticeAfterOpen,
                         tasksSupported = tasks != null,
                         runningTasks = RemoteTasks.parseRunning(tasks, receivedAt),
                         agents = RemoteTasks.parseAgents(tasks, receivedAt),
                         agentPage = it.agentPage.takeIf { tasks != null },
                     )
                 }
+                quietOpening = false
                 val pending = openingPushes.toList()
                 openingPushes.clear()
                 for (push in pending) {
@@ -317,8 +363,18 @@ class RemoteConversationViewModel(
                 _state.value.agentPage?.let { openAgent(it.agentId) }
                 scheduleSave()
             } catch (error: DesktopRemoteException) {
+                quietOpening = false
                 openingPushes.clear()
-                onOpenFailed(error)
+                // 后台续订失败不把正常界面切成离线，也不显示提示；下一轮续订再试。
+                if (quiet) {
+                    // 中继回收时手机旧连接的帧可能丢失；匿名方向密钥的序号严格递增，Desktop 会把下一帧
+                    // 判成鉴权失败并丢弃整个 peer，此后仅重发 open 只会一直失败。重建一次匿名握手才能复原。
+                    if (error.code in listOf("timeout", "disconnected") && service.link.value == DesktopLinkState.Connected) {
+                        service.reconnectNow()
+                    }
+                } else {
+                    onOpenFailed(error)
+                }
             }
         }
     }
@@ -356,7 +412,7 @@ class RemoteConversationViewModel(
     }
 
     private fun onPush(push: DesktopPush) {
-        if (!drafting && _state.value.opening) {
+        if (!drafting && (_state.value.opening || quietOpening)) {
             openingPushes += push
             return
         }
@@ -374,6 +430,7 @@ class RemoteConversationViewModel(
                 conversation = JsonObject(conversation + buildMap {
                     push.data["busy"]?.let { put("busy", it) }
                     push.data["title"]?.let { put("title", it) }
+                    push.data["pendingQuestions"]?.let { put("pendingQuestions", it) }
                 })
                 awaitingReply?.let { awaiting ->
                     when (push.data.bool("busy")) {
@@ -390,6 +447,8 @@ class RemoteConversationViewModel(
             "resolved" -> push.data.string("requestId")?.let { id ->
                 publish { state -> state.copy(approvals = state.approvals.filterNot { it.requestId == id }) }
             }
+            DesktopUserQuestions.EVENT -> applyQuestionEvent(push.data)
+            DesktopUserQuestions.RESOLVED_EVENT -> applyQuestionResolved(push.data)
             "reset" -> {
                 open()
                 return
@@ -431,10 +490,301 @@ class RemoteConversationViewModel(
         }
     }
 
+    // ---- 交互式问答 ---------------------------------------------------------
+
+    /** open 是唯一建立电脑能力与活动题目的来源；旧端缺字段时连旧草稿一并清掉。 */
+    private fun applyQuestionSnapshot(open: UserQuestionsOpen, receivedAt: Long) {
+        if (!open.supported) {
+            clearPendingQuestion()
+            _state.value = _state.value.copy(userQuestionsSupported = false)
+            return
+        }
+        _state.value = _state.value.copy(userQuestionsSupported = true)
+        val snapshot = open.snapshot
+        if (snapshot == null) {
+            clearPendingQuestion()
+            return
+        }
+        if (snapshot.pendingQuestion.requestId in endedQuestionIds) return
+        installPendingQuestion(snapshot, receivedAt, fromOpen = true)
+    }
+
+    private fun applyQuestionEvent(data: JsonObject) {
+        val snapshot = DesktopUserQuestions.parseEvent(data, conversationId) ?: return
+        val requestId = snapshot.pendingQuestion.requestId
+        if (requestId in endedQuestionIds) return
+        // 重复推送不重算截止时间，也不重置本端草稿和页码。
+        if (_state.value.pendingQuestion?.pending?.requestId == requestId) return
+        installPendingQuestion(snapshot, monotonicMs(), fromOpen = false)
+    }
+
+    /** 同一 key 保留草稿与页码；新请求或不同会话不继承任何界面状态。 */
+    private fun installPendingQuestion(snapshot: UserQuestionSnapshot, receivedAt: Long, fromOpen: Boolean) {
+        val pending = snapshot.pendingQuestion
+        val requestId = pending.requestId
+        val old = _state.value.pendingQuestion?.takeIf { it.pending.requestId == requestId }
+        if (old == null && _state.value.pendingQuestion != null) {
+            rememberQuestionEnded(_state.value.pendingQuestion?.pending?.requestId)
+        }
+        if (old == null) expiredSyncedFor = null
+        questionDrafts.retain(machineId, conversationId, requestId)
+        val saved = questionDrafts.load(machineId, conversationId, requestId)
+        val page = (old?.page ?: saved?.page ?: 0).coerceIn(0, pending.questions.lastIndex)
+        val sourceDrafts = old?.drafts ?: saved?.drafts ?: emptyMap()
+        val drafts = pending.questions.associate { question ->
+            question.id to UserQuestionDrafting.normalized(question, sourceDrafts[question.id] ?: UserQuestionDrafting.initial())
+        }
+        val lockedExpired = saved?.expired == true || snapshot.remainingMs <= 0L
+        if (lockedExpired) questionDrafts.markExpired(machineId, conversationId, requestId)
+        val remaining = if (lockedExpired) 0L else snapshot.remainingMs
+        val submitting = old?.submitting == true
+        val ui = RemotePendingQuestionUi(
+            pending = pending,
+            remainingMs = remaining,
+            page = page,
+            drafts = drafts,
+            submitting = submitting,
+        )
+        // 已到零的请求即使后续载荷声称仍有时间也不恢复可答；只能等电脑收起或换新请求。
+        questionDeadlineMonoMs = saturatingAdd(receivedAt, remaining)
+        if (fromOpen && remaining == 0L) expiredSyncedFor = requestId
+        _state.value = _state.value.copy(pendingQuestion = ui, userQuestionsSupported = true)
+        updateConversationPendingQuestions(1)
+        questionDrafts.saveDraft(machineId, conversationId, requestId, page, drafts)
+        startQuestionTicker(requestId)
+    }
+
+    /** 仅接受与当前键完全匹配的收起事件；旧请求和新请求互不覆盖。 */
+    private fun applyQuestionResolved(data: JsonObject) {
+        val requestId = data.string("requestId")?.takeIf { it.isNotBlank() } ?: return
+        val ui = _state.value.pendingQuestion ?: return
+        if (ui.pending.requestId != requestId) return
+        val reason = data.string("reason")
+        val source = data.string("source")
+        val ownSubmit = ui.submitting && reason == "submitted" && source == "phone"
+        clearPendingQuestion()
+        updateConversationPendingQuestions(0)
+        val notice = when (reason) {
+            "submitted" -> when (source) {
+                "desktop" -> "已在电脑端作答，问题已收起"
+                "phone" -> if (ownSubmit) null else "已在另一台设备作答，问题已收起"
+                else -> "问题已处理"
+            }
+            "timeout" -> "等待超时，问题已由电脑按超时策略处理"
+            "cancelled" -> "本轮已停止，问题已收起"
+            else -> "问题已处理"
+        }
+        if (notice != null) _state.value = _state.value.copy(notice = notice)
+    }
+
+    private fun startQuestionTicker(requestId: String) {
+        questionTicker?.cancel()
+        questionTicker = viewModelScope.launch {
+            while (true) {
+                val ui = _state.value.pendingQuestion
+                if (ui == null || ui.pending.requestId != requestId) return@launch
+                val calibrated = (questionDeadlineMonoMs - elapsedRealtimeMs()).coerceAtLeast(0L)
+                val locked = questionDrafts.isExpired(machineId, conversationId, requestId)
+                val remaining = if (locked) 0L else calibrated
+                if (remaining != ui.remainingMs) {
+                    _state.value = _state.value.copy(pendingQuestion = ui.copy(remainingMs = remaining))
+                }
+                if (remaining == 0L) {
+                    questionDrafts.markExpired(machineId, conversationId, requestId)
+                    if (expiredSyncedFor != requestId) {
+                        expiredSyncedFor = requestId
+                        // 手机从不在本机代答、执行超时策略或续时；只向电脑核实最终状态。
+                        if (opened && service.link.value == DesktopLinkState.Connected) open()
+                    }
+                    break
+                }
+                // 显示按秒向上取整；下次变化发生在跨越下一个整秒时，也正好在截止时刻归零。
+                val step = ((remaining - 1L) % 1000L) + 1L
+                delay(minOf(remaining, step).coerceAtLeast(1L))
+            }
+        }
+    }
+
+    private fun saturatingAdd(base: Long, delta: Long): Long =
+        if (delta > 0L && base > Long.MAX_VALUE - delta) Long.MAX_VALUE else base + delta
+
+    private fun updateConversationPendingQuestions(count: Int) {
+        conversation = JsonObject(conversation + ("pendingQuestions" to JsonPrimitive(count)))
+    }
+
+    /** 取消计时、清内存草稿；不修改普通聊天草稿、附件或审批。 */
+    private fun clearPendingQuestion() {
+        questionTicker?.cancel()
+        questionTicker = null
+        expiredSyncedFor = null
+        val pending = _state.value.pendingQuestion
+        if (pending != null) {
+            rememberQuestionEnded(pending.pending.requestId)
+            _state.value = _state.value.copy(pendingQuestion = null)
+        }
+        questionDrafts.retain(machineId, conversationId, null)
+    }
+
+    private fun rememberQuestionEnded(requestId: String?) {
+        if (requestId.isNullOrBlank()) return
+        endedQuestionIds += requestId
+        while (endedQuestionIds.size > 64) {
+            val first = endedQuestionIds.firstOrNull() ?: break
+            endedQuestionIds.remove(first)
+        }
+    }
+
+    private fun editableQuestion(): RemotePendingQuestionUi? {
+        val state = _state.value
+        val ui = state.pendingQuestion ?: return null
+        if (!state.live || state.readOnly != null || ui.submitting || ui.remainingMs <= 0L) return null
+        return ui
+    }
+
+    private fun editQuestionDraft(questionId: String, transform: (UserQuestion, UserQuestionDraft) -> UserQuestionDraft) {
+        val state = _state.value
+        val ui = editableQuestion() ?: return
+        val question = ui.pending.questions.getOrNull(ui.page) ?: return
+        if (question.id != questionId) return
+        val old = ui.drafts[questionId] ?: UserQuestionDrafting.initial()
+        val next = UserQuestionDrafting.normalized(question, transform(question, old))
+        if (next == old) return
+        val drafts = ui.drafts + (questionId to next)
+        _state.value = state.copy(pendingQuestion = ui.copy(drafts = drafts))
+        questionDrafts.saveDraft(machineId, conversationId, ui.pending.requestId, ui.page, drafts)
+    }
+
+    fun toggleQuestionOption(questionId: String, optionId: String) = editQuestionDraft(questionId) { q, draft ->
+        UserQuestionDrafting.toggleOption(q, draft, optionId)
+    }
+
+    fun setQuestionCustom(questionId: String, text: String) = editQuestionDraft(questionId) { q, draft ->
+        UserQuestionDrafting.setCustom(q, draft, text)
+    }
+
+    fun toggleQuestionSkip(questionId: String) = editQuestionDraft(questionId) { q, draft ->
+        UserQuestionDrafting.toggleSkip(q, draft)
+    }
+
+    fun toggleQuestionDelegated(questionId: String) = editQuestionDraft(questionId) { q, draft ->
+        UserQuestionDrafting.toggleDelegate(q, draft)
+    }
+
+    fun nextQuestion() = changeQuestionPage(1)
+
+    fun previousQuestion() = changeQuestionPage(-1)
+
+    private fun changeQuestionPage(delta: Int) {
+        val ui = editableQuestion() ?: return
+        val target = (ui.page + delta).coerceIn(0, ui.pending.questions.lastIndex)
+        if (target == ui.page) return
+        _state.value = _state.value.copy(pendingQuestion = ui.copy(page = target))
+        questionDrafts.saveDraft(machineId, conversationId, ui.pending.requestId, target, ui.drafts)
+    }
+
+    /** 只提交一次完整、合法的整组答案；失败保留草稿，适合修正后重试。 */
+    fun submitAnswers() {
+        val state = _state.value
+        val ui = editableQuestion() ?: return
+        val answers = UserQuestionDrafting.toAnswers(ui.pending.questions, ui.drafts) ?: return
+        val requestId = ui.pending.requestId
+        _state.value = state.copy(pendingQuestion = ui.copy(submitting = true), notice = null)
+        viewModelScope.launch {
+            try {
+                val data = service.request(
+                    machineId,
+                    DesktopUserQuestions.ANSWER_OP,
+                    DesktopUserQuestions.answerArgs(conversationId, requestId, answers),
+                )
+                if (!DesktopUserQuestions.isAnswerAccepted(data, requestId)) {
+                    throw DesktopRemoteException("bad_reply", "电脑未确认收到回答，请重新核实")
+                }
+                onAnswerAccepted(requestId)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: DesktopRemoteException) {
+                onAnswerFailed(requestId, error)
+            } catch (error: Exception) {
+                onAnswerFailed(requestId, DesktopRemoteException("error", error.message ?: "提交失败，请重试"))
+            }
+        }
+    }
+
+    private fun onAnswerAccepted(requestId: String) {
+        if (_state.value.pendingQuestion?.pending?.requestId != requestId) return
+        clearPendingQuestion()
+        updateConversationPendingQuestions(0)
+        _state.value = _state.value.copy(notice = null)
+    }
+
+    private fun onAnswerFailed(requestId: String, error: DesktopRemoteException) {
+        val current = _state.value.pendingQuestion ?: return
+        if (current.pending.requestId != requestId) return
+        val message = error.message?.takeIf { it.isNotBlank() } ?: "提交失败，请重试"
+        val keepDraft = {
+            _state.value = _state.value.copy(
+                pendingQuestion = _state.value.pendingQuestion?.takeIf { it.pending.requestId == requestId }?.copy(submitting = false),
+                notice = message,
+            )
+        }
+        when (error.code) {
+            "bad_request" -> keepDraft()
+            "resolved" -> {
+                clearPendingQuestion()
+                updateConversationPendingQuestions(0)
+                _state.value = _state.value.copy(notice = message)
+                if (service.link.value == DesktopLinkState.Connected) open()
+            }
+            "unpaired" -> {
+                clearPendingQuestion()
+                updateConversationPendingQuestions(0)
+                _state.value = _state.value.copy(notice = message, unpaired = true)
+            }
+            "read_only" -> {
+                _state.value = _state.value.copy(
+                    pendingQuestion = current.copy(submitting = false),
+                    readOnly = message,
+                    notice = message,
+                )
+            }
+            "not_found" -> {
+                clearPendingQuestion()
+                updateConversationPendingQuestions(0)
+                _state.value = _state.value.copy(notice = message)
+            }
+            "unsupported", "unknown_op" -> {
+                clearPendingQuestion()
+                updateConversationPendingQuestions(0)
+                _state.value = _state.value.copy(
+                    userQuestionsSupported = false,
+                    notice = "电脑端不支持交互式问答，请更新电脑端后重试",
+                )
+            }
+            // not_subscribed 重新订阅；网络结果未知时先取快照核实，绝不自动重发答复。
+            "not_subscribed", "timeout", "disconnected", "offline", "send_failed", "auth", "bad_reply", "error" -> {
+                _state.value = _state.value.copy(
+                    pendingQuestion = current.copy(submitting = false),
+                    notice = message,
+                )
+                if (service.link.value == DesktopLinkState.Connected) open(noticeAfterOpen = message)
+            }
+            else -> keepDraft()
+        }
+    }
+
     // ---- 操作 ---------------------------------------------------------------
 
     /** 发出一条消息和已上传的附件；失败时把原文交给 [onFailed] 放回输入框，附件留在待发送区。 */
     fun send(text: String, onFailed: (String) -> Unit) {
+        if (_state.value.pendingQuestion != null) {
+            // 命令层独立拦截 UI 快捷键等入口；不让原文被 Composer 当成功清掉，也不创建乐观气泡。
+            publish { it.copy(notice = QUESTION_SEND_BLOCKED) }
+            viewModelScope.launch {
+                kotlinx.coroutines.yield()
+                onFailed(text)
+            }
+            return
+        }
         if (!_state.value.live || _state.value.sending) return
         val trimmed = text.trim()
         val attached = outgoing.toList()
@@ -444,7 +794,7 @@ class RemoteConversationViewModel(
         val settings = currentSettings()
         if (creating && settings == null) return
         val op = if (creating) "create" else "send"
-        val args = buildJsonObject {
+        val args = DesktopUserQuestions.withCapability(buildJsonObject {
             put("conversationId", conversationId)
             put("text", trimmed)
             if (attached.isNotEmpty()) put("attachments", JsonArray(attached.map { JsonPrimitive(it.attachmentId) }))
@@ -456,7 +806,7 @@ class RemoteConversationViewModel(
                 if (settings.thinkingToggle) put("thinking", settings.thinkingOn)
                 settings.effort?.let { put("effort", it) }
             }
-        }
+        })
         val fingerprint = "$op:$args"
         val retrying = pendingSend?.fingerprint == fingerprint
         if (_state.value.busy && attached.isNotEmpty() && !retrying) {
@@ -530,8 +880,12 @@ class RemoteConversationViewModel(
                 // 电脑已不认这些附件（过期或电脑重启）：标为失败，点一下就重新上传。
                 if (error.code == "not_found") attached.forEach { it.markFailed() }
                 outgoing.addAll(0, attached)
-                publish { it.copy(notice = error.message) }
+                val heldForQuestion = error.code == "question_pending"
+                publish { it.copy(notice = if (heldForQuestion) QUESTION_SEND_BLOCKED else error.message) }
                 onFailed(text)
+                if (heldForQuestion && opened && service.link.value == DesktopLinkState.Connected) {
+                    open(noticeAfterOpen = QUESTION_SEND_BLOCKED)
+                }
             } finally {
                 publish { it.copy(sending = false) }
             }
@@ -647,7 +1001,7 @@ class RemoteConversationViewModel(
             ?.also { revealMapped[id] = Triple(item, budget, it) }
     }
 
-    private fun monotonicMs(): Long = System.nanoTime() / 1_000_000
+    private fun monotonicMs(): Long = elapsedRealtimeMs()
 
     // ---- 附件 ---------------------------------------------------------------
 
@@ -1053,6 +1407,21 @@ class RemoteConversationViewModel(
         if (service.link.value == DesktopLinkState.Connected) openOrDraft() else service.reconnectNow()
     }
 
+    /**
+     * 会话在前台时续订一次。电脑侧中继重连会清空本会话的订阅，但手机自己的 WebSocket、link、
+     * onlineMachines 都不变，收不到任何能触发 [open] 的信号；低频静默重取用快照把它补回来。
+     * 正在打开、发送、提交答案或翻历史时让路，下一轮再试，不能打断已有操作。
+     */
+    fun refreshSubscription() {
+        val state = _state.value
+        if (drafting || !state.live || state.opening || state.sending || state.loadingOlder) return
+        if (state.pendingQuestion?.submitting == true || state.settingApprovalMode || configuring > 0) return
+        if (state.readOnly != null || state.unpaired || state.agentPage != null) return
+        if (service.link.value != DesktopLinkState.Connected) return
+        if (openJob?.isActive == true) return
+        open(quiet = true)
+    }
+
     private fun launchQuietly(op: String, args: JsonObject) {
         viewModelScope.launch {
             try { service.request(machineId, op, args) } catch (error: DesktopRemoteException) {
@@ -1104,22 +1473,27 @@ class RemoteConversationViewModel(
         saveJob = viewModelScope.launch {
             delay(1500)
             val messages = JsonArray(raw.toList())
-            cache.save(machineId, conversationId, conversation, messages)
+            cache.save(machineId, conversationId, cachedConversation(), messages)
         }
     }
+
+    /** 离线快照只保留只读消息与普通会话字段，不带活动问答计数或可操作卡片。 */
+    private fun cachedConversation(): JsonObject = JsonObject(conversation - "pendingQuestions")
 
     override fun onCleared() {
         outgoing.forEach { item ->
             cancelOnDesktop(item)
             item.staged?.file?.delete()
         }
+        questionTicker?.cancel()
         if (opened && !drafting) service.requestQuietly(machineId, "close", buildJsonObject { put("conversationId", conversationId) })
-        if (!drafting && raw.isNotEmpty()) cache.save(machineId, conversationId, conversation, JsonArray(raw.toList()))
+        if (!drafting && raw.isNotEmpty()) cache.save(machineId, conversationId, cachedConversation(), JsonArray(raw.toList()))
         service.release()
     }
 }
 
 private const val IMAGE_REFUSED = "当前模型不支持图片，请切换到支持视觉的模型"
+private const val QUESTION_SEND_BLOCKED = "电脑正在等待你回答问题，请先处理上方卡片"
 
 // 逐字放出：电脑约每秒推一次；间隔按实测平滑，限在合理范围内，免得一次长停顿把速度拖到很慢。
 private const val REVEAL_FRAME_MS = 16L

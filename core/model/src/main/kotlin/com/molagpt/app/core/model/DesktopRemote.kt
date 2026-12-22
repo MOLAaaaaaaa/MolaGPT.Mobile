@@ -21,6 +21,78 @@ data class DesktopConversation(
     val updatedAtMs: Long,
     val busy: Boolean,
     val pendingApprovals: Int,
+    /** Work 主 Agent 正在等待回答的组数（0 或 1）；旧版电脑不下发，缺省 0。 */
+    val pendingQuestions: Int = 0,
+)
+
+/** 手机对电脑交互式问答提案的 v1 能力声明字段。 */
+const val DESKTOP_USER_QUESTIONS_V1 = "userQuestionsV1"
+
+enum class UserQuestionTimeoutPolicy(val wireValue: String) {
+    DELEGATED("delegated"),
+    SKIPPED("skipped");
+
+    companion object {
+        fun fromWire(value: String?): UserQuestionTimeoutPolicy? = entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+enum class UserQuestionAnswerStatus(val wireValue: String) {
+    ANSWERED("answered"),
+    SKIPPED("skipped"),
+    DELEGATED("delegated");
+
+    companion object {
+        fun fromWire(value: String?): UserQuestionAnswerStatus? = entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+/** 电脑上 Work 主 Agent 发起的一组交互式问题；全部时间为电脑 UTC Unix 毫秒。 */
+data class PendingUserQuestion(
+    val conversationId: String,
+    val requestId: String,
+    val createdAtMs: Long,
+    val deadlineAtMs: Long,
+    val timeoutPolicy: UserQuestionTimeoutPolicy,
+    val questions: List<UserQuestion>,
+)
+
+data class UserQuestion(
+    val id: String,
+    val header: String? = null,
+    val question: String,
+    val options: List<UserQuestionOption> = emptyList(),
+    /** 仅当有预设选项时可能为 true；缺省为单选，纯文本题不能多选。 */
+    val multiSelect: Boolean = false,
+)
+
+data class UserQuestionOption(
+    val id: String,
+    val label: String,
+    val description: String? = null,
+    val recommended: Boolean = false,
+)
+
+/** 手机提交的答案；不包含来源、摘要或本地草稿。 */
+data class UserQuestionAnswer(
+    val id: String,
+    val status: UserQuestionAnswerStatus,
+    val selectedIds: List<String> = emptyList(),
+    val custom: String? = null,
+)
+
+data class UserQuestionAnswerResult(
+    val id: String,
+    val status: UserQuestionAnswerStatus,
+    val selectedIds: List<String> = emptyList(),
+    val selectedLabels: List<String> = emptyList(),
+    val custom: String? = null,
+)
+
+/** 工具交回原调用的成功结果，用于历史只读展示。 */
+data class UserQuestionToolResult(
+    val source: String,
+    val answers: List<UserQuestionAnswerResult>,
 )
 
 /** 电脑发来的一条待审批。 */

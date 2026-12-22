@@ -526,15 +526,7 @@ class DesktopRemoteService(
         )
     }
 
-    private fun JsonObject.toConversation(): DesktopConversation? = DesktopConversation(
-        id = string("id") ?: return null,
-        title = string("title")?.takeIf { it.isNotBlank() } ?: "新对话",
-        modelLabel = string("modelLabel"),
-        providerLabel = string("providerLabel"),
-        updatedAtMs = long("updatedAtMs") ?: 0,
-        busy = bool("busy") == true,
-        pendingApprovals = int("pendingApprovals") ?: 0,
-    )
+    private fun JsonObject.toConversation(): DesktopConversation? = parseDesktopConversation(this)
 
     companion object {
         private const val TAG = "DesktopRemote"

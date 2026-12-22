@@ -15,7 +15,15 @@ import java.util.UUID
  * 重试因此不依赖系统选择器给的临时授权，文件内容也不会在算摘要和发送之间变化。
  * 发送成功或移除后删除；进程被杀留下的副本下次进入时清掉。
  */
-class RemoteAttachmentFiles(context: Context) {
+/** 远控会话只依赖这四个操作；真实实现是本文件的磁盘暂存，测试可用不触碰 Android 的替身。 */
+interface RemoteAttachmentStorage {
+    fun probe(uri: Uri): PickedFileMeta?
+    fun stage(uri: Uri): RemoteAttachmentFiles.Staged?
+    fun delete(file: File?)
+    fun sweepStale()
+}
+
+class RemoteAttachmentFiles(context: Context) : RemoteAttachmentStorage {
 
     private val appContext = context.applicationContext
     private val store = AttachmentStore(appContext)
@@ -25,10 +33,10 @@ class RemoteAttachmentFiles(context: Context) {
 
     class TooLargeException : Exception()
 
-    fun probe(uri: Uri): PickedFileMeta? = store.probe(uri)
+    override fun probe(uri: Uri): PickedFileMeta? = store.probe(uri)
 
     /** 复制一份并计算摘要；读不到返回 null，超过 [MAX_BYTES] 抛 [TooLargeException]。 */
-    fun stage(uri: Uri): Staged? {
+    override fun stage(uri: Uri): Staged? {
         val dir = root.apply { if (!exists()) mkdirs() }
         val target = File(dir, UUID.randomUUID().toString())
         val digest = MessageDigest.getInstance("SHA-256")
@@ -63,12 +71,12 @@ class RemoteAttachmentFiles(context: Context) {
         return Staged(target, total, sha256)
     }
 
-    fun delete(file: File?) {
+    override fun delete(file: File?) {
         file?.delete()
     }
 
     /** 清掉上次进程留下的副本。 */
-    fun sweepStale() {
+    override fun sweepStale() {
         val deadline = System.currentTimeMillis() - STALE_AFTER_MS
         root.listFiles().orEmpty().forEach { if (it.lastModified() < deadline) it.delete() }
     }

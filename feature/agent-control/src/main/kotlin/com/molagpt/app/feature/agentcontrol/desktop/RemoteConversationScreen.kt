@@ -88,6 +88,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.molagpt.app.core.model.AttachmentMime
 import com.molagpt.app.core.model.EnabledTools
 import com.molagpt.app.core.model.RemoteApproval
@@ -119,6 +122,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+/** 匿名远控的中继订阅没有服务端续期通知；前台会话按此间隔静默重取，恢复被电脑侧重连清掉的订阅。 */
+private const val SUBSCRIPTION_RENEW_INTERVAL_MS = 30_000L
+
 /**
  * 一个电脑上的对话。和本地对话一样显示在主页上（不是二级页）：左上角打开会话侧边栏，
  * 顶栏是标题和模型选择，底部是同一个输入区；模型、网络访问、推理都按电脑上这个对话的设置显示，改动交给电脑执行。
@@ -145,6 +151,16 @@ fun RemoteConversationScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, vm) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            vm.refreshSubscription()
+            while (true) {
+                delay(SUBSCRIPTION_RENEW_INTERVAL_MS)
+                vm.refreshSubscription()
+            }
+        }
+    }
     var modelMenuOpen by remember { mutableStateOf(false) }
     var personaSheetOpen by remember { mutableStateOf(false) }
     var restoreDraft by remember { mutableStateOf<ComposerDraft?>(null) }
@@ -343,6 +359,19 @@ fun RemoteConversationScreen(
                             )
                         }
                         val readOnly = state.readOnly
+                        state.pendingQuestion?.let { question ->
+                            RemoteUserQuestionCard(
+                                ui = question,
+                                enabled = state.live && readOnly == null,
+                                onOption = vm::toggleQuestionOption,
+                                onCustom = vm::setQuestionCustom,
+                                onSkip = vm::toggleQuestionSkip,
+                                onDelegate = vm::toggleQuestionDelegated,
+                                onPrevious = vm::previousQuestion,
+                                onNext = vm::nextQuestion,
+                                onSubmit = vm::submitAnswers,
+                            )
+                        }
                         if (readOnly != null) {
                             Text(
                                 readOnly,
@@ -413,7 +442,8 @@ fun RemoteConversationScreen(
                                     }
                                 },
                                 sendWhileStreaming = state.pendingAttachments.isEmpty(),
-                                sendEnabled = !state.sending && (!state.busy || state.pendingAttachments.isEmpty()),
+                                sendEnabled = !state.sending && state.pendingQuestion == null &&
+                                    (!state.busy || state.pendingAttachments.isEmpty()),
                                 showReasoningWireDetail = false,
                                 restoreDraft = restoreDraft,
                             )

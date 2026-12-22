@@ -140,6 +140,7 @@ fun toolIconVector(name: String, icon: String? = null) = when (icon ?: name) {
     "memory", "recall_memory" -> Icons.Filled.Psychology
     "erase", "forget_memories_by_description" -> Icons.Filled.DeleteOutline
     "import", "molagpt_import_sandbox_to_project" -> Icons.AutoMirrored.Filled.DriveFileMove
+    "ask_user_question" -> Icons.Filled.Help
     "camera" -> Icons.Filled.PhotoCamera
     "download" -> Icons.Filled.FileDownload
     "click" -> Icons.Filled.TouchApp
@@ -160,6 +161,7 @@ fun readableToolName(name: String): String = when (name) {
     "wait_agents" -> "等待子 Agent"
     "task_status" -> "查看任务"
     "stop_task" -> "停止任务"
+    "ask_user_question" -> "交互式问答"
     "search_web", "web_search" -> "联网搜索"
     "fetch_url" -> "阅读网页"
     "view_image", "vision_proxy" -> "视觉理解"

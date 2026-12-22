@@ -469,9 +469,15 @@ private fun ConversationGroup(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    when {
-                        online && conversation.pendingApprovals > 0 -> Pill("等待审批", p.amber, p.amberSoft)
-                        online && conversation.busy -> Pill("生成中", p.blue, p.blueSoft)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (online && conversation.pendingApprovals > 0) {
+                            Pill("等待审批", p.amber, p.amberSoft)
+                        }
+                        if (online && conversation.pendingQuestions > 0) {
+                            Pill("待回答", p.amber, p.amberSoft)
+                        } else if (online && conversation.busy && conversation.pendingApprovals == 0) {
+                            Pill("生成中", p.blue, p.blueSoft)
+                        }
                     }
                 }
             }

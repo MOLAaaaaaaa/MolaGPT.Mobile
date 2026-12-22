@@ -204,9 +204,10 @@ fun MolaNavHost(
     val openDesktopConversation = { machineId: String, conversationId: String, machineName: String ->
         desktopChatRequests.value = DesktopChatTarget(machineId, conversationId, machineName)
         if (navController.currentDestination?.route != Routes.CHAT) {
-            navController.navigate(Routes.CHAT) {
-                popUpTo(Routes.CHAT)
-                launchSingleTop = true
+            // 回到已有的 ChatHost，而不是重建 CHAT 条目：旧条目在转场中仍可能重组，
+            // 它的 viewModel() 不能访问已销毁的 NavBackStackEntry。
+            if (!navController.popBackStack(Routes.CHAT, inclusive = false)) {
+                navController.navigate(Routes.CHAT) { launchSingleTop = true }
             }
         }
     }

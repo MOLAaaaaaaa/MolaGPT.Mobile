@@ -9,6 +9,8 @@ import com.molagpt.app.core.model.Role
 import com.molagpt.app.core.model.SearchStatus
 import com.molagpt.app.core.model.SourceReference
 import com.molagpt.app.core.model.ToolStatus
+import com.molagpt.app.core.model.UserQuestionAnswerStatus
+import com.molagpt.app.core.network.DesktopUserQuestions
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -184,18 +186,104 @@ object DesktopMessageMapper {
         val agentId = tool.string("agent_id") ?: resultJson?.string("agent_id")?.takeIf { subagent }
         val agentLabel = resultJson?.string("label")?.takeIf { it.isNotBlank() && name == "spawn_agent" }
         val task = if (taskState == "running" && subagent) parseObject(tool.string("arguments_json"))?.string("task") else null
+        val question = if (name == DesktopUserQuestions.TOOL_NAME) {
+            userQuestionSummary(tool, resultJson, status, taskState)
+        } else null
         return MessageFragment.ToolCall(
             id = "$messageId:tool:$toolId",
             name = name,
-            status = status,
-            label = agentLabel?.let { "子 Agent · $it" } ?: tool.string("label")?.takeIf { it.isNotBlank() }
+            status = question?.status ?: status,
+            label = if (question != null) "交互式问答" else agentLabel?.let { "子 Agent · $it" } ?: tool.string("label")?.takeIf { it.isNotBlank() }
                 ?: tool.string("summary")?.takeIf { it.isNotBlank() },
             argsJson = tool.string("arguments_json"),
-            resultPreview = task?.takeIf { it.isNotBlank() }?.let { "**任务**\n\n$it" } ?: result ?: tool.string("detail"),
+            resultPreview = question?.detail ?: task?.takeIf { it.isNotBlank() }?.let { "**任务**\n\n$it" } ?: result ?: tool.string("detail"),
             provider = tool.string("provider"),
-            statusLabel = statusLabel,
+            statusLabel = question?.statusLabel ?: statusLabel,
             agentId = agentId,
         )
+    }
+
+    private data class QuestionSummary(val status: ToolStatus, val statusLabel: String, val detail: String)
+
+    /** 历史只读摘要：仅用已结束的工具结果和题目参数，不把运行中的工具预览渲染成可答卡片。 */
+    private fun userQuestionSummary(
+        tool: JsonObject,
+        resultJson: JsonObject?,
+        status: ToolStatus,
+        taskState: String?,
+    ): QuestionSummary {
+        val result = resultJson?.let(DesktopUserQuestions::parseToolResult)
+        if (result != null) {
+            val questions = parseObject(tool.string("arguments_json"))?.get("questions")
+                ?.let(DesktopUserQuestions::parseQuestions)
+            val sourceLabel = when (result.source) {
+                "desktop" -> "电脑已作答"
+                "phone" -> "手机已作答"
+                "timeout" -> "等待超时"
+                else -> "已回答"
+            }
+            val heading = if (result.source == "timeout") {
+                "等待超时，电脑已按本轮策略处理（${result.answers.size} 题）："
+            } else {
+                "$sourceLabel（${result.answers.size} 题）："
+            }
+            val rows = result.answers.mapIndexed { index, answer ->
+                val prompt = questions?.getOrNull(index)?.takeIf { it.id == answer.id }?.question
+                    ?.replace(Regex("\\s+"), " ")
+                    ?: answer.id
+                val value = when (answer.status) {
+                    UserQuestionAnswerStatus.SKIPPED -> "已跳过"
+                    UserQuestionAnswerStatus.DELEGATED -> "交给 Agent 决定"
+                    UserQuestionAnswerStatus.ANSWERED -> {
+                        val parts = ArrayList<String>()
+                        if (answer.selectedLabels.isNotEmpty()) parts += answer.selectedLabels.joinToString("、")
+                        answer.custom?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += "其他：${it.replace(Regex("\\s+"), " ")}" }
+                        parts.joinToString("；").ifEmpty { "已作答" }
+                    }
+                }
+                "- **$prompt**：$value"
+            }
+            val source = when (result.source) {
+                "desktop" -> "电脑"
+                "phone" -> "手机"
+                else -> "超时"
+            }
+            return QuestionSummary(
+                status = ToolStatus.SUCCESS,
+                statusLabel = sourceLabel,
+                detail = (listOf(heading) + rows + "来源：$source").joinToString("\n"),
+            )
+        }
+        val rawStatus = tool.string("status")?.lowercase()
+        val cancelled = taskState in setOf("cancelled", "canceled") || rawStatus in setOf("cancelled", "canceled")
+        val interrupted = taskState == "interrupted" || rawStatus == "interrupted"
+        return when {
+            status == ToolStatus.RUNNING -> QuestionSummary(
+                status,
+                "历史中不可作答",
+                "问题仍在等待电脑处理；请回到当前会话的问答卡片作答。",
+            )
+            cancelled -> QuestionSummary(
+                ToolStatus.CANCELLED,
+                "已停止",
+                "本轮已结束，没有提交答案。",
+            )
+            interrupted -> QuestionSummary(
+                ToolStatus.FAILED,
+                "已中断",
+                "本轮已中断，没有提交答案。",
+            )
+            status == ToolStatus.FAILED -> QuestionSummary(
+                status,
+                "未完成",
+                "本轮问答未完成，没有提交答案。",
+            )
+            else -> QuestionSummary(
+                ToolStatus.SUCCESS,
+                "已完成",
+                "问答已结束；当前摘要被裁剪，请点「查看完整内容」查看题目与答案。",
+            )
+        }
     }
 
     // 电脑发来的预览可能被截断，无法解析时仍显示原文。

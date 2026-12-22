@@ -39,7 +39,7 @@ internal class DesktopNotificationMonitor(
     private val appForeground: () -> Boolean,
     private val foregroundConversation: () -> String?,
 ) {
-    private data class Seen(val approvals: Int, val busy: Boolean)
+    private data class Seen(val approvals: Int, val busy: Boolean, val questions: Int = 0)
 
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val seen = HashMap<String, Seen>()
@@ -67,6 +67,7 @@ internal class DesktopNotificationMonitor(
                 seen.clear()
                 synchronized(watched) { watched.clear() }
             }
+            // 离线时保留 questions 只是去重，不应让轮询一直停在活跃频率；待答在线时 busy 本身为 true。
             val active = synchronized(watched) { watched.isNotEmpty() } || seen.values.any { it.busy || it.approvals > 0 }
             withTimeoutOrNull(if (active) ACTIVE_POLL_MS else IDLE_POLL_MS) { wake.receive() }
         }
@@ -101,10 +102,16 @@ internal class DesktopNotificationMonitor(
                 val busy = desktop.online && conversation.busy
                 val approvals = if (desktop.online) conversation.pendingApprovals else 0
                 val before = seen[key]
-                seen[key] = Seen(approvals, busy)
+                // 电脑离线期间保留上次待答标记，重连后同一组不重复提醒；在线且已收起的 0 才算结束。
+                val questions = if (desktop.online) conversation.pendingQuestions else before?.questions ?: 0
+                seen[key] = Seen(approvals, busy, questions)
 
                 if (approvals > (before?.approvals ?: 0)) post(desktop.machineName, desktop.machineId, conversation, Kind.Approval)
                 if (approvals == 0 && (before?.approvals ?: 0) > 0) cancel(key, Kind.Approval)
+                if (questions > (before?.questions ?: 0)) {
+                    post(desktop.machineName, desktop.machineId, conversation, Kind.Question)
+                }
+                if (questions == 0 && (before?.questions ?: 0) > 0) cancel(key, Kind.Question)
 
                 val finished = synchronized(watched) {
                     val started = watched[key] ?: return@synchronized false
@@ -125,7 +132,7 @@ internal class DesktopNotificationMonitor(
         }
     }
 
-    private enum class Kind { Approval, Finished }
+    private enum class Kind { Approval, Finished, Question }
 
     private fun post(machineName: String, machineId: String, conversation: DesktopConversation, kind: Kind) {
         val key = key(machineId, conversation.id)
@@ -140,6 +147,8 @@ internal class DesktopNotificationMonitor(
         val (channel, title, body) = when (kind) {
             Kind.Approval -> Triple(APPROVAL_CHANNEL, "电脑对话等待审批", "「${conversation.title}」 · $machineName")
             Kind.Finished -> Triple(RESULT_CHANNEL, "电脑已完成回答", "「${conversation.title}」 · $machineName")
+            // 通知只带会话标题与电脑名，不放题目、选项、答案或倒计时。
+            Kind.Question -> Triple(QUESTION_CHANNEL, "电脑对话等待回答", "「${conversation.title}」 · $machineName")
         }
         val tap = Intent(context, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -159,8 +168,8 @@ internal class DesktopNotificationMonitor(
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(pending)
             .setAutoCancel(true)
-            .setPriority(if (kind == Kind.Approval) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
-            .setCategory(if (kind == Kind.Approval) NotificationCompat.CATEGORY_REMINDER else NotificationCompat.CATEGORY_STATUS)
+            .setPriority(if (kind == Kind.Approval || kind == Kind.Question) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(if (kind == Kind.Approval || kind == Kind.Question) NotificationCompat.CATEGORY_REMINDER else NotificationCompat.CATEGORY_STATUS)
             .build()
         runCatching { manager.notify(id(key, kind), notification) }
     }
@@ -180,17 +189,26 @@ internal class DesktopNotificationMonitor(
             NotificationChannel(RESULT_CHANNEL, "电脑对话结果", NotificationManager.IMPORTANCE_DEFAULT)
                 .apply { description = "手机发起的电脑对话回答完成时提醒" },
         )
+        manager.createNotificationChannel(
+            NotificationChannel(QUESTION_CHANNEL, "电脑对话问答", NotificationManager.IMPORTANCE_HIGH)
+                .apply { description = "Work 主 Agent 等待回答问题时的提醒" },
+        )
     }
 
     private fun key(machineId: String, conversationId: String) = "$machineId/$conversationId"
 
-    private fun id(key: String, kind: Kind): Int = key.hashCode() xor if (kind == Kind.Approval) 0x4D0C0001 else 0x4D0C0002
+    private fun id(key: String, kind: Kind): Int = key.hashCode() xor when (kind) {
+        Kind.Approval -> 0x4D0C0001
+        Kind.Finished -> 0x4D0C0002
+        Kind.Question -> 0x4D0C0003
+    }
 
     companion object {
         const val EXTRA_OPEN_DESKTOP_CONVERSATION = "open_desktop_conversation"
         private const val TAG = "DesktopNotify"
         private const val APPROVAL_CHANNEL = "mola_desktop_approval"
         private const val RESULT_CHANNEL = "mola_desktop_result"
+        private const val QUESTION_CHANNEL = "mola_desktop_question"
         private const val ACTIVE_POLL_MS = 4_000L
         private const val IDLE_POLL_MS = 20_000L
     }
