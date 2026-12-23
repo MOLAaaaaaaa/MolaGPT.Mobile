@@ -96,7 +96,7 @@ fun ToolCallView(
             )
         }
 
-        Text(
+        if (name != "ask_user_question") Text(
             text = serverTool?.metadata ?: meta,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),

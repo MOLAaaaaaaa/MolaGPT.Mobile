@@ -79,11 +79,25 @@ object DesktopMessageMapper {
             fragments = fragments,
             rawText = content,
             model = meta.string("model"),
-            metadata = stats(meta) + buildMap { if (truncated != null) put(TRUNCATED_KEY, truncated.toString()) },
+            metadata = stats(meta) + buildMap {
+                if (truncated != null) put(TRUNCATED_KEY, truncated.toString())
+                else if ((meta["tool_calls"] as? JsonArray).orEmpty().any { item ->
+                        val tool = item as? JsonObject ?: return@any false
+                        tool.string("name") == DesktopUserQuestions.TOOL_NAME && isQuestionPreview(tool)
+                    }) put(TRUNCATED_KEY, "question")
+            },
         )
     }
 
-    /** 正文只发了开头和结尾时，标在 metadata 里的全文长度。 */
+    // 桌面会单独裁剪工具参数和结果，此时正文未必有 truncated 字段。
+    private fun isQuestionPreview(tool: JsonObject): Boolean {
+        if (tool.string("status")?.lowercase() !in setOf("completed", "succeeded", "success")) return false
+        return listOf("arguments_json", "result_preview_json").any { field ->
+            val text = tool.string(field)
+            text.isNullOrBlank() || text.endsWith("…")
+        }
+    }
+
     const val TRUNCATED_KEY = "desktopTruncated"
 
     private sealed interface Insert {
@@ -193,7 +207,7 @@ object DesktopMessageMapper {
             id = "$messageId:tool:$toolId",
             name = name,
             status = question?.status ?: status,
-            label = if (question != null) "交互式问答" else agentLabel?.let { "子 Agent · $it" } ?: tool.string("label")?.takeIf { it.isNotBlank() }
+            label = if (question != null) "问答记录" else agentLabel?.let { "子 Agent · $it" } ?: tool.string("label")?.takeIf { it.isNotBlank() }
                 ?: tool.string("summary")?.takeIf { it.isNotBlank() },
             argsJson = tool.string("arguments_json"),
             resultPreview = question?.detail ?: task?.takeIf { it.isNotBlank() }?.let { "**任务**\n\n$it" } ?: result ?: tool.string("detail"),
@@ -216,42 +230,29 @@ object DesktopMessageMapper {
         if (result != null) {
             val questions = parseObject(tool.string("arguments_json"))?.get("questions")
                 ?.let(DesktopUserQuestions::parseQuestions)
-            val sourceLabel = when (result.source) {
-                "desktop" -> "电脑已作答"
-                "phone" -> "手机已作答"
-                "timeout" -> "等待超时"
-                else -> "已回答"
-            }
-            val heading = if (result.source == "timeout") {
-                "等待超时，电脑已按本轮策略处理（${result.answers.size} 题）："
-            } else {
-                "$sourceLabel（${result.answers.size} 题）："
-            }
-            val rows = result.answers.mapIndexed { index, answer ->
-                val prompt = questions?.getOrNull(index)?.takeIf { it.id == answer.id }?.question
-                    ?.replace(Regex("\\s+"), " ")
-                    ?: answer.id
+            val byId = questions.orEmpty().associateBy { it.id }
+            val rows = result.answers.map { answer ->
+                val question = byId[answer.id]
+                val prompt = question?.question?.replace(Regex("\\s+"), " ") ?: answer.id
                 val value = when (answer.status) {
                     UserQuestionAnswerStatus.SKIPPED -> "已跳过"
                     UserQuestionAnswerStatus.DELEGATED -> "交给 Agent 决定"
                     UserQuestionAnswerStatus.ANSWERED -> {
                         val parts = ArrayList<String>()
                         if (answer.selectedLabels.isNotEmpty()) parts += answer.selectedLabels.joinToString("、")
-                        answer.custom?.trim()?.takeIf { it.isNotEmpty() }?.let { parts += "其他：${it.replace(Regex("\\s+"), " ")}" }
-                        parts.joinToString("；").ifEmpty { "已作答" }
+                        answer.custom?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                            val text = it.replace(Regex("\\s+"), " ")
+                            parts += if (question?.options.isNullOrEmpty()) text else "其他：$text"
+                        }
+                        parts.joinToString("；").ifEmpty { "已回答" }
                     }
                 }
                 "- **$prompt**：$value"
             }
-            val source = when (result.source) {
-                "desktop" -> "电脑"
-                "phone" -> "手机"
-                else -> "超时"
-            }
             return QuestionSummary(
                 status = ToolStatus.SUCCESS,
-                statusLabel = sourceLabel,
-                detail = (listOf(heading) + rows + "来源：$source").joinToString("\n"),
+                statusLabel = if (result.source == "timeout") "等待超时" else "已回答",
+                detail = rows.joinToString("\n"),
             )
         }
         val rawStatus = tool.string("status")?.lowercase()
@@ -260,8 +261,8 @@ object DesktopMessageMapper {
         return when {
             status == ToolStatus.RUNNING -> QuestionSummary(
                 status,
-                "历史中不可作答",
-                "问题仍在等待电脑处理；请回到当前会话的问答卡片作答。",
+                "待回答",
+                "等待回答",
             )
             cancelled -> QuestionSummary(
                 ToolStatus.CANCELLED,
@@ -281,7 +282,7 @@ object DesktopMessageMapper {
             else -> QuestionSummary(
                 ToolStatus.SUCCESS,
                 "已完成",
-                "问答已结束；当前摘要被裁剪，请点「查看完整内容」查看题目与答案。",
+                "问答记录不完整",
             )
         }
     }

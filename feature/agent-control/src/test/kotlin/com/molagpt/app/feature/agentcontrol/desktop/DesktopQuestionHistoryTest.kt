@@ -19,7 +19,7 @@ import org.junit.Test
 
 class DesktopQuestionHistoryTest {
     private fun resultJson(source: String = "phone"): JsonObject {
-        val answers = SAMPLE_ANSWERS.map { item ->
+        val answers = SAMPLE_ANSWERS.reversed().map { item ->
             val status = when (source) {
                 "timeout" -> "delegated"
                 else -> item.getValue("status").jsonPrimitive.content
@@ -60,31 +60,27 @@ class DesktopQuestionHistoryTest {
     @Test
     fun completed_phone_desktop_and_timeout_questions_are_readable_history_not_live_cards() {
         val (_, phone) = mapped(tool(result = resultJson("phone").toString()))
-        assertEquals("交互式问答", phone.label)
+        assertEquals("问答记录", phone.label)
         assertEquals(ToolStatus.SUCCESS, phone.status)
-        assertEquals("手机已作答", phone.statusLabel)
+        assertEquals("已回答", phone.statusLabel)
         val phoneDetail = phone.resultPreview.orEmpty()
-        assertTrue(phoneDetail, phoneDetail.contains("手机已作答（4 题）："))
         assertTrue(phoneDetail, phoneDetail.contains("- **报表用哪种布局？**：卡片"))
         assertTrue(phoneDetail, phoneDetail.contains("- **需要哪些导出格式？**：PDF、CSV；其他：Markdown"))
         assertTrue(phoneDetail, phoneDetail.contains("- **报表主要给谁看？**：已跳过"))
         assertTrue(phoneDetail, phoneDetail.contains("- **报表标题是什么？**：交给 Agent 决定"))
-        assertTrue(phoneDetail, phoneDetail.contains("来源：手机"))
+        assertFalse(phoneDetail.contains("来源"))
         assertFalse(phoneDetail.contains("selectedLabels"))
 
         val (_, desktop) = mapped(tool(result = resultJson("desktop").toString()))
-        assertEquals("电脑已作答", desktop.statusLabel)
-        assertTrue(desktop.resultPreview.orEmpty().contains("电脑已作答（4 题）："))
-        assertTrue(desktop.resultPreview.orEmpty().contains("来源：电脑"))
+        assertEquals("已回答", desktop.statusLabel)
+        assertEquals(phoneDetail, desktop.resultPreview)
 
         val (_, timeout) = mapped(tool(result = resultJson("timeout").toString()))
         assertEquals("等待超时", timeout.statusLabel)
         assertEquals(ToolStatus.SUCCESS, timeout.status)
         val timeoutDetail = timeout.resultPreview.orEmpty()
-        assertTrue(timeoutDetail, timeoutDetail.contains("等待超时，电脑已按本轮策略处理（4 题）"))
         assertEquals(4, Regex("交给 Agent 决定").findAll(timeoutDetail).count())
-        assertTrue(timeoutDetail.contains("来源：超时"))
-        assertFalse(timeoutDetail.contains("来源：手机"))
+        assertFalse(timeoutDetail.contains("来源"))
     }
 
     @Test
@@ -97,7 +93,6 @@ class DesktopQuestionHistoryTest {
         val (_, toolCall) = mapped(tool(result = skipped.toString()))
         val detail = toolCall.resultPreview.orEmpty()
         assertEquals("等待超时", toolCall.statusLabel)
-        assertTrue(detail, detail.contains("等待超时，电脑已按本轮策略处理（4 题）"))
         assertEquals(4, Regex("已跳过").findAll(detail).count())
         assertFalse(detail.contains("交给 Agent 决定"))
     }
@@ -106,9 +101,9 @@ class DesktopQuestionHistoryTest {
     fun running_cancelled_interrupted_and_failed_history_never_looks_answerable() {
         val (_, running) = mapped(tool(status = "running"))
         assertEquals(ToolStatus.RUNNING, running.status)
-        assertEquals("交互式问答", running.label)
-        assertEquals("历史中不可作答", running.statusLabel)
-        assertTrue(running.resultPreview.orEmpty().contains("请回到当前会话的问答卡片作答"))
+        assertEquals("问答记录", running.label)
+        assertEquals("待回答", running.statusLabel)
+        assertEquals("等待回答", running.resultPreview)
         assertFalse(running.resultPreview.orEmpty().contains("提交全部"))
 
         val (_, cancelled) = mapped(tool(status = "cancelled"))
@@ -134,15 +129,16 @@ class DesktopQuestionHistoryTest {
         )
         assertEquals("4096", message.metadata[DesktopMessageMapper.TRUNCATED_KEY])
         assertEquals(ToolStatus.SUCCESS, cut.status)
-        assertEquals("交互式问答", cut.label)
+        assertEquals("问答记录", cut.label)
         assertEquals("已完成", cut.statusLabel)
-        assertTrue(cut.resultPreview.orEmpty().contains("摘要被裁剪"))
-        assertTrue(cut.resultPreview.orEmpty().contains("查看完整内容"))
+        assertEquals("问答记录不完整", cut.resultPreview)
+        val (toolOnly, _) = mapped(tool(result = SAMPLE_RESULT.take(40) + "…"))
+        assertTrue(toolOnly.metadata.containsKey(DesktopMessageMapper.TRUNCATED_KEY))
         assertFalse(cut.resultPreview.orEmpty().contains("selectedLabels"))
 
         val (fullMessage, full) = mapped(tool(result = resultJson("phone").toString()))
         assertFalse(fullMessage.metadata.containsKey(DesktopMessageMapper.TRUNCATED_KEY))
-        assertEquals("手机已作答", full.statusLabel)
+        assertEquals("已回答", full.statusLabel)
         assertTrue(full.resultPreview.orEmpty().contains("报表用哪种布局？"))
         assertTrue(full.resultPreview.orEmpty().contains("Markdown"))
     }
