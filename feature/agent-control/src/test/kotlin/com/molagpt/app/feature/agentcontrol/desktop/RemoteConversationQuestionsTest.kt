@@ -215,7 +215,9 @@ class RemoteConversationQuestionsTest {
             }
         }
         runCurrent()
+        h.vm.nextQuestion()
         val initial = h.vm.state.value
+        assertEquals(0, initial.pendingQuestion?.page)
         assertTrue(initial.live)
         assertTrue(initial.userQuestionsSupported)
         val ui = requireNotNull(initial.pendingQuestion)

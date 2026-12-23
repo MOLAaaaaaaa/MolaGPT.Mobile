@@ -148,7 +148,7 @@ class RemoteConversationViewModel(
     /** 默认随应用进程共享；测试传独立实例即可按 key 验证隔离。 */
     private val questionDrafts: RemoteQuestionDraftStore = RemoteQuestionDraftStore.shared,
     /** 单调时钟（毫秒），只用于倒计时；测试可注入与虚拟时间同步的时钟。 */
-    private val elapsedRealtimeMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val elapsedRealtimeMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
 ) : ViewModel() {
     /** 草稿的 id 由手机生成，重发时电脑据此认出已建好的对话。 */
     private val conversationId: String = existingConversationId ?: newConversationId()
@@ -603,12 +603,12 @@ class RemoteConversationViewModel(
         updateConversationPendingQuestions(0)
         val notice = when (reason) {
             "submitted" -> when (source) {
-                "desktop" -> "已在电脑端作答，问题已收起"
-                "phone" -> if (ownSubmit) null else "已在另一台设备作答，问题已收起"
+                "desktop" -> "已在电脑端作答"
+                "phone" -> if (ownSubmit) null else "已在其他设备回答"
                 else -> "问题已处理"
             }
-            "timeout" -> "等待超时，问题已由电脑按超时策略处理"
-            "cancelled" -> "本轮已停止，问题已收起"
+            "timeout" -> "等待回答超时"
+            "cancelled" -> "本轮已停止"
             else -> "问题已处理"
         }
         if (notice != null) _state.value = _state.value.copy(notice = notice)
@@ -713,6 +713,8 @@ class RemoteConversationViewModel(
 
     private fun changeQuestionPage(delta: Int) {
         val ui = editableQuestion() ?: return
+        val question = ui.pending.questions[ui.page]
+        if (delta > 0 && !UserQuestionDrafting.isValid(question, ui.drafts.getValue(question.id))) return
         val target = (ui.page + delta).coerceIn(0, ui.pending.questions.lastIndex)
         if (target == ui.page) return
         _state.value = _state.value.copy(pendingQuestion = ui.copy(page = target))
@@ -1544,7 +1546,7 @@ class RemoteConversationViewModel(
 }
 
 private const val IMAGE_REFUSED = "当前模型不支持图片，请切换到支持视觉的模型"
-private const val QUESTION_SEND_BLOCKED = "电脑正在等待你回答问题，请先处理上方卡片"
+private const val QUESTION_SEND_BLOCKED = "请先处理待回答的问题"
 
 // 逐字放出：电脑约每秒推一次；间隔按实测平滑，限在合理范围内，免得一次长停顿把速度拖到很慢。
 private const val REVEAL_FRAME_MS = 16L
