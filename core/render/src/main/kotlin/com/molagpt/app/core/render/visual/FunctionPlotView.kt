@@ -26,9 +26,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,6 +55,8 @@ import com.molagpt.app.core.markdown.visual.CurveKind
 import com.molagpt.app.core.markdown.visual.FunctionPlotSpec
 import com.molagpt.app.core.markdown.visual.PlotCurve
 import com.molagpt.app.core.markdown.visual.PlotParam
+import com.molagpt.app.core.markdown.visual.Span
+import com.molagpt.app.core.markdown.visual.snapToStep
 import com.molagpt.app.core.render.LatexView
 import kotlin.math.PI
 import kotlin.math.abs
@@ -74,22 +78,31 @@ internal val PLOT_HEIGHT = 240.dp
  *
  * 原生绘制而不是塞一个网页：它是对话的一部分，跟着滚动、跟主题、滚出屏幕就不花钱。
  * 对话里只读数不平移——平移和列表滚动抢同一根手指；想拖动、放大就进全屏。
+ *
+ * @param inputs 由外部提供、随时会变的取值和坐标范围。
  */
 @Composable
-internal fun FunctionPlotView(spec: FunctionPlotSpec, modifier: Modifier = Modifier) {
-    val params = remember(spec) { PlotParams(spec) }
+internal fun FunctionPlotView(
+    spec: FunctionPlotSpec,
+    modifier: Modifier = Modifier,
+    params: PlotParams = remember(spec) { PlotParams() },
+    inputs: PlotInputs = PlotInputs(emptyMap(), spec.x, spec.y),
+) {
+    val live by rememberUpdatedState(inputs)
+    val title = spec.title?.takeIf { it.isNotBlank() }
     val host = LocalVisualHost.current
     VisualFrame(
-        title = spec.title?.takeIf { it.isNotBlank() } ?: "函数图像",
+        title = if (LocalVisualEmbedded.current) title else title ?: "函数图像",
         modifier = modifier,
         imageName = "函数图像",
-        onFullscreen = host?.let { h -> { h.openFullscreen { close -> FunctionPlotFullscreen(spec, params, close) } } },
+        onFullscreen = host?.let { h -> { h.openFullscreen { close -> FunctionPlotFullscreen(spec, params, live, close) } } },
     ) {
         PlotSurface(
             spec = spec,
             params = params,
+            inputs = inputs,
             fullscreen = false,
-            modifier = Modifier.fillMaxWidth().height(PLOT_HEIGHT).padding(horizontal = 6.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().height(PLOT_HEIGHT).padding(horizontal = visualInset(6.dp), vertical = 4.dp),
         )
         ParamSliders(spec, params)
         PlotLegend(spec, params)
@@ -97,7 +110,7 @@ internal fun FunctionPlotView(spec: FunctionPlotSpec, modifier: Modifier = Modif
 }
 
 @Composable
-private fun FunctionPlotFullscreen(spec: FunctionPlotSpec, params: PlotParams, close: () -> Unit) {
+private fun FunctionPlotFullscreen(spec: FunctionPlotSpec, params: PlotParams, inputs: PlotInputs, close: () -> Unit) {
     val canvas = MaterialTheme.colorScheme.background
     VisualFullscreenScaffold(
         title = spec.title?.takeIf { it.isNotBlank() } ?: "函数图像",
@@ -117,6 +130,7 @@ private fun FunctionPlotFullscreen(spec: FunctionPlotSpec, params: PlotParams, c
             PlotSurface(
                 spec = spec,
                 params = params,
+                inputs = inputs,
                 fullscreen = true,
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp),
                 surfaceColor = canvas,
@@ -130,31 +144,46 @@ private fun FunctionPlotFullscreen(spec: FunctionPlotSpec, params: PlotParams, c
 
 /** 滑块值和图例显隐：对话里和全屏共用一份，进出全屏不丢调好的参数。 */
 @Stable
-internal class PlotParams(spec: FunctionPlotSpec) {
-    val values = mutableStateListOf<Double>().apply { addAll(spec.params.map { it.default }) }
-    val hidden = mutableStateListOf<Boolean>().apply { addAll(spec.curves.map { false }) }
+internal class PlotParams {
+    private val values = mutableStateMapOf<String, Double>()
+    private val hidden = mutableStateMapOf<Int, Boolean>()
 
-    fun array(values: List<Double>): DoubleArray {
-        val fixed = FunctionPlotSpec.FIXED_VARIABLES.size
-        return DoubleArray(fixed + values.size).also { a -> values.forEachIndexed { i, v -> a[fixed + i] = v } }
+    operator fun get(param: PlotParam): Double = values[param.name] ?: param.default
+    operator fun set(param: PlotParam, value: Double) { values[param.name] = value }
+
+    fun isHidden(curve: Int) = hidden[curve] == true
+    fun toggle(curve: Int) { hidden[curve] = !isHidden(curve) }
+
+    /** 按 [FunctionPlotSpec.variableOrder] 排好的取值。 */
+    fun values(spec: FunctionPlotSpec, inputs: PlotInputs): List<Double> {
+        val own = spec.params.associate { it.name to this[it] }
+        return spec.variableOrder.map { inputs.externals[it] ?: own[it] ?: 0.0 }
     }
 }
+
+internal data class PlotInputs(val externals: Map<String, Double>, val x: Span?, val y: Span?)
 
 internal data class Viewport(val x0: Double, val x1: Double, val y0: Double, val y1: Double)
 
 /** 视窗和读数：每个画面各一份（全屏的宽高比不同，视窗不能共用）。 */
 @Stable
 private class PlotViewState {
-    var viewport by mutableStateOf<Viewport?>(null)
+    /** 读者移动、缩放过之后的视窗；没动过时为空，跟随自动取景。 */
+    var moved by mutableStateOf<Viewport?>(null)
     var readout by mutableStateOf<Pair<Double, Double>?>(null)
+    var size by mutableStateOf(IntSize.Zero)
+
+    /** 每次复位加一，按当前参数重新取景。 */
+    var resets by mutableIntStateOf(0)
     var home: Viewport? = null
-    var size: IntSize = IntSize.Zero
+    val viewport get() = moved ?: home
 }
 
 @Composable
 private fun PlotSurface(
     spec: FunctionPlotSpec,
     params: PlotParams,
+    inputs: PlotInputs,
     fullscreen: Boolean,
     modifier: Modifier,
     surfaceColor: androidx.compose.ui.graphics.Color? = null,
@@ -164,19 +193,22 @@ private fun PlotSurface(
     val measurer = rememberTextMeasurer(cacheSize = 64)
     val density = LocalDensity.current
     val view = remember(spec) { PlotViewState() }
-    val values = params.values.toList()
-    val hidden = params.hidden.toList()
+    val values = params.values(spec, inputs)
+    val sized = view.size
+    // 自己的滑块不带动取景，曲线变高才看得出来；外部的取值和范围变了则重新取景。
+    view.home = remember(spec, sized, inputs, view.resets) {
+        if (sized == IntSize.Zero) null else PlotEngine.computeHome(spec, values.toDoubleArray(), inputs, sized.width.toFloat(), sized.height.toFloat())
+    }
     val viewport = view.viewport
-    var sized by remember { mutableStateOf(IntSize.Zero) }
     val cell = with(density) { 2.5.dp.toPx() }
     val stroke = with(density) { 2.2.dp.toPx() }
-    val piTicks = remember(spec) { spec.x?.let { PlotEngine.isPiMultiple(it.min) && PlotEngine.isPiMultiple(it.max) } == true }
+    val piTicks = remember(inputs.x) { inputs.x?.let { PlotEngine.isPiMultiple(it.min) && PlotEngine.isPiMultiple(it.max) } == true }
 
-    val paths = remember(viewport, values, sized) {
-        if (viewport == null || sized.width == 0 || sized.height == 0) {
+    val paths = remember(spec, viewport, values, sized) {
+        if (viewport == null) {
             emptyList()
         } else {
-            PlotEngine.buildPaths(spec, params.array(values), viewport, sized.width.toFloat(), sized.height.toFloat(), cell)
+            PlotEngine.buildPaths(spec, values.toDoubleArray(), viewport, sized.width.toFloat(), sized.height.toFloat(), cell)
         }
     }
 
@@ -192,11 +224,8 @@ private fun PlotSurface(
             override fun onDoubleTap() {
                 // 按当前参数重新取景：振幅调大后复位，应该把变高的曲线框进来。
                 view.readout = null
-                val size = view.size
-                if (size.width == 0 || size.height == 0) return
-                val home = PlotEngine.computeHome(spec, params.array(params.values.toList()), size.width.toFloat(), size.height.toFloat())
-                view.home = home
-                view.viewport = home
+                view.moved = null
+                view.resets++
             }
 
             override fun onScrub(position: Offset) {
@@ -210,7 +239,7 @@ private fun PlotSurface(
                 val h = view.size.height.coerceAtLeast(1)
                 val dx = delta.x / w * (vp.x1 - vp.x0)
                 val dy = delta.y / h * (vp.y1 - vp.y0)
-                view.viewport = Viewport(vp.x0 - dx, vp.x1 - dx, vp.y0 + dy, vp.y1 + dy)
+                view.moved = Viewport(vp.x0 - dx, vp.x1 - dx, vp.y0 + dy, vp.y1 + dy)
             }
 
             override fun onTransform(centroid: Offset, pan: Offset, zoom: Float) {
@@ -225,7 +254,7 @@ private fun PlotSurface(
                 )
                 val span = next.x1 - next.x0
                 if (span < 1e-6 || span > 1e7) return
-                view.viewport = next
+                view.moved = next
                 onPan(pan)
             }
         }
@@ -237,10 +266,7 @@ private fun PlotSurface(
             .onSizeChanged { size ->
                 if (size == view.size || size.width == 0 || size.height == 0) return@onSizeChanged
                 view.size = size
-                val home = PlotEngine.computeHome(spec, params.array(params.values.toList()), size.width.toFloat(), size.height.toFloat())
-                view.home = home
-                view.viewport = home
-                sized = size
+                view.moved = null
             }
             .visualGestures(view, fullscreen, gestures),
     ) {
@@ -284,7 +310,7 @@ private fun PlotSurface(
         if (origin.x in 0f..w) drawLine(palette.axis, Offset(origin.x, 0f), Offset(origin.x, h), 1.2f)
 
         for ((curve, path) in paths) {
-            if (hidden.getOrElse(curve) { false }) continue
+            if (params.isHidden(curve)) continue
             drawPath(path, palette.series(curve), style = Stroke(stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
 
@@ -299,10 +325,10 @@ private fun PlotSurface(
             val lines = ArrayList<ReadoutLine>()
             val sx = PlotEngine.toScreen(vp, wx, 0.0, w, h).x
             drawLine(palette.axis, Offset(sx, 0f), Offset(sx, h), 1f)
-            val v = params.array(values)
+            val v = values.toDoubleArray()
             v[0] = wx
             spec.curves.forEachIndexed { i, curve ->
-                if (lines.size >= 5 || hidden.getOrElse(i) { false }) return@forEachIndexed
+                if (lines.size >= 5 || params.isHidden(i)) return@forEachIndexed
                 if (curve.error != null || curve.kind != CurveKind.EXPLICIT_Y) return@forEachIndexed
                 val value = curve.fn?.eval(v) ?: return@forEachIndexed
                 if (!value.isFinite()) return@forEachIndexed
@@ -328,8 +354,8 @@ private fun PlotSurface(
 private fun ParamSliders(spec: FunctionPlotSpec, params: PlotParams) {
     if (spec.params.isEmpty()) return
     val palette = rememberVisualPalette()
-    Column(modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 12.dp, top = 2.dp)) {
-        spec.params.forEachIndexed { i, param ->
+    Column(modifier = Modifier.fillMaxWidth().padding(start = visualInset(14.dp), end = visualInset(12.dp), top = 2.dp)) {
+        spec.params.forEach { param ->
             Row(modifier = Modifier.fillMaxWidth().height(44.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(modifier = Modifier.widthIn(min = 20.dp)) {
                     CompositionLocalProvider(LocalContentColor provides palette.text) {
@@ -337,8 +363,8 @@ private fun ParamSliders(spec: FunctionPlotSpec, params: PlotParams) {
                     }
                 }
                 Slider(
-                    value = params.values[i].toFloat(),
-                    onValueChange = { params.values[i] = snap(it.toDouble(), param) },
+                    value = params[param].toFloat(),
+                    onValueChange = { params[param] = snapToStep(it.toDouble(), param.min, param.max, param.step) },
                     valueRange = param.min.toFloat()..param.max.toFloat(),
                     colors = SliderDefaults.colors(
                         thumbColor = palette.accent,
@@ -347,7 +373,7 @@ private fun ParamSliders(spec: FunctionPlotSpec, params: PlotParams) {
                     modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
                 )
                 Text(
-                    text = VisualFormat.readout(params.values[i]),
+                    text = VisualFormat.readout(params[param]),
                     style = MaterialTheme.typography.labelMedium,
                     color = palette.text,
                     textAlign = TextAlign.End,
@@ -362,13 +388,11 @@ private fun ParamSliders(spec: FunctionPlotSpec, params: PlotParams) {
 private fun PlotLegend(spec: FunctionPlotSpec, params: PlotParams) {
     val palette = rememberVisualPalette()
     FlowRow(
-        modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = visualInset(8.dp), end = visualInset(8.dp), top = 2.dp, bottom = visualInset(8.dp)),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         spec.curves.forEachIndexed { i, curve ->
-            LegendEntry(curve, palette.series(i), hidden = params.hidden.getOrElse(i) { false }, palette = palette) {
-                params.hidden[i] = !params.hidden[i]
-            }
+            LegendEntry(curve, palette.series(i), hidden = params.isHidden(i), palette = palette) { params.toggle(i) }
         }
     }
 }
@@ -408,11 +432,6 @@ private fun LegendEntry(curve: PlotCurve, color: androidx.compose.ui.graphics.Co
     }
 }
 
-private fun snap(value: Double, param: PlotParam): Double {
-    val steps = ((value - param.min) / param.step).roundToInt()
-    return (param.min + steps * param.step).coerceIn(param.min, param.max)
-}
-
 private fun paramLatex(name: String): String = when {
     name in setOf("alpha", "beta", "gamma", "delta", "lambda", "mu", "sigma", "omega", "phi", "rho", "kappa") -> "\\$name"
     name.length > 1 && name[0].isLetter() && name.drop(1).all { it.isDigit() } -> "${name[0]}_{${name.drop(1)}}"
@@ -440,12 +459,12 @@ internal object PlotEngine {
         return if (pi) piStep(raw) else FunctionPlotSpec.niceStep(raw)
     }
 
-    fun computeHome(spec: FunctionPlotSpec, values: DoubleArray, width: Float, height: Float): Viewport {
+    fun computeHome(spec: FunctionPlotSpec, values: DoubleArray, inputs: PlotInputs, width: Float, height: Float): Viewport {
         val aspect = height / max(1f, width).toDouble()
         val hasExplicit = spec.curves.any { it.error == null && it.kind == CurveKind.EXPLICIT_Y }
 
         val x: Pair<Double, Double>
-        val given = spec.x
+        val given = inputs.x
         if (given != null) {
             x = given.min to given.max
         } else {
@@ -461,7 +480,7 @@ internal object PlotEngine {
             x = -10.0 to 10.0
         }
 
-        spec.y?.let { return Viewport(x.first, x.second, it.min, it.max) }
+        inputs.y?.let { return Viewport(x.first, x.second, it.min, it.max) }
         if (hasExplicit) sampleRange(spec, values, x.first, x.second)?.let { return Viewport(x.first, x.second, it.first, it.second) }
 
         // 两轴等比例，圆才像圆。
@@ -500,10 +519,11 @@ internal object PlotEngine {
         var minY = Double.MAX_VALUE
         var maxY = -Double.MAX_VALUE
         var any = false
-        val v = values.copyOf()
         for (curve in spec.curves) {
             val fn = curve.fn
             if (curve.error != null || fn == null) continue
+            // 每条曲线各用一份：沿 θ 取样会改掉外部给的 θ。
+            val v = values.copyOf()
             when (curve.kind) {
                 CurveKind.POLAR, CurveKind.PARAMETRIC -> for (i in 0..720) {
                     val t = curve.tMin + (curve.tMax - curve.tMin) * i / 720
@@ -543,10 +563,10 @@ internal object PlotEngine {
 
     fun buildPaths(spec: FunctionPlotSpec, values: DoubleArray, vp: Viewport, w: Float, h: Float, cell: Float): List<Pair<Int, Path>> {
         val result = ArrayList<Pair<Int, Path>>()
-        val v = values.copyOf()
         spec.curves.forEachIndexed { i, curve ->
             val fn = curve.fn
             if (curve.error != null || fn == null) return@forEachIndexed
+            val v = values.copyOf()
             val path = Path()
             when (curve.kind) {
                 CurveKind.EXPLICIT_Y -> traceExplicit(path, fn, v, vp, w, h, alongX = true)

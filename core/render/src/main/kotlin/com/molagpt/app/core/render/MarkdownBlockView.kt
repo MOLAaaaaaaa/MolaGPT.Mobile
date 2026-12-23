@@ -191,6 +191,15 @@ fun MarkdownBlockView(
             modifier = modifier.padding(vertical = 4.dp),
         )
         is MdBlock.MolaUi -> MolaUiBlockView(block, streaming = tailFade, modifier = modifier.padding(vertical = 6.dp))
+        is MdBlock.Questions -> Column(modifier.padding(vertical = 6.dp)) {
+            Text(
+                text = if (block.record.timedOut) "问答记录 · 已超时" else "问答记录",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+            QuestionRecordView(block.record)
+        }
         MdBlock.Divider -> HorizontalDivider(modifier = modifier.padding(vertical = 8.dp))
     }
 }

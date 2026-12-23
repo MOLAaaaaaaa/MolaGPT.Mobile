@@ -1,5 +1,7 @@
 package com.molagpt.app.feature.agentcontrol.desktop
 
+import com.molagpt.app.feature.chat.questions.RemoteUserQuestionCard
+
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -39,6 +41,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -251,12 +254,27 @@ fun RemoteConversationScreen(
                     overlap = { listState.topBarOverlap(overlapPx) },
                     title = {
                         Column {
-                            Text(
-                                text = state.title.ifBlank { "新对话" },
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = state.title.ifBlank { "新对话" },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                state.projectName?.let { project ->
+                                    Text(
+                                        text = "· $project",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .padding(start = 6.dp)
+                                            .widthIn(max = 96.dp),
+                                    )
+                                }
+                            }
                             // 副标题「阵营徽章 模型名 ▾」即模型选择器入口，与聊天页一致。
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -443,6 +461,14 @@ fun RemoteConversationScreen(
                                                 enabled = state.live,
                                                 changing = state.settingApprovalMode,
                                                 onSelect = vm::setApprovalMode,
+                                            )
+                                        }
+                                        state.draft?.takeIf { it.projects.isNotEmpty() }?.let { draft ->
+                                            RemoteProjectControl(
+                                                projects = draft.projects,
+                                                selected = draft.project,
+                                                enabled = state.live && !state.sending,
+                                                onSelect = vm::selectProject,
                                             )
                                         }
                                     },

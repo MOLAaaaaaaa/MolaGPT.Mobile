@@ -29,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.molagpt.app.core.model.QuestionRecord
 import com.molagpt.app.core.model.ToolStatus
 import com.molagpt.app.core.model.ServerToolInfo
 
@@ -53,6 +54,10 @@ fun ToolCallView(
     val meta = provider?.takeIf { it.isNotBlank() } ?: readableToolName(name)
     val preview = resultPreview?.takeIf { it.isNotBlank() }
         ?: argsJson?.takeIf { it.isNotBlank() }?.let { "参数：\n```json\n$it\n```" }
+
+    val questions = remember(name, resultPreview) {
+        if (name == "ask_user_question") resultPreview?.let(QuestionRecord::parse) else null
+    }
 
     var collapsed by remember { mutableStateOf(!expandWhileRunning || status != ToolStatus.RUNNING) }
     LaunchedEffect(status, expandWhileRunning) {
@@ -111,7 +116,8 @@ fun ToolCallView(
         if (onDownload != null) androidx.compose.material3.TextButton(onClick = onDownload, enabled = !actionBusy) { Text("下载文件") }
 
         AnimatedVisibility(visible = !collapsed && preview != null) {
-            StreamingMarkdownView(
+            if (questions != null) QuestionRecordView(questions, Modifier.padding(top = 10.dp))
+            else StreamingMarkdownView(
                 markdown = preview!!.trim(),
                 // 比思考块（0.78）还小一档：工具结果是给模型读的原始产物，人只需要扫一眼确认拿到了东西。
                 // 字号压下来同时也压住了 mcp_call / execute_python_code 这类没有专门裁剪的长输出的高度。

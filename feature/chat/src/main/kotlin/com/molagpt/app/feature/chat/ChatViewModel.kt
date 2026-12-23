@@ -1014,6 +1014,7 @@ class ChatViewModel(
             isMolaModelConfigLoaded = meta.isMolaModelConfigLoaded,
             isModelRefreshing = meta.isModelRefreshing,
             isStreaming = streamState.isStreaming,
+            activeRunId = streamState.streamSessionId.takeIf { streamState.active && streamState.official },
             recoveryStatus = inFlight?.metadata?.takeIf {
                 streamState.isStreaming && it["pendingRecovery"] == "true"
             }?.get("pending"),
@@ -1888,6 +1889,7 @@ class ChatViewModel(
         } else {
             history
         }
+        val visualAnswers = (settingsFlow.value ?: AppSettings()).visualAnswersEnabled
         val messages = if (effectiveKind == ProviderKind.BYOK) {
             val vars = buildPromptVariables(providerModel, modelDisplayName)
             // 角色卡（酒馆）走完整组装：人设分段、示例对话、世界书按位置插入。
@@ -1902,7 +1904,6 @@ class ChatViewModel(
             // 顺序固定为 角色提示 → 会话提示 → 记忆块 → 记忆使用规则 → 可视化协议：
             // 记忆是背景数据，必须排在角色定义之后，不能反过来影响助手身份。
             // 可视化协议是这台设备能渲染什么，与桌面端一样放在最后。
-            val visualAnswers = (settingsFlow.value ?: AppSettings()).visualAnswersEnabled
             val sysText = listOfNotNull(
                 personaText?.takeIf { it.isNotBlank() },
                 buildMemoryContext(requestTools),
@@ -1958,6 +1959,7 @@ class ChatViewModel(
             rolePlay = effectiveKind == ProviderKind.BYOK && activePersona.value?.isRolePlay == true,
             contextCheckpointId = coverage?.checkpointId,
             availableSkills = skills,
+            visualAnswers = visualAnswers,
             slidesMode = slidesMode?.takeIf { effectiveKind == ProviderKind.MOLAGPT },
             runSeed = runSeed,
             isRegen = isRegen,

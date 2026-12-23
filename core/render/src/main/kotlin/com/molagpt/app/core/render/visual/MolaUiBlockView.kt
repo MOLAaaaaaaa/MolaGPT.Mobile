@@ -54,7 +54,8 @@ import com.molagpt.app.core.markdown.visual.StatGridSpec
  */
 @Composable
 fun MolaUiBlockView(block: MdBlock.MolaUi, streaming: Boolean, modifier: Modifier = Modifier) {
-    val parsed = if (!block.closed && !streaming && block.parsed is MolaUiParsed.Incomplete) {
+    val final = block.closed || !streaming
+    val parsed = if (final && !block.closed && block.parsed !is MolaUiParsed.Ready) {
         remember(block.source) { MolaUiParser.parseCached(block.source, closed = true) }
     } else {
         block.parsed
@@ -63,6 +64,11 @@ fun MolaUiBlockView(block: MdBlock.MolaUi, streaming: Boolean, modifier: Modifie
         when (parsed) {
             is MolaUiParsed.Incomplete -> Placeholder(parsed.component, modifier)
             is MolaUiParsed.Invalid -> Fallback(parsed.reason, block.source, modifier)
+            is MolaUiParsed.Interface -> if (final && !parsed.document.done) {
+                Fallback("内容没有写完", block.source, modifier)
+            } else {
+                MolaUiInterfaceView(parsed.document, block.source, final, modifier)
+            }
             is MolaUiParsed.Ready -> when (val spec = parsed.spec) {
                 is FunctionPlotSpec -> FunctionPlotView(spec, modifier)
                 is ChartSpec -> ChartView(spec, modifier)
@@ -77,13 +83,13 @@ fun MolaUiBlockView(block: MdBlock.MolaUi, streaming: Boolean, modifier: Modifie
 @Composable
 private fun Placeholder(component: String?, modifier: Modifier) {
     val palette = rememberVisualPalette()
-    val (height: Dp, label) = when (component) {
-        "function-plot", "plot", "function" -> PLOT_HEIGHT + 90.dp to "正在绘制函数图像…"
-        "chart" -> CHART_HEIGHT + 80.dp to "正在生成图表…"
-        "data-table", "table" -> 420.dp to "正在生成表格…"
-        "stat-grid", "stats", "metrics" -> 170.dp to "正在生成指标…"
-        "card-grid", "cards" -> 260.dp to "正在生成卡片…"
-        else -> 96.dp to "正在生成组件…"
+    val height: Dp = when (component) {
+        "function-plot", "plot", "function" -> PLOT_HEIGHT + 90.dp
+        "chart" -> CHART_HEIGHT + 80.dp
+        "data-table", "table" -> 420.dp
+        "stat-grid", "stats", "metrics" -> 170.dp
+        "card-grid", "cards" -> 260.dp
+        else -> 96.dp
     }
     val shape = RoundedCornerShape(12.dp)
     Box(
@@ -97,9 +103,19 @@ private fun Placeholder(component: String?, modifier: Modifier) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.5.dp, color = palette.muted)
             Spacer(Modifier.width(8.dp))
-            Text(label, style = MaterialTheme.typography.labelMedium, color = palette.muted)
+            Text(placeholderLabel(component), style = MaterialTheme.typography.labelMedium, color = palette.muted)
         }
     }
+}
+
+internal fun placeholderLabel(component: String?): String = when (component) {
+    "function-plot", "plot", "function" -> "正在绘制函数图像…"
+    "drawing" -> "正在绘制示意图…"
+    "chart" -> "正在生成图表…"
+    "data-table", "table" -> "正在生成表格…"
+    "stat-grid", "stats", "metrics" -> "正在生成指标…"
+    "card-grid", "cards" -> "正在生成卡片…"
+    else -> "正在生成组件…"
 }
 
 /** 哪里不对说一句，源码点一下就能看——不留空白，也不悄悄换成别的东西。 */

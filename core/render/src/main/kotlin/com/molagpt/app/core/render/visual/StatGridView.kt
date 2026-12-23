@@ -49,7 +49,7 @@ import kotlin.math.roundToInt
 @Composable
 internal fun StatGridView(spec: StatGridSpec, modifier: Modifier = Modifier) {
     VisualFrame(title = spec.title, modifier = modifier, imageName = "指标") {
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(start = visualInset(12.dp), end = visualInset(12.dp), top = visualInset(8.dp), bottom = visualInset(12.dp))) {
             // 竖屏两列；横屏或平板按最小卡宽 150dp 排，最多四列。
             val columns = (maxWidth / 150.dp).toInt().coerceIn(2, 4).coerceAtMost(spec.items.size.coerceAtLeast(1))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

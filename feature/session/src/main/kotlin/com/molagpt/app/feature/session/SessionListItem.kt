@@ -14,8 +14,10 @@ sealed interface SessionListItem {
     val key: String
     val contentType: String
 
-    data class Header(val label: String) : SessionListItem {
-        override val key: String = "h:$label"
+    data class Header(
+        val label: String,
+        override val key: String = "h:$label",
+    ) : SessionListItem {
         override val contentType: String = "header"
     }
 
@@ -30,8 +32,8 @@ sealed interface SessionListItem {
         override val groupLabel: String,
         /** 正文命中片段；标题命中或非搜索态为 null，UI 据此决定是否展示第二行。 */
         val snippet: String? = null,
+        override val key: String = conversation.sessionId,
     ) : Grouped {
-        override val key: String = conversation.sessionId
         override val contentType: String = "conversation"
     }
 
@@ -42,8 +44,8 @@ sealed interface SessionListItem {
         override val groupLabel: String,
         /** 来源标签里的次要信息：离线状态，以及多台电脑时的电脑名。 */
         val detail: String?,
+        override val key: String = "desktop:${row.machineId}/${row.conversation.id}",
     ) : Grouped {
-        override val key: String = "desktop:${row.machineId}/${row.conversation.id}"
         override val contentType: String = "desktop-conversation"
     }
 }
@@ -84,6 +86,7 @@ class PersonaLabels private constructor(private val namesById: Map<String, Strin
 internal class SessionListGrouping(
     now: Long = System.currentTimeMillis(),
     locale: Locale = Locale.getDefault(),
+    private val keyPrefix: String = "",
 ) {
     private val startToday: Long
     private val startWeek: Long
@@ -109,6 +112,7 @@ internal class SessionListGrouping(
             time = timeLabel(conversation.updatedAt, startToday, startWeek, timeFormat, dateFormat),
             groupLabel = if (conversation.pinned) GROUP_PINNED else groupOf(conversation.updatedAt),
             snippet = hit.matchedSnippet?.let(::normalizeSnippet)?.takeIf { it.isNotEmpty() },
+            key = "$keyPrefix${conversation.sessionId}",
         )
     }
 
@@ -122,6 +126,7 @@ internal class SessionListGrouping(
                 "离线".takeIf { !row.online },
                 row.machineName.takeIf { showMachine },
             ).joinToString(" · ").ifEmpty { null },
+            key = "${keyPrefix}desktop:${row.machineId}/${row.conversation.id}",
         )
     }
 
@@ -133,7 +138,11 @@ internal class SessionListGrouping(
 
     fun headerBetween(before: SessionListItem.Grouped?, after: SessionListItem.Grouped?): SessionListItem.Header? {
         if (after == null) return null
-        return if (before?.groupLabel == after.groupLabel) null else SessionListItem.Header(after.groupLabel)
+        return if (before?.groupLabel == after.groupLabel) {
+            null
+        } else {
+            SessionListItem.Header(after.groupLabel, key = "${keyPrefix}h:${after.groupLabel}")
+        }
     }
 }
 

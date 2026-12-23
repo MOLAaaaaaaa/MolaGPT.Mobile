@@ -1,5 +1,11 @@
 package com.molagpt.app.feature.agentcontrol.desktop
 
+import com.molagpt.app.feature.chat.questions.UserQuestionDrafting
+import com.molagpt.app.feature.chat.questions.UserQuestionDraft
+import com.molagpt.app.feature.chat.questions.RemoteQuestionDraftStore
+import com.molagpt.app.feature.chat.questions.UserQuestionChoice
+import com.molagpt.app.feature.chat.questions.questionRemainingClock
+
 import com.molagpt.app.core.model.UserQuestion
 import com.molagpt.app.core.model.UserQuestionAnswerStatus
 import com.molagpt.app.core.model.UserQuestionOption

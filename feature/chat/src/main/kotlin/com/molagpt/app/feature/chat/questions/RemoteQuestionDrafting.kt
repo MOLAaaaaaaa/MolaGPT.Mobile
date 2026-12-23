@@ -1,6 +1,7 @@
-package com.molagpt.app.feature.agentcontrol.desktop
+package com.molagpt.app.feature.chat.questions
 
 import com.molagpt.app.core.model.UserQuestion
+import com.molagpt.app.core.model.PendingUserQuestion
 import com.molagpt.app.core.model.UserQuestionAnswer
 import com.molagpt.app.core.model.UserQuestionAnswerStatus
 
@@ -185,4 +186,15 @@ class RemoteQuestionDraftStore {
         /** 应用进程内共享：远控会话 ViewModel 在切走后被清掉，但同一进程重新进入仍需恢复草稿。 */
         val shared = RemoteQuestionDraftStore()
     }
+}
+
+data class RemotePendingQuestionUi(
+    val pending: PendingUserQuestion,
+    /** 收到载荷或最近一次单调时钟刷新后的剩余毫秒；零即本机停止作答。 */
+    val remainingMs: Long,
+    val page: Int = 0,
+    val drafts: Map<String, UserQuestionDraft> = emptyMap(),
+    val submitting: Boolean = false,
+) {
+    val expired: Boolean get() = remainingMs <= 0
 }

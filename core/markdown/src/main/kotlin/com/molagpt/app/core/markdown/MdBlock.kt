@@ -1,5 +1,7 @@
 package com.molagpt.app.core.markdown
 
+import com.molagpt.app.core.model.QuestionRecord
+
 /**
  * 中性 Markdown 模型（不依赖 Compose）。:core:render 把它映射成 Compose 组件，
  * 从而 markdown 解析层可在后台线程跑、可单测、且与 UI 解耦。
@@ -35,6 +37,8 @@ sealed interface MdBlock {
         val closed: Boolean,
         val parsed: com.molagpt.app.core.markdown.visual.MolaUiParsed,
     ) : MdBlock
+    /** 官方 Chat 的只读问答记录。 */
+    data class Questions(val record: QuestionRecord) : MdBlock
     /** 块级公式（`$$...$$`、`\[...\]`、math fence 或常见数学 environment）。 */
     data class MathBlock(val expr: String) : MdBlock
     data object Divider : MdBlock

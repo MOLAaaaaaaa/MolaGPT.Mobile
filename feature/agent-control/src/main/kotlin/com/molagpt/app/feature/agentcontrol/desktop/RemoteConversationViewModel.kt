@@ -1,5 +1,10 @@
 package com.molagpt.app.feature.agentcontrol.desktop
 
+import com.molagpt.app.feature.chat.questions.UserQuestionDrafting
+import com.molagpt.app.feature.chat.questions.UserQuestionDraft
+import com.molagpt.app.feature.chat.questions.RemoteQuestionDraftStore
+import com.molagpt.app.feature.chat.questions.RemotePendingQuestionUi
+
 import android.net.Uri
 import android.util.Base64
 import androidx.lifecycle.ViewModel
@@ -17,8 +22,8 @@ import com.molagpt.app.core.model.RemoteAttachmentRules
 import com.molagpt.app.core.model.RemoteModelChoice
 import com.molagpt.app.core.model.RemoteModelGroup
 import com.molagpt.app.core.model.RemotePersona
+import com.molagpt.app.core.model.RemoteProject
 import com.molagpt.app.core.model.RemoteSettings
-import com.molagpt.app.core.model.PendingUserQuestion
 import com.molagpt.app.core.model.UserQuestion
 import com.molagpt.app.core.model.UserQuestionAnswer
 import com.molagpt.app.core.model.Role
@@ -60,6 +65,8 @@ import java.util.UUID
 data class RemoteConversationUiState(
     val title: String = "",
     val modelLabel: String? = null,
+    /** 对话所属项目；草稿选中的项目在 [draft] 里。 */
+    val projectName: String? = null,
     /** 与电脑实时同步中：快照已打开、连接在线。 */
     val live: Boolean = false,
     /** 电脑当前在线（实时连接看到它）。 */
@@ -105,19 +112,13 @@ data class RemoteConversationUiState(
     val agentPage: RemoteAgentPage? = null,
 )
 
-/** 草稿可选的角色，来自电脑。 */
-data class RemoteDraftUi(val personas: List<RemotePersona>, val personaId: String?)
-
-data class RemotePendingQuestionUi(
-    val pending: PendingUserQuestion,
-    /** 收到载荷或最近一次单调时钟刷新后的剩余毫秒；零即本机停止作答。 */
-    val remainingMs: Long,
-    val page: Int = 0,
-    val drafts: Map<String, UserQuestionDraft> = emptyMap(),
-    val submitting: Boolean = false,
-) {
-    val expired: Boolean get() = remainingMs <= 0
-}
+/** 草稿可选的角色与项目，来自电脑。 */
+data class RemoteDraftUi(
+    val personas: List<RemotePersona>,
+    val personaId: String?,
+    val projects: List<RemoteProject> = emptyList(),
+    val project: RemoteProject? = null,
+)
 
 data class RemoteAgentPage(
     val agentId: String,
@@ -156,6 +157,10 @@ class RemoteConversationViewModel(
     private var draftSettings: RemoteSettings? = null
     private var draftPersonaId: String? = null
     private var draftPersonas: List<RemotePersona> = emptyList()
+    private var draftProjectId: String? = null
+    private var draftProjects: List<RemoteProject> = emptyList()
+    /** 选过的项目；当前模型不提供项目时不生效，换回来仍在。 */
+    private val draftProject: RemoteProject? get() = draftProjects.firstOrNull { it.id == draftProjectId }
     private var draftJob: Job? = null
 
     private val raw = mutableListOf<JsonObject>()
@@ -428,6 +433,7 @@ class RemoteConversationViewModel(
                 draftSettings = defaults.settings
                 draftPersonas = defaults.personas
                 draftPersonaId = defaults.personaId
+                draftProjects = defaults.projects
                 opened = true
                 publish { it.copy(live = true, opening = false, retrying = false, desktopOnline = true, unpaired = false, notice = null) }
             } catch (error: DesktopRemoteException) {
@@ -442,6 +448,12 @@ class RemoteConversationViewModel(
         publish { it }
         val settings = currentSettings()
         loadDraft(settings?.providerId ?: draftProviderId, settings?.modelId ?: draftModelId, personaId)
+    }
+
+    /** [projectId] 为 null 即不使用项目。归属随首条消息定下，之后不能改。 */
+    fun selectProject(projectId: String?) {
+        draftProjectId = projectId
+        publish { it }
     }
 
     private fun onPush(push: DesktopPush) {
@@ -842,6 +854,7 @@ class RemoteConversationViewModel(
                 put("providerId", settings.providerId)
                 put("modelId", settings.modelId)
                 draftPersonaId?.let { put("personaId", it) }
+                draftProject?.let { put("projectId", it.id) }
                 if (settings.networkAvailable) put("network", settings.networkOn)
                 if (settings.thinkingToggle) put("thinking", settings.thinkingOn)
                 settings.effort?.let { put("effort", it) }
@@ -1500,9 +1513,10 @@ class RemoteConversationViewModel(
         val settings = currentSettings()
         _state.value = update(_state.value).copy(
             conversationId = conversationId,
-            draft = if (drafting) RemoteDraftUi(draftPersonas, draftPersonaId) else null,
+            draft = if (drafting) RemoteDraftUi(draftPersonas, draftPersonaId, draftProjects, draftProject) else null,
             title = conversation.string("title") ?: _state.value.title,
             modelLabel = settings?.model ?: conversation.string("modelLabel") ?: _state.value.modelLabel,
+            projectName = conversation.string("projectName")?.takeIf { it.isNotBlank() },
             settings = settings.takeIf { readOnly == null },
             busy = conversation.bool("busy") == true || messages.any { it.isStreaming && it.role == Role.ASSISTANT },
             readOnly = readOnly,

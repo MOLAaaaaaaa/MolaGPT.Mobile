@@ -85,7 +85,7 @@ internal fun DataTableView(spec: DataTableSpec, modifier: Modifier = Modifier) {
     var descending by rememberSaveable { mutableStateOf(false) }
     var page by rememberSaveable { mutableIntStateOf(0) }
     // 最后一页通常更短。高度只增不减，「下一页」就一直停在手指下。
-    var bodyMin by remember { mutableIntStateOf(0) }
+    var bodyMin by remember(spec) { mutableIntStateOf(0) }
 
     val collator = remember { Collator.getInstance(Locale.getDefault()) }
     val needle = query.trim()
@@ -107,7 +107,7 @@ internal fun DataTableView(spec: DataTableSpec, modifier: Modifier = Modifier) {
     val count = if (needle.isNotEmpty()) "${view.size} / ${spec.rows.size} 行" else "${spec.rows.size} 行"
     val widths = remember(spec) { columnWidths(spec) }
     VisualFrame(
-        title = spec.title?.takeIf { it.isNotBlank() } ?: "表格",
+        title = spec.title?.takeIf { it.isNotBlank() } ?: if (LocalVisualEmbedded.current) null else "表格",
         meta = count,
         imageName = "表格",
         modifier = modifier,
@@ -174,7 +174,7 @@ internal fun DataTableView(spec: DataTableSpec, modifier: Modifier = Modifier) {
         }
         if (pageCount > 1) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = visualInset(14.dp), end = visualInset(4.dp)),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -193,7 +193,15 @@ internal fun DataTableView(spec: DataTableSpec, modifier: Modifier = Modifier) {
                 ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "下一页") }
             }
         } else {
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(visualInset(6.dp)))
+        }
+        if (spec.totalRows > DataTableSpec.MAX_ROWS) {
+            Text(
+                text = "共 ${spec.totalRows} 行，表中为前 ${DataTableSpec.MAX_ROWS} 行",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.muted,
+                modifier = Modifier.padding(horizontal = visualInset(14.dp)).padding(bottom = 8.dp),
+            )
         }
     }
 }
@@ -204,7 +212,7 @@ private fun SearchField(query: String, palette: VisualPalette, onChange: (String
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp)
+            .padding(horizontal = visualInset(12.dp))
             .padding(top = 6.dp)
             .height(38.dp)
             .clip(shape)

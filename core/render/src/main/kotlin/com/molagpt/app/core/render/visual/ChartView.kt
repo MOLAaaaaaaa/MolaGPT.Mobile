@@ -21,9 +21,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,6 +35,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -47,6 +49,7 @@ import com.molagpt.app.core.markdown.visual.ChartSpec
 import com.molagpt.app.core.markdown.visual.ChartType
 import com.molagpt.app.core.markdown.visual.FunctionPlotSpec
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -59,29 +62,45 @@ internal val CHART_HEIGHT = 220.dp
 /**
  * 内嵌数据图表：折线、柱状、面积、散点、饼图，图例点按显隐，按住横向拖动读数。
  * 固定高度，理由同函数图像。
+ *
+ * @param onPick 给了就能点选数据，收到从 0 开始的序号；[selected] 是此刻选中的那个。
  */
 @Composable
-internal fun ChartView(spec: ChartSpec, modifier: Modifier = Modifier) {
-    val state = remember(spec) { ChartState(spec) }
+internal fun ChartView(
+    spec: ChartSpec,
+    modifier: Modifier = Modifier,
+    state: ChartState = remember(spec) { ChartState() },
+    selected: Int? = null,
+    onPick: ((Int) -> Unit)? = null,
+) {
     val host = LocalVisualHost.current
+    val title = spec.title?.takeIf { it.isNotBlank() }
+    // 全屏页由宿主另行组合，图里的数据变了也要跟着变。
+    val live by rememberUpdatedState(ChartContent(spec, selected, onPick))
     VisualFrame(
-        title = spec.title?.takeIf { it.isNotBlank() } ?: "图表",
+        title = if (LocalVisualEmbedded.current) title else title ?: "图表",
         meta = spec.unit?.takeIf { it.isNotBlank() }?.let { "单位：$it" },
         modifier = modifier,
-        onFullscreen = host?.let { h -> { h.openFullscreen { close -> ChartFullscreen(spec, state, close) } } },
+        onFullscreen = host?.let { h -> { h.openFullscreen { close -> ChartFullscreen(live, state, close) } } },
     ) {
         ChartSurface(
-            spec = spec,
+            chart = live,
             state = state,
-            modifier = Modifier.fillMaxWidth().height(CHART_HEIGHT).padding(start = 8.dp, end = 12.dp, top = 6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(CHART_HEIGHT)
+                .padding(start = visualInset(8.dp), end = visualInset(12.dp), top = 6.dp),
         )
         ChartLegend(spec, state)
     }
 }
 
+private class ChartContent(val spec: ChartSpec, val selected: Int?, val onPick: ((Int) -> Unit)?)
+
 @Composable
-private fun ChartFullscreen(spec: ChartSpec, state: ChartState, close: () -> Unit) {
+private fun ChartFullscreen(chart: ChartContent, state: ChartState, close: () -> Unit) {
     val canvas = MaterialTheme.colorScheme.background
+    val spec = chart.spec
     VisualFullscreenScaffold(
         title = spec.title?.takeIf { it.isNotBlank() } ?: "图表",
         hint = spec.unit?.takeIf { it.isNotBlank() }?.let { "单位：$it" },
@@ -98,7 +117,7 @@ private fun ChartFullscreen(spec: ChartSpec, state: ChartState, close: () -> Uni
                 ),
         ) {
             ChartSurface(
-                spec = spec,
+                chart = chart,
                 state = state,
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(start = 8.dp, end = 16.dp, top = 8.dp),
                 surfaceColor = canvas,
@@ -109,26 +128,45 @@ private fun ChartFullscreen(spec: ChartSpec, state: ChartState, close: () -> Uni
     }
 }
 
+/** 图例里被隐藏的系列。 */
 @Stable
-private class ChartState(spec: ChartSpec) {
-    val hidden = mutableStateListOf<Boolean>().apply { addAll(spec.series.map { false }) }
+internal class ChartState {
+    private val hidden = mutableStateMapOf<Int, Boolean>()
+    fun isHidden(series: Int) = hidden[series] == true
+    fun toggle(series: Int) { hidden[series] = !isHidden(series) }
+}
+
+/** 最近一次画出的图上，某个位置对应第几个数据。 */
+private class ChartHits {
+    var at: (Offset) -> Int? = { null }
 }
 
 @Composable
 private fun ChartSurface(
-    spec: ChartSpec,
+    chart: ChartContent,
     state: ChartState,
     modifier: Modifier,
-    surfaceColor: androidx.compose.ui.graphics.Color? = null,
+    surfaceColor: Color? = null,
 ) {
+    val spec = chart.spec
     val palette = rememberVisualPalette()
     val measurer = rememberTextMeasurer(cacheSize = 96)
     var touch by remember(spec) { mutableStateOf<Offset?>(null) }
-    val hidden = state.hidden.toList()
+    val visible = spec.series.indices.filter { !state.isHidden(it) }
+    val hits = remember { ChartHits() }
+    val onPick by rememberUpdatedState(chart.onPick)
+    // 量最宽的分类标签时不必每个都排一遍版。
+    val widest = remember(spec) { spec.categories.maxByOrNull { label -> label.sumOf { if (it.code >= 0x2E80) 2L else 1L } }.orEmpty() }
     val gestures = remember(spec) {
         object : VisualGestures {
             override fun onTap(position: Offset) {
-                touch = if (touch != null) null else position
+                val pick = onPick
+                if (pick == null) {
+                    touch = if (touch != null) null else position
+                } else {
+                    touch = null
+                    hits.at(position)?.let(pick)
+                }
             }
 
             override fun onScrub(position: Offset) {
@@ -139,9 +177,9 @@ private fun ChartSurface(
     Canvas(modifier = modifier.clipToBounds().visualGestures(spec, fullscreen = false, handler = gestures)) {
         if (size.width < 40 || size.height < 40) return@Canvas
         when (spec.type) {
-            ChartType.PIE -> drawPie(spec, palette, measurer, touch)
-            ChartType.SCATTER -> drawScatter(spec, hidden, palette, measurer, touch)
-            else -> drawCategorical(spec, hidden, palette, measurer, touch, surfaceColor ?: palette.surface)
+            ChartType.PIE -> drawPie(spec, palette, measurer, touch, chart.selected, hits)
+            ChartType.SCATTER -> drawScatter(spec, visible, palette, measurer, touch, chart.selected, hits)
+            else -> drawCategorical(spec, visible, widest, palette, measurer, touch, surfaceColor ?: palette.surface, chart.selected, hits)
         }
     }
 }
@@ -149,6 +187,15 @@ private fun ChartSurface(
 @Composable
 private fun ChartLegend(spec: ChartSpec, state: ChartState) {
     val palette = rememberVisualPalette()
+    val inset = visualInset(8.dp)
+    if (spec.totalPoints > ChartSpec.MAX_POINTS) {
+        Text(
+            text = "共 ${spec.totalPoints} 个点，图中为前 ${ChartSpec.MAX_POINTS} 个",
+            style = MaterialTheme.typography.labelSmall,
+            color = palette.muted,
+            modifier = Modifier.padding(horizontal = inset + 6.dp).padding(top = 4.dp),
+        )
+    }
     val entries = ArrayList<Triple<Int, String, Boolean>>()
     if (spec.type == ChartType.PIE) {
         val values = spec.series[0].values
@@ -162,20 +209,19 @@ private fun ChartLegend(spec: ChartSpec, state: ChartState) {
         spec.series.forEachIndexed { i, s -> entries += Triple(i, s.name, spec.series.size > 1) }
     }
     if (entries.isEmpty()) {
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(visualInset(10.dp)))
         return
     }
     FlowRow(
-        modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = inset, end = inset, top = 4.dp, bottom = inset),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         entries.forEach { (index, text, toggle) ->
-            val hidden = toggle && state.hidden.getOrElse(index) { false }
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(enabled = toggle) { state.hidden[index] = !state.hidden[index] }
-                    .alpha(if (hidden) 0.45f else 1f)
+                    .clickable(enabled = toggle) { state.toggle(index) }
+                    .alpha(if (toggle && state.isHidden(index)) 0.45f else 1f)
                     .padding(horizontal = 6.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -191,20 +237,24 @@ private fun ChartLegend(spec: ChartSpec, state: ChartState) {
 
 private fun DrawScope.drawCategorical(
     spec: ChartSpec,
-    hidden: List<Boolean>,
+    visible: List<Int>,
+    widestCategory: String,
     palette: VisualPalette,
     measurer: TextMeasurer,
     touch: Offset?,
-    surfaceColor: androidx.compose.ui.graphics.Color,
+    surfaceColor: Color,
+    selected: Int?,
+    hits: ChartHits,
 ) {
     val n = spec.categories.size
     if (n == 0) return
-    val visible = spec.series.indices.filter { !hidden.getOrElse(it) { false } }
     val stacked = spec.stacked && (spec.type == ChartType.BAR || spec.type == ChartType.AREA)
     fun value(series: Int, category: Int): Double? = spec.series[series].values.getOrNull(category)
 
-    var lo = 0.0
-    var hi = 0.0
+    // 柱和面积从零量起；折线看的是变化，硬把零放进来会把 82 → 77 压成一条平线。
+    val fromZero = spec.type != ChartType.LINE
+    var lo = if (fromZero) 0.0 else Double.POSITIVE_INFINITY
+    var hi = if (fromZero) 0.0 else Double.NEGATIVE_INFINITY
     for (c in 0 until n) {
         var positive = 0.0
         var negative = 0.0
@@ -222,7 +272,15 @@ private fun DrawScope.drawCategorical(
             hi = max(hi, positive)
         }
     }
-    if (hi - lo < 1e-12) hi = lo + 1
+    if (lo > hi) {
+        lo = 0.0
+        hi = 1.0
+    }
+    if (hi - lo < 1e-12) {
+        val half = if (lo == 0.0) 1.0 else abs(lo) / 2
+        if (!fromZero) lo -= half
+        hi += if (fromZero) 1.0 else half
+    }
     val step = FunctionPlotSpec.niceStep((hi - lo) / 5)
     val yMin = floor(lo / step) * step
     val yMax = ceil(hi / step) * step
@@ -239,16 +297,27 @@ private fun DrawScope.drawCategorical(
     fun y(v: Double) = (plot.bottom - (v - yMin) / (yMax - yMin) * plot.height).toFloat()
     val band = plot.width / n
     fun x(c: Int) = plot.left + band * (c + 0.5f)
+    hits.at = { p -> if (p.x in plot.left..plot.right) ((p.x - plot.left) / band).toInt().coerceIn(0, n - 1) else null }
+
+    if (selected != null && selected in 0 until n) {
+        val width = min(band, 80.dp.toPx())
+        drawRoundRect(
+            palette.accent.copy(alpha = 0.14f),
+            Offset(x(selected) - width / 2, plot.top),
+            Size(width, plot.height),
+            CornerRadius(6.dp.toPx()),
+        )
+    }
 
     for ((v, text) in yLabels) {
         val yy = y(v)
         drawLine(palette.grid, Offset(plot.left, yy), Offset(plot.right, yy), 1f)
         drawText(text, topLeft = Offset(left - text.size.width - 6.dp.toPx(), yy - text.size.height / 2f))
     }
-    drawLine(palette.axis, Offset(plot.left, y(0.0)), Offset(plot.right, y(0.0)), 1.2f)
+    if (yMin <= 0 && yMax >= 0) drawLine(palette.axis, Offset(plot.left, y(0.0)), Offset(plot.right, y(0.0)), 1.2f)
 
     // 分类标签隔 k 个画一个，不会挤在一起。
-    val widest = spec.categories.maxOf { measureLabel(measurer, it, palette.muted).size.width } + 8.dp.toPx()
+    val widest = measureLabel(measurer, widestCategory, palette.muted).size.width + 8.dp.toPx()
     val every = max(1, ceil(widest / max(1f, band)).toInt())
     var c = 0
     while (c < n) {
@@ -283,24 +352,33 @@ private fun DrawScope.drawCategorical(
         val stroke = Stroke(2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
         for (s in visible) {
             val points = arrayOfNulls<Offset>(n)
-            val lower = ArrayList<Offset>()
+            val lower = arrayOfNulls<Offset>(n)
             for (cat in 0 until n) {
                 val v = value(s, cat) ?: continue
                 val from = if (stacked) cumulative[cat] else 0.0
                 val to = if (stacked) from + v else v
                 if (stacked) cumulative[cat] = to
                 points[cat] = Offset(x(cat), y(to))
-                lower += Offset(x(cat), y(from))
+                lower[cat] = Offset(x(cat), y(from))
             }
             val solid = points.filterNotNull()
-            if (spec.type == ChartType.AREA && solid.size >= 2) {
-                val area = Path().apply {
-                    moveTo(solid[0].x, solid[0].y)
-                    solid.drop(1).forEach { lineTo(it.x, it.y) }
-                    for (i in lower.indices.reversed()) lineTo(lower[i].x, lower[i].y)
-                    close()
+            if (spec.type == ChartType.AREA) {
+                // 数据中断的地方面积也断开，每一段连续的数据各画一块。
+                var start = 0
+                while (start < n) {
+                    var end = start
+                    while (end < n && points[end] != null) end++
+                    if (end - start >= 2) {
+                        val area = Path().apply {
+                            moveTo(points[start]!!.x, points[start]!!.y)
+                            for (i in start + 1 until end) lineTo(points[i]!!.x, points[i]!!.y)
+                            for (i in end - 1 downTo start) lineTo(lower[i]!!.x, lower[i]!!.y)
+                            close()
+                        }
+                        drawPath(area, palette.series(s).copy(alpha = 0.22f))
+                    }
+                    start = end + 1
                 }
-                drawPath(area, palette.series(s).copy(alpha = 0.22f))
             }
             val line = Path()
             var open = false
@@ -339,12 +417,13 @@ private fun DrawScope.drawCategorical(
 
 private fun DrawScope.drawScatter(
     spec: ChartSpec,
-    hidden: List<Boolean>,
+    visible: List<Int>,
     palette: VisualPalette,
     measurer: TextMeasurer,
     touch: Offset?,
+    selected: Int?,
+    hits: ChartHits,
 ) {
-    val visible = spec.series.indices.filter { !hidden.getOrElse(it) { false } }
     val all = visible.flatMap { spec.series[it].points }
     if (all.isEmpty()) return
     val (x0, x1, xStep) = niceRange(all.minOf { it.first }, all.maxOf { it.first })
@@ -374,20 +453,32 @@ private fun DrawScope.drawScatter(
         v += xStep
     }
 
-    var nearest: Triple<Float, Int, Pair<Double, Double>>? = null
     val reach = 24.dp.toPx()
-    for (s in visible) {
-        val fill = palette.series(s).copy(alpha = 0.85f)
-        for (p in spec.series[s].points) {
-            val screen = Offset(sx(p.first), sy(p.second))
-            drawCircle(fill, 3.6.dp.toPx(), screen)
-            if (touch != null) {
-                val d = hypot(touch.x - screen.x, touch.y - screen.y)
-                if (d < reach && (nearest == null || d < nearest.first)) nearest = Triple(d, s, p)
+    /** 离 [at] 最近的点：第几个系列、系列里第几个。 */
+    fun nearest(at: Offset): Pair<Int, Int>? {
+        var best = reach
+        var found: Pair<Int, Int>? = null
+        for (s in visible) {
+            spec.series[s].points.forEachIndexed { i, p ->
+                val d = hypot(at.x - sx(p.first), at.y - sy(p.second))
+                if (d < best) {
+                    best = d
+                    found = s to i
+                }
             }
         }
+        return found
     }
-    nearest?.let { (_, s, p) ->
+    hits.at = { nearest(it)?.second }
+
+    for (s in visible) {
+        val fill = palette.series(s).copy(alpha = 0.85f)
+        spec.series[s].points.forEachIndexed { i, p ->
+            drawCircle(fill, (if (i == selected) 7.dp else 3.6.dp).toPx(), Offset(sx(p.first), sy(p.second)))
+        }
+    }
+    touch?.let(::nearest)?.let { (s, i) ->
+        val p = spec.series[s].points[i]
         val screen = Offset(sx(p.first), sy(p.second))
         drawCircle(palette.series(s), 6.dp.toPx(), screen, style = Stroke(2.dp.toPx()))
         drawReadout(
@@ -415,7 +506,14 @@ private fun niceRange(min0: Double, max0: Double): Triple<Double, Double, Double
 
 // ---- 饼图（环形）----
 
-private fun DrawScope.drawPie(spec: ChartSpec, palette: VisualPalette, measurer: TextMeasurer, touch: Offset?) {
+private fun DrawScope.drawPie(
+    spec: ChartSpec,
+    palette: VisualPalette,
+    measurer: TextMeasurer,
+    touch: Offset?,
+    selected: Int?,
+    hits: ChartHits,
+) {
     val values = spec.series[0].values
     val slices = ArrayList<Pair<Int, Double>>()
     for (i in values.indices) {
@@ -430,24 +528,21 @@ private fun DrawScope.drawPie(spec: ChartSpec, palette: VisualPalette, measurer:
     val radius = min(size.width, size.height) / 2 - 10.dp.toPx()
     val thickness = radius * 0.44f
 
-    var hovered: Int? = null
-    if (touch != null) {
-        val dx = touch.x - center.x
-        val dy = touch.y - center.y
+    fun sliceAt(at: Offset): Int? {
+        val dx = at.x - center.x
+        val dy = at.y - center.y
         val r = hypot(dx, dy)
-        if (r >= radius - thickness - 8.dp.toPx() && r <= radius + 12.dp.toPx()) {
-            val angle = ((atan2(dy, dx) + PI / 2 + 2 * PI) % (2 * PI))
-            var acc = 0.0
-            for ((index, value) in slices) {
-                val sweep = value / total * 2 * PI
-                if (angle >= acc && angle < acc + sweep) {
-                    hovered = index
-                    break
-                }
-                acc += sweep
-            }
+        if (r < radius - thickness - 8.dp.toPx() || r > radius + 12.dp.toPx()) return null
+        val angle = (atan2(dy, dx) + PI / 2 + 2 * PI) % (2 * PI)
+        var acc = 0.0
+        for ((index, value) in slices) {
+            acc += value / total * 2 * PI
+            if (angle < acc) return index
         }
+        return null
     }
+    hits.at = ::sliceAt
+    val hovered = touch?.let(::sliceAt)
 
     var start = -90f
     for ((index, value) in slices) {
@@ -455,7 +550,7 @@ private fun DrawScope.drawPie(spec: ChartSpec, palette: VisualPalette, measurer:
         val grow = if (hovered == index) 5.dp.toPx() else 0f
         val r = radius - thickness / 2 + grow / 2
         drawArc(
-            color = palette.series(index),
+            color = palette.series(index).copy(alpha = if (selected == null || selected == index) 1f else 0.4f),
             startAngle = start,
             sweepAngle = max(0.1f, sweep - 0.6f),
             useCenter = false,

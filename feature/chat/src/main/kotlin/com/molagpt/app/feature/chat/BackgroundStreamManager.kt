@@ -124,6 +124,10 @@ class BackgroundStreamManager(
 
     fun isStreaming(sessionId: String): Boolean = synchronized(gate) { sessionId in tasks }
 
+    fun sessionOfRun(runId: String): String? = synchronized(gate) {
+        tasks.values.firstOrNull { it.record.streamSessionId == runId }?.record?.sessionId
+    }
+
     fun currentMessage(sessionId: String): ChatMessage? = states[sessionId]?.value?.inFlight
 
     fun updateInFlight(sessionId: String, message: ChatMessage) {

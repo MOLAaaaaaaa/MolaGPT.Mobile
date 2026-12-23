@@ -2,6 +2,7 @@ package com.molagpt.app.feature.agentcontrol.desktop
 
 import com.molagpt.app.core.model.ChatMessage
 import com.molagpt.app.core.model.MessageFragment
+import com.molagpt.app.core.model.QuestionRecord
 import com.molagpt.app.core.model.ToolStatus
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -64,23 +65,27 @@ class DesktopQuestionHistoryTest {
         assertEquals(ToolStatus.SUCCESS, phone.status)
         assertEquals("已回答", phone.statusLabel)
         val phoneDetail = phone.resultPreview.orEmpty()
-        assertTrue(phoneDetail, phoneDetail.contains("- **报表用哪种布局？**：卡片"))
-        assertTrue(phoneDetail, phoneDetail.contains("- **需要哪些导出格式？**：PDF、CSV；其他：Markdown"))
-        assertTrue(phoneDetail, phoneDetail.contains("- **报表主要给谁看？**：已跳过"))
-        assertTrue(phoneDetail, phoneDetail.contains("- **报表标题是什么？**：交给 Agent 决定"))
-        assertFalse(phoneDetail.contains("来源"))
+        assertEquals(
+            setOf(
+                QuestionRecord.Item("报表用哪种布局？", "卡片"),
+                QuestionRecord.Item("需要哪些导出格式？", "PDF、CSV\n其他：Markdown"),
+                QuestionRecord.Item("报表主要给谁看？", "已跳过"),
+                QuestionRecord.Item("报表标题是什么？", "交给 MolaGPT 决定"),
+            ),
+            QuestionRecord.parse(phoneDetail)!!.items.toSet(),
+        )
         assertFalse(phoneDetail.contains("selectedLabels"))
 
         val (_, desktop) = mapped(tool(result = resultJson("desktop").toString()))
         assertEquals("已回答", desktop.statusLabel)
-        assertEquals(phoneDetail, desktop.resultPreview)
+        assertEquals(QuestionRecord.parse(phoneDetail)!!.items, QuestionRecord.parse(desktop.resultPreview!!)!!.items)
 
         val (_, timeout) = mapped(tool(result = resultJson("timeout").toString()))
         assertEquals("等待超时", timeout.statusLabel)
         assertEquals(ToolStatus.SUCCESS, timeout.status)
         val timeoutDetail = timeout.resultPreview.orEmpty()
-        assertEquals(4, Regex("交给 Agent 决定").findAll(timeoutDetail).count())
-        assertFalse(timeoutDetail.contains("来源"))
+        assertEquals(4, Regex("交给 MolaGPT 决定").findAll(timeoutDetail).count())
+        assertTrue(QuestionRecord.parse(timeoutDetail)!!.timedOut)
     }
 
     @Test
@@ -94,7 +99,7 @@ class DesktopQuestionHistoryTest {
         val detail = toolCall.resultPreview.orEmpty()
         assertEquals("等待超时", toolCall.statusLabel)
         assertEquals(4, Regex("已跳过").findAll(detail).count())
-        assertFalse(detail.contains("交给 Agent 决定"))
+        assertFalse(detail.contains("交给 MolaGPT 决定"))
     }
 
     @Test

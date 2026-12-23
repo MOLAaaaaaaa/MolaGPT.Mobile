@@ -522,16 +522,24 @@ class SyncEngine(
                 } else if (local.deletedAt == null &&
                     (local.remoteVersion == null || meta.version > local.remoteVersion ||
                         (meta.thinking?.updatedAt ?: 0) > (local.thinking?.updatedAt ?: 0) ||
-                        (meta.contentRev != null && local.contentRev != meta.contentRev))
+                        (meta.contentRev != null && local.remoteContentRev != meta.contentRev))
                 ) {
-                    if (hasActiveStream(id)) {
-                        deferred = true
-                        continue
+                    val updated = if (local.hasBodyChanges) {
+                        local.copy(
+                            thinking = newerThinking(local, meta),
+                            remoteVersion = meta.version,
+                            remoteContentRev = meta.contentRev ?: local.remoteContentRev,
+                        )
+                    } else {
+                        merge(local, meta)
                     }
-                    conversations.update(
-                        if (local.hasBodyChanges) local.copy(thinking = newerThinking(local, meta), remoteVersion = meta.version, remoteContentRev = meta.contentRev ?: local.remoteContentRev)
-                        else merge(local, meta),
-                    )
+                    if (updated != local) {
+                        if (hasActiveStream(id)) {
+                            deferred = true
+                            continue
+                        }
+                        conversations.update(updated)
+                    }
                 }
             }
             val (active, absent) = conversations.getConfirmed()

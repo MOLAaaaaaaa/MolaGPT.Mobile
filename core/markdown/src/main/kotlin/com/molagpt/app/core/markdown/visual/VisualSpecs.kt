@@ -54,7 +54,14 @@ class FunctionPlotSpec(
     val params: List<PlotParam>,
     val x: Span?,
     val y: Span?,
+    /**
+     * 值由外部提供、没有自己滑块的变量。与固定变量同名（如 theta）时，在不沿它取值的曲线里占用那个位置。
+     */
+    val externals: List<String> = emptyList(),
 ) : VisualSpec {
+    /** 曲线求值时各变量的排列顺序。 */
+    val variableOrder: List<String> = order(params, externals)
+
     companion object {
         const val MAX_CURVES = 6
         const val MAX_PARAMS = 4
@@ -65,7 +72,14 @@ class FunctionPlotSpec(
         private val PARAM_NAME = Regex("""^[\p{L}_][\p{L}\p{Nd}_]{0,11}$""")
         private val FUNCTION_HEAD = Regex("""^[A-Za-z]\s*\(\s*x\s*\)$""")
 
-        fun parse(props: JsonObject): SpecResult<FunctionPlotSpec> {
+        private fun order(params: List<PlotParam>, externals: List<String>): List<String> =
+            (FIXED_VARIABLES + params.map { it.name } + externals).distinct()
+
+        /** 单独取一个范围；没写或此刻不成立时为 null。 */
+        fun range(props: JsonObject, name: String): Span? = VisualJson.range(props, name).span
+
+        /** @param externals 由宿主持续提供的变量名；独立显示的图像传 null。 */
+        fun parse(props: JsonObject, externals: List<String>? = null): SpecResult<FunctionPlotSpec> {
             val parameters = ArrayList<PlotParam>()
             val defaultSteps = HashSet<String>()
             (props["params"] as? JsonArray)?.let { list ->
@@ -82,9 +96,10 @@ class FunctionPlotSpec(
             }
 
             val x = VisualJson.range(props, "x")
-            x.error?.let { return SpecResult.Error(it) }
+            // 范围由状态算出时可能一时为空，这时自己选范围，不让图像消失。
+            if (externals == null) x.error?.let { return SpecResult.Error(it) }
             val y = VisualJson.range(props, "y")
-            y.error?.let { return SpecResult.Error(it) }
+            if (externals == null) y.error?.let { return SpecResult.Error(it) }
 
             var functions = props["functions"] ?: props["curves"]
             if (functions is JsonPrimitive && functions !is JsonNull || functions is JsonObject) {
@@ -92,9 +107,9 @@ class FunctionPlotSpec(
             }
             if (functions !is JsonArray || functions.isEmpty()) return SpecResult.Error("functions 至少需要一条曲线")
 
-            val order = FIXED_VARIABLES + parameters.map { it.name }
+            val order = order(parameters, externals.orEmpty())
             val counting = HashSet<String>()
-            val curves = functions.take(MAX_CURVES).map { parseCurve(it, order, counting) }
+            val curves = functions.take(MAX_CURVES).map { parseCurve(it, order, counting, externals.orEmpty()) }
             // 用作项数的滑块，没写步长时按整数走：0.1 的步长只会让读数和实际项数对不上。
             val params = parameters.map { p ->
                 if (p.name in counting && p.name in defaultSteps && p.min == floor(p.min) && p.max == floor(p.max)) {
@@ -103,7 +118,7 @@ class FunctionPlotSpec(
                     p
                 }
             }
-            return SpecResult.Ok(FunctionPlotSpec(VisualJson.string(props, "title"), curves, params, x.span, y.span))
+            return SpecResult.Ok(FunctionPlotSpec(VisualJson.string(props, "title"), curves, params, x.span, y.span, externals.orEmpty()))
         }
 
         private fun parseParam(item: JsonElement): SpecResult<PlotParam> {
@@ -119,7 +134,12 @@ class FunctionPlotSpec(
             return SpecResult.Ok(PlotParam(name, min, max, value, step))
         }
 
-        private fun parseCurve(item: JsonElement, order: List<String>, counting: MutableSet<String>): PlotCurve {
+        private fun parseCurve(
+            item: JsonElement,
+            order: List<String>,
+            counting: MutableSet<String>,
+            externals: List<String>,
+        ): PlotCurve {
             var label: String? = null
             var expr: String? = null
             var px: String? = null
@@ -153,7 +173,7 @@ class FunctionPlotSpec(
                 } else if (expr.isNullOrBlank()) {
                     broken(expr.orEmpty(), label, "缺少 expr")
                 } else {
-                    parseEquation(expr.trim(), label, t, order, counting)
+                    parseEquation(expr.trim(), label, t, order, counting, externals)
                 }
             } catch (ex: MathSyntaxException) {
                 broken(expr ?: "($px, $py)", label, ex.message ?: "表达式有误")
@@ -166,8 +186,10 @@ class FunctionPlotSpec(
             t: Span?,
             order: List<String>,
             counting: MutableSet<String>,
+            externals: List<String>,
         ): PlotCurve {
-            val normalized = text.replace("==", "=")
+            // 分段函数里的 == 是比较，其他地方是把 = 多写了一个。
+            val normalized = if ('?' in text) text else text.replace("==", "=")
             val parts = splitTopLevel(normalized)
             if (parts.size > 2) return broken(text, label, "只能有一个等号")
 
@@ -178,7 +200,7 @@ class FunctionPlotSpec(
                 val usesX = "x" in vars
                 if (usesY && usesX) return implicit(text, label, e, parse("0", order, counting), order)
                 if (usesY) return broken(text, label, "只含 y 时请写成 x = …")
-                return explicit(CurveKind.EXPLICIT_Y, text, label, "y", e, order)
+                return explicit(CurveKind.EXPLICIT_Y, text, label, "y", e, order, externals)
             }
 
             val lhs = parts[0].trim()
@@ -186,9 +208,9 @@ class FunctionPlotSpec(
             if (lhs.isEmpty() || rhs.isEmpty()) return broken(text, label, "等式不完整")
 
             if (lhs == "y" || FUNCTION_HEAD.matches(lhs)) {
-                return explicit(CurveKind.EXPLICIT_Y, text, label, lhs, parse(rhs, order, counting), order)
+                return explicit(CurveKind.EXPLICIT_Y, text, label, lhs, parse(rhs, order, counting), order, externals)
             }
-            if (lhs == "x") return explicit(CurveKind.EXPLICIT_X, text, label, "x", parse(rhs, order, counting), order)
+            if (lhs == "x") return explicit(CurveKind.EXPLICIT_X, text, label, "x", parse(rhs, order, counting), order, externals)
             if (lhs == "r" || lhs == "ρ") {
                 val polar = parse(rhs, order, counting)
                 return PlotCurve(
@@ -215,9 +237,10 @@ class FunctionPlotSpec(
             lhs: String,
             e: MathExpression,
             order: List<String>,
+            externals: List<String>,
         ): PlotCurve {
             val allowed = if (kind == CurveKind.EXPLICIT_Y) "x" else "y"
-            val stray = e.variables.firstOrNull { it in FIXED_VARIABLES && it != allowed }
+            val stray = e.variables.firstOrNull { it in FIXED_VARIABLES && it != allowed && it !in externals }
             if (stray != null) {
                 return broken(
                     text,
@@ -252,15 +275,20 @@ class FunctionPlotSpec(
             val parts = ArrayList<String>()
             var depth = 0
             var start = 0
-            text.forEachIndexed { i, c ->
-                when (c) {
-                    '(', '[', '（' -> depth++
-                    ')', ']', '）' -> depth--
-                    '=' -> if (depth == 0) {
+            var i = 0
+            while (i < text.length) {
+                val c = text[i]
+                when {
+                    c in "([（" -> depth++
+                    c in ")]）" -> depth--
+                    // ==、!=、<=、>= 是比较，单独的 = 才是等式。
+                    c in "=!<>" && i + 1 < text.length && text[i + 1] == '=' -> i++
+                    c == '=' && depth == 0 -> {
                         parts += text.substring(start, i)
                         start = i + 1
                     }
                 }
+                i++
             }
             parts += text.substring(start)
             return parts
@@ -296,10 +324,12 @@ class ChartSpec(
     val series: List<ChartSeries>,
     val unit: String?,
     val stacked: Boolean,
+    /** 最长的系列原本有多少个点，可能多于保留下来的。 */
+    val totalPoints: Int = 0,
 ) : VisualSpec {
     companion object {
         const val MAX_SERIES = 8
-        const val MAX_POINTS = 400
+        const val MAX_POINTS = 2000
 
         fun parse(props: JsonObject): SpecResult<ChartSpec> {
             val typeText = (VisualJson.string(props, "type") ?: "line").trim().lowercase()
@@ -330,10 +360,12 @@ class ChartSpec(
             }
 
             val series = ArrayList<ChartSeries>()
+            var total = 0
             for (node in seriesNodes) {
                 if (series.size >= MAX_SERIES) break
                 val data = (node as? JsonObject)?.get("data") as? JsonArray
                     ?: return SpecResult.Error("series[].data 必须是数组")
+                total = maxOf(total, data.size)
                 val name = VisualJson.string(node, "name") ?: "系列 ${series.size + 1}"
                 val values = ArrayList<Double?>()
                 val points = ArrayList<Pair<Double, Double>>()
@@ -364,7 +396,7 @@ class ChartSpec(
 
             val stacked = (props["stacked"] as? JsonPrimitive)?.let { !it.isString && it.booleanOrNull == true } == true
             return SpecResult.Ok(
-                ChartSpec(VisualJson.string(props, "title"), type, categories, series, VisualJson.string(props, "unit"), stacked),
+                ChartSpec(VisualJson.string(props, "title"), type, categories, series, VisualJson.string(props, "unit"), stacked, total),
             )
         }
 

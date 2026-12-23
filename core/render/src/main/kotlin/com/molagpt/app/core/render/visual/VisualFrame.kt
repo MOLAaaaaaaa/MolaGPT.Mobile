@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,6 +40,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,6 +71,13 @@ import kotlin.math.ceil
 
 class VisualMenuItem(val label: String, val onClick: () -> Unit)
 
+/** 正处在 mola-ui 2.0 界面里：外框和留白由界面统一提供，组件不再画自己的。 */
+internal val LocalVisualEmbedded = staticCompositionLocalOf { false }
+
+/** 组件自己的左右留白，内嵌时为零。 */
+@Composable
+internal fun visualInset(standalone: Dp): Dp = if (LocalVisualEmbedded.current) 0.dp else standalone
+
 /**
  * 比外框宽、在框里横向滑动的内容（宽表格）导出图片时的完整版本：按 [width] 在屏幕外
  * 重排一遍再录制。屏幕上那一层只画了看得见的一截，直接录会把右边裁掉。
@@ -94,11 +103,22 @@ fun VisualFrame(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = rememberVisualPalette()
+    if (LocalVisualEmbedded.current) {
+        Column(modifier.fillMaxWidth()) {
+            if (!title.isNullOrBlank() || !meta.isNullOrBlank() || onFullscreen != null || menu.isNotEmpty()) {
+                Row(modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp), verticalAlignment = Alignment.CenterVertically) {
+                    HeaderText(title, meta, palette, Modifier.weight(1f))
+                    FrameTools(onFullscreen, menu, palette, size = 34.dp)
+                }
+            }
+            content()
+        }
+        return
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val layer = rememberGraphicsLayer()
     val shape = RoundedCornerShape(12.dp)
-    var menuOpen by remember { mutableStateOf(false) }
     val wideLayer = rememberGraphicsLayer()
     // 非空时在屏幕外排一份完整宽度的内容，录好就完成它。只在导出的那一两帧存在。
     var wideRequest by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
@@ -182,39 +202,51 @@ fun VisualFrame(
             }
         }
 
-        if (tools > 0) {
-            Row(modifier = Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 2.dp)) {
-                if (onFullscreen != null) {
-                    IconButton(onClick = onFullscreen, modifier = Modifier.size(40.dp)) {
-                        Icon(
-                            Icons.Outlined.OpenInFull,
-                            contentDescription = "全屏查看",
-                            tint = palette.muted,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
+        FrameTools(onFullscreen, items, palette, size = 40.dp, modifier = Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 2.dp))
+    }
+}
+
+/** 标题行右侧的全屏按钮和更多菜单。 */
+@Composable
+private fun FrameTools(
+    onFullscreen: (() -> Unit)?,
+    items: List<VisualMenuItem>,
+    palette: VisualPalette,
+    size: Dp,
+    modifier: Modifier = Modifier,
+) {
+    if (onFullscreen == null && items.isEmpty()) return
+    var menuOpen by remember { mutableStateOf(false) }
+    Row(modifier = modifier) {
+        if (onFullscreen != null) {
+            IconButton(onClick = onFullscreen, modifier = Modifier.size(size)) {
+                Icon(
+                    Icons.Outlined.OpenInFull,
+                    contentDescription = "全屏查看",
+                    tint = palette.muted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+        if (items.isNotEmpty()) {
+            Box {
+                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(size)) {
+                    Icon(
+                        Icons.Filled.MoreVert,
+                        contentDescription = "更多",
+                        tint = palette.muted,
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
-                if (items.isNotEmpty()) {
-                    Box {
-                        IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(40.dp)) {
-                            Icon(
-                                Icons.Filled.MoreVert,
-                                contentDescription = "更多",
-                                tint = palette.muted,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                            items.forEach { item ->
-                                DropdownMenuItem(
-                                    text = { Text(item.label) },
-                                    onClick = {
-                                        menuOpen = false
-                                        item.onClick()
-                                    },
-                                )
-                            }
-                        }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    items.forEach { item ->
+                        DropdownMenuItem(
+                            text = { Text(item.label) },
+                            onClick = {
+                                menuOpen = false
+                                item.onClick()
+                            },
+                        )
                     }
                 }
             }
@@ -224,19 +256,17 @@ fun VisualFrame(
 
 @Composable
 private fun FrameHeader(title: String?, meta: String?, palette: VisualPalette, end: Dp) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 14.dp, top = 11.dp, end = end, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
+    HeaderText(title, meta, palette, Modifier.fillMaxWidth().padding(start = 14.dp, top = 11.dp, end = end, bottom = 2.dp))
+}
+
+@Composable
+private fun HeaderText(title: String?, meta: String?, palette: VisualPalette, modifier: Modifier) {
+    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+        RichText(
             text = title?.takeIf { it.isNotBlank() }.orEmpty(),
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
             color = palette.text,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false),
         )
         if (!meta.isNullOrBlank()) {

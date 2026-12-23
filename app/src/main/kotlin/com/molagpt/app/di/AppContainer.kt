@@ -82,6 +82,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -95,6 +96,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.sync.Mutex
@@ -288,7 +290,7 @@ class AppContainer(
         }
     }
 
-    private val molaGptChatService: ChatService = MolaGptChatService(
+    internal val molaGptChatService = MolaGptChatService(
         http = http,
         registry = modelRegistry,
         shortTokenManager = shortTokenManager,
@@ -740,6 +742,11 @@ class AppContainer(
     /** Agent 通知请求打开的远程会话；AgentControl 路由消费后清空。 */
     val pendingOpenAgentSessionId = MutableStateFlow<String?>(null)
 
+    /** 正在等用户回答提问的官方会话。 */
+    val awaitingSessions: Flow<Set<String>> = molaGptChatService.questions
+        .map { it.keys.mapNotNullTo(mutableSetOf(), backgroundStreamManager::sessionOfRun).toSet() }
+        .distinctUntilChanged()
+
     private val notificationController = NotificationController(
         appContext = appContext,
         manager = backgroundStreamManager,
@@ -750,6 +757,7 @@ class AppContainer(
         appForeground = { appForeground.value },
         foregroundSessionId = { foregroundSessionId.value },
         foregroundImageTaskId = { foregroundImageTaskId.value },
+        awaitingSessions = awaitingSessions,
     )
 
     private val agentNotificationController = AgentNotificationController(

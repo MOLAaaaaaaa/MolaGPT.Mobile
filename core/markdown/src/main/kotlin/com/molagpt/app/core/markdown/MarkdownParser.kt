@@ -31,6 +31,7 @@ import org.commonmark.node.Text
 import org.commonmark.node.ThematicBreak
 import org.commonmark.parser.Parser
 import com.molagpt.app.core.markdown.visual.MolaUiParser
+import com.molagpt.app.core.model.QuestionRecord
 
 /**
  * 把 Markdown 源串解析成 [MdBlock] 列表。**应在后台线程调用**（:core:render 会用
@@ -161,9 +162,33 @@ object MarkdownParser {
         val doc = parser.parse(md) as Document
         var node = doc.firstChild
         while (node != null) {
-            blockOf(node, inlineMath)?.let(out::add)
+            val block = blockOf(node, inlineMath)
+            val heading = out.lastOrNull() as? MdBlock.Paragraph
+            val record = if (block is MdBlock.BulletList && heading != null)
+                questionRecord(heading, block) else null
+            if (record != null) out[out.lastIndex] = MdBlock.Questions(record)
+            else if (block != null) out.add(block)
             node = node.next
         }
+    }
+
+    private fun questionRecord(heading: MdBlock.Paragraph, list: MdBlock.BulletList): QuestionRecord? {
+        val title = heading.inlines.singleOrNull() as? MdInline.Text ?: return null
+        if (!title.bold || list.items.size !in 1..4) return null
+        val source = when (title.text) {
+            "问答记录" -> "user"
+            "问答记录 · 已超时" -> "timeout"
+            else -> return null
+        }
+        val items = list.items.map { row ->
+            val paragraph = row.blocks.singleOrNull() as? MdBlock.Paragraph ?: return null
+            val parts = paragraph.inlines.map { it as? MdInline.Text ?: return null }
+            val question = parts.takeWhile { it.bold }.joinToString("") { it.text }
+            val rest = parts.dropWhile { it.bold }.joinToString("") { it.text }
+            if (question.isEmpty() || !rest.startsWith("：") || rest.length == 1) return null
+            QuestionRecord.Item(question, rest.drop(1))
+        }
+        return QuestionRecord(source, items)
     }
 
     private fun blockOf(node: Node, inlineMath: InlineMathContext): MdBlock? = when (node) {
@@ -177,7 +202,8 @@ object MarkdownParser {
             when {
                 language == "mermaid" -> MdBlock.Mermaid(node.literal.trimEnd(), closed)
                 language == MolaUiParser.FENCE_LANGUAGE -> {
-                    val source = node.literal.trimEnd()
+                    // 流式中只到了一两个反引号的结束围栏会算进内容，先去掉。
+                    val source = node.literal.trimEnd().let { if (closed) it else it.trimEnd('`').trimEnd() }
                     MdBlock.MolaUi(source, closed, MolaUiParser.parseCached(source, closed))
                 }
                 language in MATH_FENCE_LANGUAGES && closed -> {

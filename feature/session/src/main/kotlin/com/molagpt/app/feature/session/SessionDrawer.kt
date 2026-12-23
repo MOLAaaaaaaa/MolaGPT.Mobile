@@ -55,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,13 +86,14 @@ import com.molagpt.app.core.model.isImageTask
 import com.molagpt.app.core.render.ImeDismissBackHandler
 import com.molagpt.app.core.render.MolaSearchField
 import com.molagpt.app.core.render.SegmentedTabs
-import kotlinx.coroutines.launch
 
 @Composable
 fun SessionDrawer(
     sessions: SessionItemsSource,
     /** 角色名快照：BYOK 会话绑定了非默认角色时，行上时间前带出角色名。 */
     personaLabels: PersonaLabels,
+    /** 正在等用户回答提问的会话，行上带「待回答」标记。 */
+    awaitingSessionIds: Set<String>,
     currentSessionId: String?,
     /** 主页正在显示的电脑对话（`机器 id/对话 id`）；高亮方式与当前本地会话相同。 */
     currentDesktopKey: String? = null,
@@ -204,8 +206,21 @@ fun SessionDrawer(
             val refreshState = items.loadState.refresh
             val refreshing = refreshState is LoadState.Loading
             val searchFailed = refreshState is LoadState.Error
+            val desktopOnlyMode = sessionFilter == ConversationFilter.DESKTOP_WORK
+            // 从电脑栏或仅展示电脑会话的状态切往本地分页时，在分页完成前暂留原电脑列表，避免空窗闪白。
+            var retainedDesktopOnly by remember { mutableStateOf<List<SessionListItem>>(emptyList()) }
+            val activeDesktopOnly = when {
+                desktopOnlyMode -> desktopOnlyItems
+                items.itemCount > 0 -> emptyList()
+                !refreshing -> desktopOnlyItems
+                else -> desktopOnlyItems.ifEmpty { retainedDesktopOnly }
+            }
+            val showDesktopOnly = desktopOnlyMode || activeDesktopOnly.isNotEmpty()
+            SideEffect {
+                retainedDesktopOnly = if (showDesktopOnly) activeDesktopOnly else emptyList()
+            }
 
-            LaunchedEffect(searchQuery.trim(), sessionFilter) {
+            LaunchedEffect(appliedQuery, sessionFilter) {
                 listState.scrollToItem(0)
             }
 
@@ -227,11 +242,12 @@ fun SessionDrawer(
                         DesktopHint(desktopLoadError.orEmpty(), error = true)
                     }
                 }
-                // 本地没有会话时分页为空，电脑会话改由 desktopOnlyItems 单独显示。
-                val desktopOnly = if (items.itemCount == 0 && !refreshing) desktopOnlyItems else emptyList()
-                if (items.itemCount == 0 && desktopOnly.isEmpty() && !refreshing &&
-                    !showDesktopLogin && !showDesktopError
-                ) {
+                val showEmpty = if (desktopOnlyMode) {
+                    activeDesktopOnly.isEmpty()
+                } else {
+                    !showDesktopOnly && items.itemCount == 0 && !refreshing
+                }
+                if (showEmpty && !showDesktopLogin && !showDesktopError) {
                     item {
                         Box(
                             modifier = Modifier
@@ -251,9 +267,9 @@ fun SessionDrawer(
                             )
                         }
                     }
-                } else {
+                } else if (showDesktopOnly) {
                     items(
-                        items = desktopOnly,
+                        items = activeDesktopOnly,
                         key = { it.key },
                         contentType = { it.contentType },
                     ) { item ->
@@ -268,6 +284,7 @@ fun SessionDrawer(
                             is SessionListItem.Row -> Unit
                         }
                     }
+                } else {
                     items(
                         count = items.itemCount,
                         key = items.itemKey { it.key },
@@ -287,6 +304,7 @@ fun SessionDrawer(
                                 SessionRow(
                                     conversation = item.conversation,
                                     personaLabel = personaLabels.nameOf(item.conversation.personaId),
+                                    awaitingAnswer = sessionId in awaitingSessionIds,
                                     selected = sessionId == currentSessionId,
                                     time = item.time,
                                     query = appliedQuery,
@@ -569,28 +587,39 @@ private fun DesktopSessionRow(
             icon = Icons.Outlined.DesktopWindows,
             tint = if (row.online) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.5f),
         )
-        Text(
-            text = conversation.title,
-            style = MaterialTheme.typography.bodyMedium,
-            color = when {
-                selected -> colors.primary
-                row.online -> colors.onSurface
-                else -> colors.onSurfaceVariant
-            },
-            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        Row(
             modifier = Modifier.weight(1f),
-        )
-        when {
-            conversation.pendingApprovals > 0 || (row.online && conversation.pendingQuestions > 0) -> Box(
-                modifier = Modifier
-                    .padding(start = 8.dp)
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(colors.error)
-                    .semantics { contentDescription = if (conversation.pendingApprovals > 0) "等待审批" else "待回答" },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = conversation.title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = when {
+                    selected -> colors.primary
+                    row.online -> colors.onSurface
+                    else -> colors.onSurfaceVariant
+                },
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
+            conversation.projectName?.let { project ->
+                Text(
+                    text = "· $project",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .padding(start = 6.dp)
+                        .widthIn(max = 88.dp),
+                )
+            }
+        }
+        when {
+            conversation.pendingApprovals > 0 || (row.online && conversation.pendingQuestions > 0) ->
+                AttentionDot(if (conversation.pendingApprovals > 0) "等待审批" else "待回答")
             row.pairing || conversation.busy -> CircularProgressIndicator(
                 strokeWidth = 1.5.dp,
                 modifier = Modifier
@@ -602,6 +631,19 @@ private fun DesktopSessionRow(
         item.detail?.let { RowDetail(it) }
         RowTime(item.time)
     }
+}
+
+/** 需要用户处理的会话：时间前的红点。 */
+@Composable
+private fun AttentionDot(description: String) {
+    Box(
+        modifier = Modifier
+            .padding(start = 8.dp)
+            .size(8.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.error)
+            .semantics { contentDescription = description },
+    )
 }
 
 @Composable
@@ -682,6 +724,7 @@ private fun SessionRow(
     conversation: Conversation,
     /** 该会话使用的角色名；null 表示默认角色，不提示。 */
     personaLabel: String?,
+    awaitingAnswer: Boolean,
     selected: Boolean,
     time: String,
     /** 已生效的搜索词，用于高亮；非搜索态为空串，此时渲染与无高亮完全一致。 */
@@ -747,6 +790,7 @@ private fun SessionRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (awaitingAnswer) AttentionDot("待回答")
                 if (byok && personaLabel != null) RowDetail(personaLabel)
                 RowTime(time)
             }

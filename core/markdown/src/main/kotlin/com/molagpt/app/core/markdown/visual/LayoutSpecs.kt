@@ -36,6 +36,8 @@ class DataTableSpec(
     val columns: List<TableColumn>,
     val rows: List<List<TableCell>>,
     val pageSize: Int,
+    /** 原本有多少行，可能多于保留下来的。 */
+    val totalRows: Int = 0,
 ) : VisualSpec {
     companion object {
         const val MAX_COLUMNS = 16
@@ -48,8 +50,8 @@ class DataTableSpec(
             Regex("""^\s*(\d{4})\s*(?:[-/.]|年)\s*(\d{1,2})\s*(?:(?:[-/.]|月)\s*(\d{1,2})\s*日?)?\s*月?(?:[ T](\d{1,2}):(\d{2}))?""")
 
         fun parse(props: JsonObject): SpecResult<DataTableSpec> {
-            val rowNodes = (props["rows"] as? JsonArray)?.take(MAX_ROWS)
-                ?: return SpecResult.Error("rows 必须是数组")
+            val allRows = props["rows"] as? JsonArray ?: return SpecResult.Error("rows 必须是数组")
+            val rowNodes = allRows.take(MAX_ROWS)
 
             val columns = when (val read = readColumns(props, rowNodes)) {
                 is SpecResult.Ok -> read.spec
@@ -80,7 +82,9 @@ class DataTableSpec(
 
             val rows = raw.map { cells -> cells.mapIndexed { c, value -> toCell(value, typed[c].type) } }
             val pageSize = VisualJson.number(props, "pageSize")?.roundToInt() ?: DEFAULT_PAGE_SIZE
-            return SpecResult.Ok(DataTableSpec(VisualJson.string(props, "title"), typed, rows, pageSize.coerceIn(5, 50)))
+            return SpecResult.Ok(
+                DataTableSpec(VisualJson.string(props, "title"), typed, rows, pageSize.coerceIn(5, 50), allRows.size),
+            )
         }
 
         private class ColumnDraft(

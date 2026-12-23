@@ -462,7 +462,7 @@ private fun ConversationGroup(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            listOfNotNull(conversation.modelLabel, relativeTime(conversation.updatedAtMs)).joinToString(" · "),
+                            listOfNotNull(conversation.projectName, conversation.modelLabel, relativeTime(conversation.updatedAtMs)).joinToString(" · "),
                             style = MaterialTheme.typography.bodySmall,
                             color = cs.onSurfaceVariant,
                             maxLines = 1,

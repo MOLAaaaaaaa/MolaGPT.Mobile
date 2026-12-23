@@ -49,7 +49,9 @@ import com.molagpt.app.core.markdown.visual.CardItem
 internal fun CardGridView(spec: CardGridSpec, modifier: Modifier = Modifier) {
     val palette = rememberVisualPalette()
     val filtered = spec.tags.size > 1
-    var tag by rememberSaveable { mutableStateOf<String?>(null) }
+    var chosen by rememberSaveable { mutableStateOf<String?>(null) }
+    // 数据换过之后，原来筛的 tag 可能已经没有了。
+    val tag = chosen?.takeIf { it in spec.tags }
     val shown = spec.items.filter { tag == null || it.tag == tag }
     VisualFrame(
         title = spec.title,
@@ -62,17 +64,17 @@ internal fun CardGridView(spec: CardGridSpec, modifier: Modifier = Modifier) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp)
-                    .padding(top = 6.dp),
+                    .padding(horizontal = visualInset(12.dp))
+                    .padding(top = visualInset(6.dp)),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                FilterChip(selected = tag == null, onClick = { tag = null }, label = { Text("全部") })
+                FilterChip(selected = tag == null, onClick = { chosen = null }, label = { Text("全部") })
                 spec.tags.forEach { t ->
-                    FilterChip(selected = tag == t, onClick = { tag = if (tag == t) null else t }, label = { Text(t) })
+                    FilterChip(selected = tag == t, onClick = { chosen = if (tag == t) null else t }, label = { Text(t) })
                 }
             }
         }
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(start = visualInset(12.dp), end = visualInset(12.dp), top = visualInset(8.dp), bottom = visualInset(12.dp))) {
             val columns = if (maxWidth >= 520.dp) 2 else 1
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 shown.chunked(columns).forEach { row ->

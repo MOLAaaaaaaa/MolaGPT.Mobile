@@ -12,6 +12,7 @@ import com.molagpt.app.core.model.RemoteDraftDefaults
 import com.molagpt.app.core.model.RemoteModelChoice
 import com.molagpt.app.core.model.RemoteModelGroup
 import com.molagpt.app.core.model.RemotePersona
+import com.molagpt.app.core.model.RemoteProject
 import com.molagpt.app.core.model.RemoteSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -598,6 +599,13 @@ class DesktopRemoteService(
                     id = persona.string("id") ?: return@mapNotNull null,
                     name = persona.string("name").orEmpty(),
                     preview = persona.string("preview").orEmpty(),
+                )
+            },
+            projects = (data["projects"] as? JsonArray).orEmpty().mapNotNull { item ->
+                val project = item as? JsonObject ?: return@mapNotNull null
+                RemoteProject(
+                    id = project.string("id") ?: return@mapNotNull null,
+                    name = project.string("name").orEmpty(),
                 )
             },
         )

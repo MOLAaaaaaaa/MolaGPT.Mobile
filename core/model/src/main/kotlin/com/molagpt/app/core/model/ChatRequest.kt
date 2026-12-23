@@ -33,6 +33,8 @@ data class ChatRequest(
     val contextCheckpointId: String? = null,
     val availableSkills: List<SkillInfo> = emptyList(),
     val slidesMode: SlidesChatMode? = null,
+    /** 设置里的「可视化回答」：允许 MolaGPT 账号的模型用内嵌组件回答。 */
+    val visualAnswers: Boolean = false,
     val runSeed: kotlinx.serialization.json.JsonObject? = null,
     val isRegen: Boolean = false,
 )

@@ -16,6 +16,9 @@ sealed interface MolaUiParsed {
     data class Invalid(val reason: String) : MolaUiParsed
 
     data class Ready(val component: String, val id: String, val spec: VisualSpec) : MolaUiParsed
+
+    /** mola-ui 2.0 的可交互界面。还在写时就能显示已写出的部分。 */
+    class Interface(val document: MolaUiDocument) : MolaUiParsed
 }
 
 /**
@@ -23,7 +26,7 @@ sealed interface MolaUiParsed {
  *
  * 模型偏离 JSON 有四种可预见的方式：尾逗号、注释、中文里没转义的英文双引号、LaTeX 里
  * 没转义的反斜杠。前两种解析器直接容忍；反斜杠先按 LaTeX 读一遍；引号按「后面紧跟
- * 结构字符才算字符串结束」修一遍再读。移植自桌面端。
+ * 结构字符才算字符串结束」修一遍再读。仍读不出来的交给 [MolaUiReader]。移植自桌面端。
  */
 object MolaUiParser {
     const val FENCE_LANGUAGE = "mola-ui"
@@ -35,6 +38,8 @@ object MolaUiParser {
     }
 
     private val COMPONENT_PEEK = Regex("\"component\"\\s*:\\s*\"([A-Za-z0-9-]+)\"")
+
+    private val VERSION_2 = Regex("\"v\"\\s*:")
 
     private const val CACHE_LIMIT = 48
     private val cache = object : LinkedHashMap<String, MolaUiParsed>(CACHE_LIMIT, 0.75f, true) {
@@ -50,7 +55,8 @@ object MolaUiParser {
         synchronized(cache) { cache[key]?.let { return it } }
         val parsed = parse(raw, closed)
         // 流式中的半截结果不进缓存：每一批都不一样，只会把写完的挤出去。
-        if (parsed !is MolaUiParsed.Incomplete) synchronized(cache) { cache[key] = parsed }
+        val partial = parsed is MolaUiParsed.Incomplete || (parsed is MolaUiParsed.Interface && !closed)
+        if (!partial) synchronized(cache) { cache[key] = parsed }
         return parsed
     }
 
@@ -58,6 +64,11 @@ object MolaUiParser {
     fun parse(raw: String, closed: Boolean): MolaUiParsed {
         val text = raw.trim()
         if (text.isEmpty()) return if (closed) MolaUiParsed.Invalid("组件内容为空") else MolaUiParsed.Incomplete(null)
+        if (VERSION_2.containsMatchIn(text)) {
+            val document = MolaUiReader.read(raw, closed)
+            if (MolaUiWidget.accepts(document.value)) return MolaUiParsed.Interface(document)
+        }
+
         // 流式中括号还没配平时一定解析不了，省掉两次注定失败的解析。
         if (!closed && !bracesBalanced(text)) return MolaUiParsed.Incomplete(peekComponent(text))
 
@@ -69,8 +80,14 @@ object MolaUiParser {
             try {
                 json.parseToJsonElement(repairQuotes(prepared))
             } catch (_: SerializationException) {
-                error = first.message
-                null
+                // 括号数错之类，前两种修补覆盖不到的问题。
+                val recovered = MolaUiReader.read(text, closed)
+                if (recovered.error == null && recovered.done) {
+                    MolaUiReader.toJson(recovered.value)
+                } else {
+                    error = recovered.error ?: if (closed) "内容没有写完" else first.message
+                    null
+                }
             }
         }
 

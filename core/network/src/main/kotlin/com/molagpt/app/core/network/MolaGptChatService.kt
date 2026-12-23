@@ -24,6 +24,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import com.molagpt.app.core.model.UserQuestionAnswer
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
@@ -110,7 +114,7 @@ class MolaGptChatService(
             .post(bodyJson.toRequestBody(JSON_MEDIA))
             .build()
         val parser = StreamParser(http.json, serverTurn = true)
-        val v2 = V2StreamState()
+        val v2 = V2StreamState(body.sessionId)
         try {
             val finished = collectSseRequest(httpReq, "对话请求", parser, v2 = v2, expectV2Frames = true)
             if (!finished) {
@@ -141,6 +145,8 @@ class MolaGptChatService(
                 Logger.w("MolaChat", "stream error", e)
                 emit(StreamEvent.Failed("服务暂时不可用，请稍后重试。", "server_error", "retry"))
             }
+        } finally {
+            _questions.update { it - body.sessionId }
         }
     }.catch { error ->
         val failure = when (error) {
@@ -152,6 +158,24 @@ class MolaGptChatService(
         }
         emit(failure)
     }.flowOn(dispatchers.io)
+
+    private val _questions = MutableStateFlow<Map<String, UserQuestionSnapshot>>(emptyMap())
+    val questions = _questions.asStateFlow()
+
+    suspend fun answerQuestion(runId: String, snapshot: UserQuestionSnapshot, answers: List<UserQuestionAnswer>): Boolean =
+        withContext(dispatchers.io) {
+            val p = snapshot.pendingQuestion
+            val payload = DesktopUserQuestions.answerArgs(p.conversationId, p.requestId, answers)
+            val (code, response) = postStreamRuns("answer_question", buildJsonObject {
+                put("action", "answer_question")
+                put("run_id", runId)
+                payload.forEach { (name, value) -> put(name, value) }
+            })
+                ?: return@withContext false
+            val accepted = code == 409 || (response != null && DesktopUserQuestions.isAnswerAccepted(response, p.requestId))
+            if (accepted) _questions.update { if (it[runId]?.pendingQuestion?.requestId == p.requestId) it - runId else it }
+            accepted
+        }
 
     override suspend fun stopGeneration(streamSessionId: String) {
         stopRun(streamSessionId, null)
@@ -290,7 +314,7 @@ class MolaGptChatService(
 
     override fun attachStream(runId: String, fromCursor: Long): Flow<StreamEvent> = flow {
         val parser = StreamParser(http.json, serverTurn = true)
-        val v2 = V2StreamState(confirmedCursor = fromCursor.coerceAtLeast(0L), sawV2Frames = true)
+        val v2 = V2StreamState(runId, confirmedCursor = fromCursor.coerceAtLeast(0L), sawV2Frames = true)
         try {
             val ok = attachUntilEnd(runId, parser, v2)
             if (!ok && currentCoroutineContext().isActive) {
@@ -305,6 +329,8 @@ class MolaGptChatService(
                 Logger.w("MolaChat", "attachStream error run=$runId", e)
                 emit(StreamEvent.Failed("网络中断，回答没有完成。", "interrupted", "retry"))
             }
+        } finally {
+            _questions.update { it - runId }
         }
     }.flowOn(dispatchers.io)
 
@@ -525,6 +551,9 @@ class MolaGptChatService(
         clientFeatures = buildJsonObject {
             put("subagents", 1)
             put("slides", 1)
+            put("mola_ui", req.visualAnswers)
+            put("mola_ui_version", 2)
+            if (req.slidesMode == null) put("userQuestionsV1", true)
             req.slidesMode?.let { mode ->
                 put("slides_mode", true)
                 mode.styleId?.let { id ->
@@ -656,6 +685,8 @@ class MolaGptChatService(
     }
 
     private data class V2StreamState(
+        val runId: String,
+        var waiting: Boolean = false,
         var confirmedCursor: Long = 0L,
         var sawV2Frames: Boolean = false,
         var rotateRequested: Boolean = false,
@@ -675,6 +706,7 @@ class MolaGptChatService(
         var missingProbes = 0
         while (v2.runEndStatus == null && attempt < maxAttempts) {
             currentCoroutineContext().ensureActive()
+            if (v2.waiting) delay(2000)
             if (!v2.rotateRequested && attempt > 0) {
                 delay(StreamRunPolicy.exponentialBackoffMs(attempt - 1))
             }
@@ -683,6 +715,7 @@ class MolaGptChatService(
             val jwt = streamRunsJwt() ?: return false
             val body = buildJsonObject {
                 put("action", "attach")
+                put("userQuestionsV1", true)
                 put("run_id", runId)
                 put("cursor", v2.confirmedCursor.coerceAtLeast(0L))
             }
@@ -834,6 +867,14 @@ class MolaGptChatService(
                     if (ctrl != null) {
                         val cursor = ctrl["cursor"]?.jsonPrimitive?.longOrNull
                         val runEnd = ctrl["run_end"] as? JsonObject
+                        if ("pendingQuestion" in ctrl) {
+                            val cid = (ctrl["pendingQuestion"] as? JsonObject)?.optString("conversationId")
+                            val snapshot = cid?.let { DesktopUserQuestions.parseEvent(ctrl, it) }
+                            v2.waiting = snapshot != null
+                            _questions.update { old ->
+                                if (snapshot == null) old - v2.runId else old + (v2.runId to snapshot)
+                            }
+                        }
                         val rotate = ctrl["rotate"]?.jsonPrimitive?.booleanOrNull == true
                         when {
                             cursor != null -> {

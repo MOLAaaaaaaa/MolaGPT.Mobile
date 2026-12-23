@@ -165,6 +165,7 @@ private const val MAX_IMAGES_PER_PICK = 9
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
+    questionService: com.molagpt.app.core.network.MolaGptChatService,
     voice: VoiceInputController,
     enterToSend: Boolean,
     showAgentControlShortcut: Boolean,
@@ -206,6 +207,7 @@ fun ChatScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val questions by questionService.questions.collectAsStateWithLifecycle()
     val appContext = LocalContext.current.applicationContext
     val htmlAsCardState = rememberUpdatedState(htmlAsCard)
     val visualHost = remember { ChatVisualHost(appContext, htmlAsCardState) }
@@ -849,7 +851,11 @@ fun ChatScreen(
                         )
                     }
                 }
-                Composer(
+                val runId = state.activeRunId
+                val question = runId?.let { questions[it] }
+                if (runId != null && question != null) {
+                    com.molagpt.app.feature.chat.questions.ChatQuestionCard(runId, question, questionService, viewModel::stop)
+                } else Composer(
                     glass = true,
                     voice = voice,
                     enabled = state.inputEnabled && contextUsage?.manualCompacting != true &&

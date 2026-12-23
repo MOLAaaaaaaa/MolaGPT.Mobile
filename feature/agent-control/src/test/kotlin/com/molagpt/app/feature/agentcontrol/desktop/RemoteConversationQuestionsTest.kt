@@ -1,5 +1,9 @@
 package com.molagpt.app.feature.agentcontrol.desktop
 
+import com.molagpt.app.feature.chat.questions.UserQuestionDrafting
+import com.molagpt.app.feature.chat.questions.RemoteQuestionDraftStore
+import com.molagpt.app.feature.chat.questions.UserQuestionChoice
+
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -118,6 +122,7 @@ private fun createHarness(
     drafts: RemoteQuestionDraftStore = RemoteQuestionDraftStore(),
     cacheRoot: File? = null,
     channel: FakeRemoteChannel = FakeRemoteChannel(),
+    existingConversationId: String? = CONVERSATION,
 ): Harness {
     val dispatchers = object : DispatcherProvider {
         override val main: CoroutineDispatcher = dispatcher
@@ -128,7 +133,7 @@ private fun createHarness(
     val factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T = RemoteConversationViewModel(
-            channel, DesktopSnapshotCache { cacheRoot }, NoAttachments, MACHINE, CONVERSATION, dispatchers,
+            channel, DesktopSnapshotCache { cacheRoot }, NoAttachments, MACHINE, existingConversationId, dispatchers,
             questionDrafts = drafts,
             elapsedRealtimeMs = { scheduler.currentTime },
         ) as T
@@ -984,6 +989,52 @@ class RemoteConversationQuestionsTest {
         assertTrue(h.vm.state.value.approvals.isEmpty())
         assertNotNull(h.vm.state.value.pendingQuestion)
         assertEquals(0, h.channel.count("answer_question"))
+    }
+
+    @Test
+    fun draft_project_goes_with_the_first_message_and_shows_once_created() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        val h = createHarness(testScheduler, dispatcher, existingConversationId = null)
+        try {
+            var offered = """[{"id":"p1","name":"网站"},{"id":"p2","name":"报表"}]"""
+            h.channel.handler = { op, _ ->
+                when (op) {
+                    "new_defaults" -> jq("""{"settings":{"providerId":"p","modelId":"m"},"personas":[],"projects":$offered}""")
+                    "create" -> jq("""{"status":"started","messageId":"m1"}""")
+                    "open" -> emptyOpen().let { open ->
+                        val conversation = open.getValue("conversation").jsonObject
+                        JsonObject(open + ("conversation" to JsonObject(conversation + ("projectName" to JsonPrimitive("报表")))))
+                    }
+                    else -> JsonObject(emptyMap())
+                }
+            }
+            runCurrent()
+            assertEquals(listOf("网站", "报表"), h.vm.state.value.draft!!.projects.map { it.name })
+            assertNull(h.vm.state.value.draft!!.project)
+            h.vm.selectProject("p2")
+            assertEquals("报表", h.vm.state.value.draft!!.project!!.name)
+
+            // 换到不能用工具的模型时不生效，换回来仍是原来的选择。
+            offered = "[]"
+            h.vm.reconnect()
+            runCurrent()
+            assertNull(h.vm.state.value.draft!!.project)
+            offered = """[{"id":"p2","name":"报表"}]"""
+            h.vm.reconnect()
+            runCurrent()
+            assertEquals("p2", h.vm.state.value.draft!!.project!!.id)
+
+            h.vm.send("你好") { throw AssertionError("send failed") }
+            runCurrent()
+            val create = h.channel.requests.single { it.op == "create" }
+            assertEquals("p2", create.args.getValue("projectId").jsonPrimitive.content)
+            assertNull(h.vm.state.value.draft)
+            assertEquals("报表", h.vm.state.value.projectName)
+        } finally {
+            h.owner.viewModelStore.clear()
+            Dispatchers.resetMain()
+        }
     }
 }
 

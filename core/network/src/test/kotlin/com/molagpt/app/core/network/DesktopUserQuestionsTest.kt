@@ -163,6 +163,13 @@ class DesktopUserQuestionsTest {
         val default = DesktopConversation(id = "x", title = "t", modelLabel = null, providerLabel = null, updatedAtMs = 0, busy = false, pendingApprovals = 0)
         assertEquals(0, default.pendingQuestions)
     }
+
+    @Test fun project_fields_are_optional() {
+        assertEquals("报表", parseDesktopConversation(parse("{\"id\":\"c1\",\"projectName\":\"报表\"}"))!!.projectName)
+        assertNull(parseDesktopConversation(parse("{\"id\":\"c1\",\"projectName\":\"\"}"))!!.projectName)
+        assertNull(parseDesktopConversation(parse("{\"id\":\"c1\",\"projectName\":null}"))!!.projectName)
+        assertNull(parseDesktopConversation(parse("{\"id\":\"c1\"}"))!!.projectName)
+    }
 }
 
 private fun JsonPrimitive.booleanOrNullForTest(): Boolean? = content.toBooleanStrictOrNull()

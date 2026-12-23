@@ -1631,6 +1631,7 @@ private fun ChatHost(
                     )
                 ChatScreen(
                     viewModel = chatVm,
+                    questionService = container.molaGptChatService,
                     voice = com.molagpt.app.feature.chat.rememberVoiceInput(
                         chatVm, container.voiceStandby, container.credentialStore, container.settingsStore,
                         container.settingsFlow, container.accountStatusCache, onOpenVoiceInput, onOpenSupport, onOpenLogin,
@@ -1711,9 +1712,11 @@ private fun ChatHost(
                 },
         ) {
             val personaLabels by sessionVm.personaLabels.collectAsStateWithLifecycle()
+            val awaitingSessions by container.awaitingSessions.collectAsStateWithLifecycle(emptySet())
             SessionDrawer(
                 sessions = sessionVm.sessionItems,
                 personaLabels = personaLabels,
+                awaitingSessionIds = awaitingSessions,
                 currentSessionId = currentSessionId.takeIf { desktopTarget == null },
                 currentDesktopKey = desktopTarget?.let { target -> target.conversationId?.let { "${target.machineId}/$it" } },
                 drawerOpen = drawerOpen,

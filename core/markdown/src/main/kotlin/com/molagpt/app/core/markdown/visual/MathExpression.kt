@@ -53,6 +53,12 @@ class MathExpression private constructor(internal val root: Node, val source: St
     internal data class Neg(val operand: Node) : Node
     internal data class Bin(val op: Char, val left: Node, val right: Node, val implicit: Boolean = false) : Node
     internal data class Call(val name: String, val args: List<Node>) : Node
+
+    /** 比较：成立为 1，不成立为 0，任一边是 NaN 则为 NaN。 */
+    internal data class Cmp(val op: String, val left: Node, val right: Node) : Node
+
+    /** 分段函数：`x < 0 ? -x : x^2`。 */
+    internal data class If(val test: Node, val yes: Node, val no: Node) : Node
     /** 求和（[product] 为 false）或连乘：[index] 从 [from] 到 [to] 逐个取整数代入 [body]。 */
     internal data class Iter(val product: Boolean, val index: String, val from: Node, val to: Node, val body: Node) : Node
 
@@ -88,6 +94,8 @@ class MathExpression private constructor(internal val root: Node, val source: St
                 is Neg -> collect(node.operand, names, bound)
                 is Bin -> { collect(node.left, names, bound); collect(node.right, names, bound) }
                 is Call -> node.args.forEach { collect(it, names, bound) }
+                is Cmp -> { collect(node.left, names, bound); collect(node.right, names, bound) }
+                is If -> { collect(node.test, names, bound); collect(node.yes, names, bound); collect(node.no, names, bound) }
                 is Iter -> {
                     collect(node.from, names, bound)
                     collect(node.to, names, bound)
@@ -102,6 +110,8 @@ class MathExpression private constructor(internal val root: Node, val source: St
                 is Neg -> collectCounting(node.operand, names)
                 is Bin -> { collectCounting(node.left, names); collectCounting(node.right, names) }
                 is Call -> node.args.forEach { collectCounting(it, names) }
+                is Cmp -> { collectCounting(node.left, names); collectCounting(node.right, names) }
+                is If -> { collectCounting(node.test, names); collectCounting(node.yes, names); collectCounting(node.no, names) }
                 is Iter -> {
                     val bounds = ArrayList<String>()
                     collect(node.from, bounds, emptySet())
@@ -132,6 +142,7 @@ class MathExpression private constructor(internal val root: Node, val source: St
             "ln" to 1..1, "log" to 1..2, "lg" to 1..1, "log2" to 1..1,
             "floor" to 1..1, "ceil" to 1..1, "round" to 1..1, "sign" to 1..1,
             "min" to 2..8, "max" to 2..8, "pow" to 2..2, "mod" to 2..2, "hypot" to 2..2,
+            "rad" to 1..1, "deg" to 1..1, "clamp" to 3..3,
             "fact" to 1..1, "sum" to 4..4, "prod" to 4..4,
         )
 
@@ -200,6 +211,29 @@ class MathExpression private constructor(internal val root: Node, val source: St
                 }
             }
             is Call -> emitCall(node.name, node.args.map { emit(it, order) })
+            is Cmp -> {
+                val l = emit(node.left, order)
+                val r = emit(node.right, order)
+                val holds: (Double, Double) -> Boolean = when (node.op) {
+                    "<" -> { a, b -> a < b }
+                    ">" -> { a, b -> a > b }
+                    "<=" -> { a, b -> a <= b }
+                    ">=" -> { a, b -> a >= b }
+                    "==" -> { a, b -> a == b }
+                    else -> { a, b -> a != b }
+                }
+                MathFn {
+                    val a = l.eval(it)
+                    val b = r.eval(it)
+                    if (a.isNaN() || b.isNaN()) Double.NaN else if (holds(a, b)) 1.0 else 0.0
+                }
+            }
+            is If -> {
+                val test = emit(node.test, order)
+                val yes = emit(node.yes, order)
+                val no = emit(node.no, order)
+                MathFn { if (test.eval(it) > 0) yes.eval(it) else no.eval(it) }
+            }
             is Iter -> emitIter(node, order)
         }
 
@@ -265,6 +299,9 @@ class MathExpression private constructor(internal val root: Node, val source: St
                 "mod" -> two { x, b -> x - b * floor(x / b) }
                 "hypot" -> two { x, y -> sqrt(x * x + y * y) }
                 "fact" -> one(::factorial)
+                "rad" -> one { it * PI / 180 }
+                "deg" -> one { it * 180 / PI }
+                "clamp" -> MathFn { v -> minOf(a[2].eval(v), maxOf(a[1].eval(v), a[0].eval(v))) }
                 else -> throw MathSyntaxException("未知函数 $name")
             }
         }
@@ -353,9 +390,31 @@ class MathExpression private constructor(internal val root: Node, val source: St
                 is Iter -> (if (node.product) "\\prod" else "\\sum") +
                     "_{" + variableLatex(node.index) + "=" + latex(node.from, 0) + "}^{" + latex(node.to, 0) + "} " +
                     latex(node.body, 2)
+                is Cmp -> latex(node.left, 0) + (COMPARISONS[node.op] ?: " ${node.op} ") + latex(node.right, 0)
+                is If -> piecewiseLatex(node)
             }
             val isFraction = node is Bin && node.op == '/'
             return if (precedence(node) < parent && (!isFraction || parent >= 5)) "\\left($text\\right)" else text
+        }
+
+        private val COMPARISONS = mapOf("<=" to " \\le ", ">=" to " \\ge ", "==" to " = ", "!=" to " \\ne ")
+        private val OPPOSITE = mapOf("<" to ">=", ">" to "<=", "<=" to ">", ">=" to "<", "==" to "!=", "!=" to "==")
+
+        private fun piecewiseLatex(node: If): String {
+            val rows = ArrayList<String>()
+            var branch: Node = node
+            while (branch is If) {
+                rows += latex(branch.yes, 0) + ", & " + latex(branch.test, 0)
+                val rest = branch.no
+                if (rest !is If) {
+                    // 只有一个条件时，最后一段写上它的反面。
+                    val test = branch.test
+                    val opposite = if (rows.size == 1 && test is Cmp) test.copy(op = OPPOSITE.getValue(test.op)) else null
+                    rows += latex(rest, 0) + if (opposite == null) "" else ", & " + latex(opposite, 0)
+                }
+                branch = rest
+            }
+            return "\\begin{cases} " + rows.joinToString(" \\\\ ") + " \\end{cases}"
         }
 
         /** 左操作数是 ∑ 时加括号，否则后面的 + 1 读起来像在求和体里。 */
@@ -436,9 +495,19 @@ class MathExpression private constructor(internal val root: Node, val source: St
 
         fun parseAll(): Node {
             if (peek.kind == TokenKind.END) throw MathSyntaxException("表达式为空")
-            val node = parseAdditive()
+            val node = parsePiecewise()
             if (peek.kind != TokenKind.END) throw MathSyntaxException("无法理解「${peek.text}」")
             return node
+        }
+
+        private fun parsePiecewise(): Node {
+            var left = parseAdditive()
+            if (peek.kind == TokenKind.OP && peek.text in COMPARING) left = Cmp(next().text, left, parseAdditive())
+            if (!isOp("?")) return left
+            next()
+            val yes = parsePiecewise()
+            expect(":")
+            return If(left, yes, parsePiecewise())
         }
 
         private fun parseAdditive(): Node {
@@ -489,7 +558,7 @@ class MathExpression private constructor(internal val root: Node, val source: St
                 token.kind == TokenKind.NUMBER -> Num(token.value)
                 token.kind == TokenKind.IDENT -> parseIdentifier(token.text)
                 token.kind == TokenKind.OP && token.text == "(" -> {
-                    val inner = parseAdditive()
+                    val inner = parsePiecewise()
                     expect(")")
                     inner
                 }
@@ -504,6 +573,8 @@ class MathExpression private constructor(internal val root: Node, val source: St
         }
 
         private fun parseIdentifier(name: String): Node {
+            // 变量可以和函数同名，后面有没有括号就能分清。
+            if (name in known && !isOp("(")) return Var(name)
             resolveFunction(name)?.let { return parseCall(name, it) }
             if (name in known) return Var(name)
             constant(name)?.let { return Const(name, it) }
@@ -614,6 +685,8 @@ class MathExpression private constructor(internal val root: Node, val source: St
         }
 
         private companion object {
+            val COMPARING = setOf("<", ">", "<=", ">=", "==", "!=")
+
             fun lex(text: String): List<Token> {
                 val tokens = ArrayList<Token>()
                 var i = 0
@@ -646,9 +719,15 @@ class MathExpression private constructor(internal val root: Node, val source: St
                         continue
                     }
 
+                    if (c in "=!<>" && i + 1 < text.length && text[i + 1] == '=') {
+                        tokens += Token(TokenKind.OP, text.substring(i, i + 2))
+                        i += 2
+                        continue
+                    }
+
                     when (c) {
                         // = 只在 sum(k=1, …) 里有意义；方程的等号在进这里之前已经拆开。
-                        '+', '-', '*', '/', '^', '(', ')', ',', '|', '!', '=' -> tokens += Token(TokenKind.OP, c.toString())
+                        '+', '-', '*', '/', '^', '(', ')', ',', '|', '!', '=', '<', '>', '?', ':' -> tokens += Token(TokenKind.OP, c.toString())
                         '[' -> tokens += Token(TokenKind.OP, "(")
                         ']' -> tokens += Token(TokenKind.OP, ")")
                         else -> throw MathSyntaxException("不支持的字符「$c」")

@@ -1,5 +1,7 @@
 package com.molagpt.app.core.storage
 
+import androidx.paging.LoadState
+import androidx.paging.LoadStates
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
@@ -16,6 +18,7 @@ import com.molagpt.app.core.storage.entity.ConversationEntity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
@@ -38,6 +41,9 @@ class SessionRepository(
         searchQuery: String = "",
         filter: ConversationFilter = ConversationFilter.ALL,
     ): Flow<PagingData<SessionHit>> {
+        if (filter == ConversationFilter.DESKTOP_WORK) {
+            return flowOf(PagingData.empty(sourceLoadStates = EMPTY_LOAD_STATES))
+        }
         val query = searchQuery.trim().take(MAX_SEARCH_QUERY_CHARS).takeIf { it.isNotEmpty() }
         val config = PagingConfig(
             pageSize = SESSION_ROWS_PER_PAGE,
@@ -208,7 +214,8 @@ class SessionRepository(
 
     /** 「全选」取数：数据库中全部可见会话，不限于 Paging 已加载的部分。 */
     suspend fun allVisibleSessionIds(filter: ConversationFilter = ConversationFilter.ALL): List<String> =
-        withContext(dispatchers.io) { conversationDao.allVisibleSessionIds(filter.wire, includeOfficial) }
+        if (filter == ConversationFilter.DESKTOP_WORK) emptyList()
+        else withContext(dispatchers.io) { conversationDao.allVisibleSessionIds(filter.wire, includeOfficial) }
 
     /**
      * 单条删除的落库判定，调用方需已在 IO 线程。
@@ -253,6 +260,12 @@ class SessionRepository(
         // Data-layer page size only. Initial load and prefetch distance use Paging defaults,
         // so this policy is not tied to one device, account size, or measured session count.
         private const val SESSION_ROWS_PER_PAGE = 48
+
+        private val EMPTY_LOAD_STATES = LoadStates(
+            refresh = LoadState.NotLoading(endOfPaginationReached = true),
+            prepend = LoadState.NotLoading(endOfPaginationReached = true),
+            append = LoadState.NotLoading(endOfPaginationReached = true),
+        )
 
         // 批量删除按此粒度切分 IN (...) 查询：SQLite 单条语句的绑定变量上限是 999，
         // 「全选」在长期使用的账户上可能上千条。

@@ -5,6 +5,7 @@ import com.molagpt.app.core.model.ChatMessage
 import com.molagpt.app.core.model.ChatMessageMetadataKeys
 import com.molagpt.app.core.model.MessageFragment
 import com.molagpt.app.core.model.MessageStatus
+import com.molagpt.app.core.model.QuestionRecord
 import com.molagpt.app.core.model.Role
 import com.molagpt.app.core.model.SearchStatus
 import com.molagpt.app.core.model.SourceReference
@@ -233,26 +234,24 @@ object DesktopMessageMapper {
             val byId = questions.orEmpty().associateBy { it.id }
             val rows = result.answers.map { answer ->
                 val question = byId[answer.id]
-                val prompt = question?.question?.replace(Regex("\\s+"), " ") ?: answer.id
                 val value = when (answer.status) {
                     UserQuestionAnswerStatus.SKIPPED -> "已跳过"
-                    UserQuestionAnswerStatus.DELEGATED -> "交给 Agent 决定"
+                    UserQuestionAnswerStatus.DELEGATED -> "交给 MolaGPT 决定"
                     UserQuestionAnswerStatus.ANSWERED -> {
                         val parts = ArrayList<String>()
                         if (answer.selectedLabels.isNotEmpty()) parts += answer.selectedLabels.joinToString("、")
                         answer.custom?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                            val text = it.replace(Regex("\\s+"), " ")
-                            parts += if (question?.options.isNullOrEmpty()) text else "其他：$text"
+                            parts += if (question?.options.isNullOrEmpty()) it else "其他：$it"
                         }
-                        parts.joinToString("；").ifEmpty { "已回答" }
+                        parts.joinToString("\n").ifEmpty { "已回答" }
                     }
                 }
-                "- **$prompt**：$value"
+                QuestionRecord.Item(question?.question ?: answer.id, value)
             }
             return QuestionSummary(
                 status = ToolStatus.SUCCESS,
                 statusLabel = if (result.source == "timeout") "等待超时" else "已回答",
-                detail = rows.joinToString("\n"),
+                detail = QuestionRecord(result.source, rows).toJson(),
             )
         }
         val rawStatus = tool.string("status")?.lowercase()

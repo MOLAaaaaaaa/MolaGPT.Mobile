@@ -24,6 +24,8 @@ data class DesktopConversation(
     /** Work 主 Agent 正在等待回答的组数（0 或 1）；旧版电脑不下发，缺省 0。 */
     val pendingQuestions: Int = 0,
     val pendingQuestionId: String? = null,
+    /** 所属项目；不属于任何项目或旧版电脑为 null。 */
+    val projectName: String? = null,
 )
 
 /** 手机对电脑交互式问答提案的 v1 能力声明字段。 */
@@ -210,9 +212,14 @@ data class RemoteAttachmentRules(val images: Boolean, val files: Boolean)
  */
 data class RemotePersona(val id: String, val name: String, val preview: String = "")
 
+/** 电脑上可用来新建对话的项目。 */
+data class RemoteProject(val id: String, val name: String)
+
 /** 在电脑上新建对话时的初始设置，见协议文档 §5.8。 */
 data class RemoteDraftDefaults(
     val settings: RemoteSettings,
     val personaId: String?,
     val personas: List<RemotePersona>,
+    /** 当前模型不能用工具、没有项目或旧版电脑为空。 */
+    val projects: List<RemoteProject> = emptyList(),
 )

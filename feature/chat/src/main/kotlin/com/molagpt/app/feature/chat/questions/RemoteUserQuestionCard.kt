@@ -1,4 +1,4 @@
-package com.molagpt.app.feature.agentcontrol.desktop
+package com.molagpt.app.feature.chat.questions
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -27,7 +27,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -61,7 +60,7 @@ import com.molagpt.app.core.model.UserQuestionTimeoutPolicy
 import java.util.Locale
 
 /** 剩余毫秒向上取整显示，避免最后一秒提前显示为 00:00；样例 290000 → 04:50。 */
-internal fun questionRemainingClock(remainingMs: Long): String {
+fun questionRemainingClock(remainingMs: Long): String {
     val seconds = ((remainingMs + 999L) / 1000L).coerceAtLeast(0L)
     return "%02d:%02d".format(Locale.ROOT, seconds / 60L, seconds % 60L)
 }
@@ -69,7 +68,7 @@ internal fun questionRemainingClock(remainingMs: Long): String {
 /** 临时替代普通输入区的问答卡片；只读状态在历史消息里，由 ToolCallView 展示。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun RemoteUserQuestionCard(
+fun RemoteUserQuestionCard(
     ui: RemotePendingQuestionUi,
     enabled: Boolean,
     onOption: (questionId: String, optionId: String) -> Unit,
@@ -95,7 +94,7 @@ internal fun RemoteUserQuestionCard(
     val textOnly = question.options.isEmpty()
     val selectedOption = if (draft.choice == UserQuestionChoice.ANSWERED) draft.selectedIds else emptySet()
     val clock = questionRemainingClock(ui.remainingMs)
-    val policyLabel = if (pending.timeoutPolicy == UserQuestionTimeoutPolicy.DELEGATED) "交给 Agent 决定" else "跳过"
+    val policyLabel = if (pending.timeoutPolicy == UserQuestionTimeoutPolicy.DELEGATED) "交给 MolaGPT 决定" else "跳过"
     val kind = when {
         textOnly -> "简答"
         question.multiSelect -> "可多选"
@@ -104,9 +103,8 @@ internal fun RemoteUserQuestionCard(
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = cs.surface,
-        border = BorderStroke(1.dp, cs.primary.copy(alpha = 0.34f)),
-        tonalElevation = 1.dp,
-        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).heightIn(max = 360.dp),
+        border = BorderStroke(1.dp, cs.outline),
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).heightIn(max = 480.dp),
     ) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -114,7 +112,7 @@ internal fun RemoteUserQuestionCard(
                     if (pending.questions.size > 1) "${page + 1} / ${pending.questions.size} · $kind" else kind,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = cs.primary,
+                    color = cs.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
@@ -156,6 +154,7 @@ internal fun RemoteUserQuestionCard(
                     if (!textOnly) {
                         TextButton(
                             enabled = editable,
+                            colors = ButtonDefaults.textButtonColors(contentColor = if (otherOpen) cs.secondary else cs.onSurfaceVariant),
                             onClick = {
                                 otherOpen = !otherOpen
                                 if (!otherOpen && draft.custom.isNotEmpty()) onCustom(question.id, "")
@@ -180,57 +179,70 @@ internal fun RemoteUserQuestionCard(
                 }
             }
             Spacer(Modifier.height(4.dp))
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (page > 0) {
-                    TextButton(onClick = onPrevious, enabled = editable, contentPadding = PaddingValues(horizontal = 4.dp)) {
-                        Text("上一题")
-                    }
-                }
-                OutlinedButton(
-                    onClick = {
-                        otherOpen = false
-                        focus.clearFocus()
-                        onSkip(question.id)
-                    },
-                    enabled = editable,
-                    contentPadding = PaddingValues(horizontal = 12.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = if (draft.choice == UserQuestionChoice.SKIPPED) cs.secondaryContainer else Color.Transparent,
-                    ),
-                ) { Text("跳过") }
-                OutlinedButton(
-                    onClick = {
-                        otherOpen = false
-                        focus.clearFocus()
-                        onDelegate(question.id)
-                    },
-                    enabled = editable,
-                    contentPadding = PaddingValues(horizontal = 12.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = if (draft.choice == UserQuestionChoice.DELEGATED) cs.secondaryContainer else Color.Transparent,
-                    ),
-                ) { Text("交给 Agent 决定") }
-                if (page < pending.questions.lastIndex) {
-                    FilledTonalButton(
-                        onClick = { focus.clearFocus(); onNext() },
-                        enabled = editable && valid,
-                        contentPadding = PaddingValues(horizontal = 16.dp),
-                    ) { Text("下一题") }
-                } else {
-                    Button(
-                        onClick = onSubmit,
-                        enabled = editable && allComplete,
-                        contentPadding = PaddingValues(horizontal = 16.dp),
-                    ) {
-                        if (ui.submitting) {
-                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                        } else {
-                            Text("提交")
+            Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (page > 0) {
+                        TextButton(
+                            onClick = onPrevious,
+                            enabled = editable,
+                            colors = ButtonDefaults.textButtonColors(contentColor = cs.onSurfaceVariant),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                        ) {
+                            Text("上一题")
                         }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            otherOpen = false
+                            focus.clearFocus()
+                            onSkip(question.id)
+                        },
+                        enabled = editable,
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (draft.choice == UserQuestionChoice.SKIPPED) cs.secondaryContainer else Color.Transparent,
+                            contentColor = if (draft.choice == UserQuestionChoice.SKIPPED) cs.onSecondaryContainer else cs.onSurfaceVariant,
+                        ),
+                    ) { Text("跳过") }
+                    OutlinedButton(
+                        onClick = {
+                            otherOpen = false
+                            focus.clearFocus()
+                            onDelegate(question.id)
+                        },
+                        enabled = editable,
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (draft.choice == UserQuestionChoice.DELEGATED) cs.secondaryContainer else Color.Transparent,
+                            contentColor = if (draft.choice == UserQuestionChoice.DELEGATED) cs.onSecondaryContainer else cs.onSurfaceVariant,
+                        ),
+                    ) { Text("交给 MolaGPT 决定") }
+                }
+                val last = page == pending.questions.lastIndex
+                Button(
+                    onClick = {
+                        if (last) onSubmit() else {
+                            focus.clearFocus()
+                            onNext()
+                        }
+                    },
+                    enabled = editable && (if (last) allComplete else valid),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = cs.secondary,
+                        contentColor = cs.onSecondary,
+                        disabledContainerColor = cs.surfaceContainerHigh,
+                        disabledContentColor = cs.onSurfaceVariant,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                ) {
+                    if (ui.submitting) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = cs.secondary)
+                    } else {
+                        Text(if (last) "提交" else "下一题")
                     }
                 }
             }
@@ -251,12 +263,13 @@ private fun QuestionOptionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 2.dp)
+            .padding(vertical = 4.dp)
             .clip(shape)
             .background(if (selected) cs.primary.copy(alpha = 0.08f) else Color.Transparent)
-            .border(1.dp, if (selected) cs.primary.copy(alpha = 0.5f) else cs.outlineVariant.copy(alpha = 0.45f), shape)
+            .border(1.dp, if (selected) cs.primary else cs.outline, shape)
             .selectable(selected = selected, enabled = enabled, role = if (multiSelect) Role.Checkbox else Role.RadioButton, onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 4.dp),
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (multiSelect) {
@@ -264,7 +277,7 @@ private fun QuestionOptionRow(
         } else {
             RadioButton(selected = selected, onClick = null, enabled = enabled)
         }
-        Spacer(Modifier.width(4.dp))
+        Spacer(Modifier.width(10.dp))
         Column(Modifier.weight(1f).padding(end = 6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(option.label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f, fill = false))
@@ -273,7 +286,7 @@ private fun QuestionOptionRow(
                     Text(
                         "推荐",
                         style = MaterialTheme.typography.labelSmall,
-                        color = cs.primary,
+                        color = cs.secondary,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .background(cs.primary.copy(alpha = 0.12f))

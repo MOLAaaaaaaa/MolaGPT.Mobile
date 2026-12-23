@@ -40,6 +40,7 @@ data class ChatUiState(
     val isMolaModelConfigLoaded: Boolean = false,
     val isModelRefreshing: Boolean = false,
     val isStreaming: Boolean = false,
+    val activeRunId: String? = null,
     val recoveryStatus: String? = null,
     val inputEnabled: Boolean = true,
     val enabledTools: EnabledTools = EnabledTools(),

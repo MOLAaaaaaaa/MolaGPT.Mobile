@@ -132,7 +132,7 @@ data class AppSettings(
     val responsePostProcessingEnabled: Boolean = true,
     /** 后处理规则，按列表顺序依次施加。未配置过时是内置的中文标点两条。 */
     val responseRegexRules: List<ResponseRegexRule> = ResponseRegexRules.DEFAULTS,
-    /** 可视化回答：给 BYOK 模型注入内嵌组件与网页的输出协议。长期偏好，不是每轮的模式。 */
+    /** 可视化回答：允许模型用内嵌组件与网页回答，账号模型和 BYOK 都生效。长期偏好，不是每轮的模式。 */
     val visualAnswersEnabled: Boolean = true,
     /** 回答里的整页 HTML 显示成可运行的卡片；关闭后显示为代码块，标题栏仍可运行。 */
     val htmlAsCard: Boolean = true,
