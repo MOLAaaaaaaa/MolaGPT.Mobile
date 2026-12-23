@@ -9,6 +9,8 @@ import com.molagpt.app.core.model.Role
 import com.molagpt.app.core.model.SearchStatus
 import com.molagpt.app.core.model.SourceReference
 import com.molagpt.app.core.model.ToolStatus
+import com.molagpt.app.core.model.UserQuestionAnswerStatus
+import com.molagpt.app.core.network.DesktopUserQuestions
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -77,11 +79,25 @@ object DesktopMessageMapper {
             fragments = fragments,
             rawText = content,
             model = meta.string("model"),
-            metadata = stats(meta) + buildMap { if (truncated != null) put(TRUNCATED_KEY, truncated.toString()) },
+            metadata = stats(meta) + buildMap {
+                if (truncated != null) put(TRUNCATED_KEY, truncated.toString())
+                else if ((meta["tool_calls"] as? JsonArray).orEmpty().any { item ->
+                        val tool = item as? JsonObject ?: return@any false
+                        tool.string("name") == DesktopUserQuestions.TOOL_NAME && isQuestionPreview(tool)
+                    }) put(TRUNCATED_KEY, "question")
+            },
         )
     }
 
-    /** 正文只发了开头和结尾时，标在 metadata 里的全文长度。 */
+    // 桌面会单独裁剪工具参数和结果，此时正文未必有 truncated 字段。
+    private fun isQuestionPreview(tool: JsonObject): Boolean {
+        if (tool.string("status")?.lowercase() !in setOf("completed", "succeeded", "success")) return false
+        return listOf("arguments_json", "result_preview_json").any { field ->
+            val text = tool.string(field)
+            text.isNullOrBlank() || text.endsWith("…")
+        }
+    }
+
     const val TRUNCATED_KEY = "desktopTruncated"
 
     private sealed interface Insert {
@@ -184,18 +200,91 @@ object DesktopMessageMapper {
         val agentId = tool.string("agent_id") ?: resultJson?.string("agent_id")?.takeIf { subagent }
         val agentLabel = resultJson?.string("label")?.takeIf { it.isNotBlank() && name == "spawn_agent" }
         val task = if (taskState == "running" && subagent) parseObject(tool.string("arguments_json"))?.string("task") else null
+        val question = if (name == DesktopUserQuestions.TOOL_NAME) {
+            userQuestionSummary(tool, resultJson, status, taskState)
+        } else null
         return MessageFragment.ToolCall(
             id = "$messageId:tool:$toolId",
             name = name,
-            status = status,
-            label = agentLabel?.let { "子 Agent · $it" } ?: tool.string("label")?.takeIf { it.isNotBlank() }
+            status = question?.status ?: status,
+            label = if (question != null) "问答记录" else agentLabel?.let { "子 Agent · $it" } ?: tool.string("label")?.takeIf { it.isNotBlank() }
                 ?: tool.string("summary")?.takeIf { it.isNotBlank() },
             argsJson = tool.string("arguments_json"),
-            resultPreview = task?.takeIf { it.isNotBlank() }?.let { "**任务**\n\n$it" } ?: result ?: tool.string("detail"),
+            resultPreview = question?.detail ?: task?.takeIf { it.isNotBlank() }?.let { "**任务**\n\n$it" } ?: result ?: tool.string("detail"),
             provider = tool.string("provider"),
-            statusLabel = statusLabel,
+            statusLabel = question?.statusLabel ?: statusLabel,
             agentId = agentId,
         )
+    }
+
+    private data class QuestionSummary(val status: ToolStatus, val statusLabel: String, val detail: String)
+
+    /** 历史只读摘要：仅用已结束的工具结果和题目参数，不把运行中的工具预览渲染成可答卡片。 */
+    private fun userQuestionSummary(
+        tool: JsonObject,
+        resultJson: JsonObject?,
+        status: ToolStatus,
+        taskState: String?,
+    ): QuestionSummary {
+        val result = resultJson?.let(DesktopUserQuestions::parseToolResult)
+        if (result != null) {
+            val questions = parseObject(tool.string("arguments_json"))?.get("questions")
+                ?.let(DesktopUserQuestions::parseQuestions)
+            val byId = questions.orEmpty().associateBy { it.id }
+            val rows = result.answers.map { answer ->
+                val question = byId[answer.id]
+                val prompt = question?.question?.replace(Regex("\\s+"), " ") ?: answer.id
+                val value = when (answer.status) {
+                    UserQuestionAnswerStatus.SKIPPED -> "已跳过"
+                    UserQuestionAnswerStatus.DELEGATED -> "交给 Agent 决定"
+                    UserQuestionAnswerStatus.ANSWERED -> {
+                        val parts = ArrayList<String>()
+                        if (answer.selectedLabels.isNotEmpty()) parts += answer.selectedLabels.joinToString("、")
+                        answer.custom?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                            val text = it.replace(Regex("\\s+"), " ")
+                            parts += if (question?.options.isNullOrEmpty()) text else "其他：$text"
+                        }
+                        parts.joinToString("；").ifEmpty { "已回答" }
+                    }
+                }
+                "- **$prompt**：$value"
+            }
+            return QuestionSummary(
+                status = ToolStatus.SUCCESS,
+                statusLabel = if (result.source == "timeout") "等待超时" else "已回答",
+                detail = rows.joinToString("\n"),
+            )
+        }
+        val rawStatus = tool.string("status")?.lowercase()
+        val cancelled = taskState in setOf("cancelled", "canceled") || rawStatus in setOf("cancelled", "canceled")
+        val interrupted = taskState == "interrupted" || rawStatus == "interrupted"
+        return when {
+            status == ToolStatus.RUNNING -> QuestionSummary(
+                status,
+                "待回答",
+                "等待回答",
+            )
+            cancelled -> QuestionSummary(
+                ToolStatus.CANCELLED,
+                "已停止",
+                "本轮已结束，没有提交答案。",
+            )
+            interrupted -> QuestionSummary(
+                ToolStatus.FAILED,
+                "已中断",
+                "本轮已中断，没有提交答案。",
+            )
+            status == ToolStatus.FAILED -> QuestionSummary(
+                status,
+                "未完成",
+                "本轮问答未完成，没有提交答案。",
+            )
+            else -> QuestionSummary(
+                ToolStatus.SUCCESS,
+                "已完成",
+                "问答记录不完整",
+            )
+        }
     }
 
     // 电脑发来的预览可能被截断，无法解析时仍显示原文。

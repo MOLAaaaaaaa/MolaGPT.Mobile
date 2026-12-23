@@ -69,6 +69,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,6 +89,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.molagpt.app.core.model.AttachmentMime
 import com.molagpt.app.core.model.EnabledTools
 import com.molagpt.app.core.model.RemoteApproval
@@ -119,6 +123,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+/** 匿名远控的中继订阅没有服务端续期通知；前台会话按此间隔静默重取，恢复被电脑侧重连清掉的订阅。 */
+private const val SUBSCRIPTION_RENEW_INTERVAL_MS = 30_000L
+
 /**
  * 一个电脑上的对话。和本地对话一样显示在主页上（不是二级页）：左上角打开会话侧边栏，
  * 顶栏是标题和模型选择，底部是同一个输入区；模型、网络访问、推理都按电脑上这个对话的设置显示，改动交给电脑执行。
@@ -145,8 +152,19 @@ fun RemoteConversationScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, vm) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            vm.refreshSubscription()
+            while (true) {
+                delay(SUBSCRIPTION_RENEW_INTERVAL_MS)
+                vm.refreshSubscription()
+            }
+        }
+    }
     var modelMenuOpen by remember { mutableStateOf(false) }
     var personaSheetOpen by remember { mutableStateOf(false) }
+    val composerState = rememberSaveableStateHolder()
     var restoreDraft by remember { mutableStateOf<ComposerDraft?>(null) }
     val agentOpen = state.agentPage != null
     val pageProgress = remember { Animatable(if (agentOpen) 1f else 0f) }
@@ -343,7 +361,21 @@ fun RemoteConversationScreen(
                             )
                         }
                         val readOnly = state.readOnly
-                        if (readOnly != null) {
+                        val question = state.pendingQuestion
+                        if (question != null && readOnly == null) {
+                            RemoteUserQuestionCard(
+                                ui = question,
+                                enabled = state.live,
+                                onStop = vm::stop,
+                                onOption = vm::toggleQuestionOption,
+                                onCustom = vm::setQuestionCustom,
+                                onSkip = vm::toggleQuestionSkip,
+                                onDelegate = vm::toggleQuestionDelegated,
+                                onPrevious = vm::previousQuestion,
+                                onNext = vm::nextQuestion,
+                                onSubmit = vm::submitAnswers,
+                            )
+                        } else if (readOnly != null) {
                             Text(
                                 readOnly,
                                 style = MaterialTheme.typography.bodySmall,
@@ -352,71 +384,75 @@ fun RemoteConversationScreen(
                                 modifier = Modifier.fillMaxWidth().padding(16.dp),
                             )
                         } else {
-                            val rules = settings?.attachments
-                            Composer(
-                                glass = true,
-                                enabled = state.live,
-                                isStreaming = state.busy,
-                                enterToSend = enterToSend,
-                                enabledTools = EnabledTools(network = settings?.networkOn == true),
-                                selectedModel = settings?.composerModel(),
-                                useThinking = settings?.thinkingOn == true,
-                                reasoningEffort = settings?.effort.orEmpty(),
-                                providerBaseUrl = "",
-                                pendingAttachments = state.pendingAttachments,
-                                activePersona = null,
-                                showPersonaChip = false,
-                                showMemoryChip = false,
-                                memoryEnabled = false,
-                                onSetMemory = {},
-                                onSetWebAccess = vm::setNetwork,
-                                onToggleThinking = vm::setThinking,
-                                onSetReasoningEffort = vm::setEffort,
-                                onOpenPersonaPicker = {},
-                                onTakePhoto = {
-                                    if (rules?.images != true) vm.refuseImages()
-                                    else launchPicker("相机") {
-                                        val target = CameraCapture.newPhotoUri(context) ?: error("无法创建拍照文件")
-                                        pendingPhotoUri = target
-                                        takePhoto.launch(target)
-                                    }
-                                },
-                                onPickImages = {
-                                    if (rules?.images != true) vm.refuseImages()
-                                    else launchPicker("相册") {
-                                        pickImages.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                                    }
-                                },
-                                onPickFiles = {
-                                    launchPicker("文件选择器") { pickDocuments.launch(pickerTypes(rules)) }
-                                },
-                                onRemoveAttachment = vm::removeAttachment,
-                                onRetryAttachment = vm::retryAttachment,
-                                holdSendForAttachments = true,
-                                onSend = { text ->
-                                    vm.send(text) { failed ->
-                                        restoreDraft = ComposerDraft(failed, System.nanoTime())
-                                    }
-                                },
-                                onStop = vm::stop,
-                                showAttachments = rules != null,
-                                showTools = settings != null,
-                                extraTools = {
-                                    settings?.approval?.takeIf { it.visible }?.let { approval ->
-                                        RemoteApprovalModeControl(
-                                            approval = approval,
-                                            machineName = machineName,
-                                            enabled = state.live,
-                                            changing = state.settingApprovalMode,
-                                            onSelect = vm::setApprovalMode,
-                                        )
-                                    }
-                                },
-                                sendWhileStreaming = state.pendingAttachments.isEmpty(),
-                                sendEnabled = !state.sending && (!state.busy || state.pendingAttachments.isEmpty()),
-                                showReasoningWireDetail = false,
-                                restoreDraft = restoreDraft,
-                            )
+                            composerState.SaveableStateProvider("composer") {
+                                val rules = settings?.attachments
+                                Composer(
+                                    glass = true,
+                                    enabled = state.live,
+                                    isStreaming = state.busy,
+                                    enterToSend = enterToSend,
+                                    enabledTools = EnabledTools(network = settings?.networkOn == true),
+                                    selectedModel = settings?.composerModel(),
+                                    useThinking = settings?.thinkingOn == true,
+                                    reasoningEffort = settings?.effort.orEmpty(),
+                                    providerBaseUrl = "",
+                                    pendingAttachments = state.pendingAttachments,
+                                    activePersona = null,
+                                    showPersonaChip = false,
+                                    showMemoryChip = false,
+                                    memoryEnabled = false,
+                                    onSetMemory = {},
+                                    onSetWebAccess = vm::setNetwork,
+                                    onToggleThinking = vm::setThinking,
+                                    onSetReasoningEffort = vm::setEffort,
+                                    onOpenPersonaPicker = {},
+                                    onTakePhoto = {
+                                        if (rules?.images != true) vm.refuseImages()
+                                        else launchPicker("相机") {
+                                            val target = CameraCapture.newPhotoUri(context) ?: error("无法创建拍照文件")
+                                            pendingPhotoUri = target
+                                            takePhoto.launch(target)
+                                        }
+                                    },
+                                    onPickImages = {
+                                        if (rules?.images != true) vm.refuseImages()
+                                        else launchPicker("相册") {
+                                            pickImages.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                        }
+                                    },
+                                    onPickFiles = {
+                                        launchPicker("文件选择器") { pickDocuments.launch(pickerTypes(rules)) }
+                                    },
+                                    onRemoveAttachment = vm::removeAttachment,
+                                    onRetryAttachment = vm::retryAttachment,
+                                    holdSendForAttachments = true,
+                                    onSend = { text ->
+                                        restoreDraft = null
+                                        vm.send(text) { failed ->
+                                            restoreDraft = ComposerDraft(failed, System.nanoTime())
+                                        }
+                                    },
+                                    onStop = vm::stop,
+                                    showAttachments = rules != null,
+                                    showTools = settings != null,
+                                    extraTools = {
+                                        settings?.approval?.takeIf { it.visible }?.let { approval ->
+                                            RemoteApprovalModeControl(
+                                                approval = approval,
+                                                machineName = machineName,
+                                                enabled = state.live,
+                                                changing = state.settingApprovalMode,
+                                                onSelect = vm::setApprovalMode,
+                                            )
+                                        }
+                                    },
+                                    sendWhileStreaming = state.pendingAttachments.isEmpty(),
+                                    sendEnabled = !state.sending &&
+                                        (!state.busy || state.pendingAttachments.isEmpty()),
+                                    showReasoningWireDetail = false,
+                                    restoreDraft = restoreDraft,
+                                )
+                            }
                         }
                     }
                 }
