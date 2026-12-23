@@ -14,7 +14,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -135,6 +134,12 @@ class AnonRemoteService(
         wake.trySend(Unit)
     }
 
+    override fun canOpen(machineId: String) = machineId in _onlineMachines.value
+
+    override fun reconnectMachine(machineId: String) {
+        connections[machineId]?.reconnect() ?: kickConnections()
+    }
+
     override fun reconnectNow() {
         connections.values.forEach { it.reconnect() }
         if (connections.isNotEmpty() && users > 0) _link.value = DesktopLinkState.Connecting
@@ -176,6 +181,7 @@ class AnonRemoteService(
         }
     }
 
+    @Synchronized
     private fun refreshAggregate() {
         val values = connections.values.toList()
         _onlineMachines.value = values.filter { it.isReady }.map { it.deviceId }.toSet()
@@ -496,17 +502,17 @@ class AnonRemoteService(
 
     private inner class AnonConnection(private val record: AnonPairRecord) {
         val deviceId = record.deviceId
-        private var readyField = CompletableDeferred<Unit>()
+        @Volatile private var readyField = CompletableDeferred<Unit>()
         val ready: CompletableDeferred<Unit> get() = readyField
         /** 握手完成（ready_ack）。超时/失败时 deferred 也会 completed，但不算就绪。 */
-        val isReady: Boolean get() = readyField.let { it.isCompleted && !it.isCancelled && it.getCompletionExceptionOrNull() == null }
+        val isReady: Boolean get() = socket != null && readyField.let { it.isCompleted && !it.isCancelled }
         private val pending = ConcurrentHashMap<String, CompletableDeferred<JsonObject>>()
         private val wake = Channel<Unit>(Channel.CONFLATED)
-        private var socket: WebSocket? = null
+        @Volatile private var socket: WebSocket? = null
         private var loop: Job? = null
         private var outbound: AnonProtocol.Direction? = null
         private var inbound: AnonProtocol.Direction? = null
-        private var closing = false
+        @Volatile private var closing = false
         private val sendMutex = Mutex()
 
         fun start() {
@@ -527,13 +533,14 @@ class AnonRemoteService(
                         // connect() 失败的 socket 回调可能已经 wake 过；这个 token 不能留到下一次成功后，
                         // 否则会立刻再建一条连接并替换掉已经 ready 的 deferred。
                         wake.tryReceive()
-                        delay(BACKOFF_MS[attempt.coerceAtMost(BACKOFF_MS.lastIndex)])
+                        withTimeoutOrNull(BACKOFF_MS[attempt.coerceAtMost(BACKOFF_MS.lastIndex)]) { wake.receive() }
                         attempt++
                     }
                 }
             }
         }
 
+        @Synchronized
         fun stop() {
             closing = true
             wake.trySend(Unit)
@@ -543,16 +550,20 @@ class AnonRemoteService(
             readyField.completeExceptionally(DesktopRemoteException("disconnected", "连接已断开"))
         }
 
+        @Synchronized
         fun reconnect() {
-            // 只 cancel 当前 socket：onFailure→closed() 会送一次 wake。这里若再 trySend，
-            // 成功连上后残留的 token 会让循环立刻再 connect，Desktop 又不会为同一 peer 重置会话。
             val current = socket
-            if (current != null) current.cancel() else wake.trySend(Unit)
+            if (current == null) {
+                wake.trySend(Unit)
+            } else {
+                closed(current)
+                current.cancel()
+            }
         }
 
         private suspend fun connect(): Boolean {
-            // 每条连接一个新 deferred：一次失败不能把之后的重连判死。
-            readyField = CompletableDeferred()
+            // 首次连接可已有请求在等待同一个 ready。
+            if (readyField.isCompleted) readyField = CompletableDeferred()
             val ticket = fetchTicket()
             val nP = AnonCrypto.randomBytes(32)
             val opened = CompletableDeferred<Boolean>()
@@ -575,40 +586,45 @@ class AnonRemoteService(
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (webSocket === socket) onFrame(text)
+                    synchronized(this@AnonConnection) { if (webSocket === socket) onFrame(text) }
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     if (webSocket !== socket) return
                     webSocket.close(code, reason)
-                    closed()
+                    closed(webSocket)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    if (webSocket === socket) closed()
+                    closed(webSocket)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     opened.complete(false)
                     // 旧 socket 迟到的回调不能清掉已经接替的新 socket / inbound / outbound。
-                    if (webSocket === socket) closed()
+                    closed(webSocket)
                 }
             }
-            val created = socketHttp.newWebSocket(request, listener)
-            socket = created
-            if (withTimeoutOrNull(CONNECT_TIMEOUT_MS) { opened.await() } != true) {
-                created.cancel()
-                if (socket === created) closed()
-                return false
+            val created = synchronized(this) {
+                if (closing) return false
+                wake.tryReceive()
+                socketHttp.newWebSocket(request, listener).also { socket = it }
             }
-            // onOpen 只说明 WS 通了；hello 没被 Desktop 接受（例如它还留着同 peer 的旧匿名会话）时
-            // 永远等不到 offer/ready_ack。必须有期限，超时关掉并重试，等旧会话 gone 后再重新 hello。
-            if (withTimeoutOrNull(CONNECT_TIMEOUT_MS) { ready.await(); true } != true) {
-                created.cancel()
-                if (socket === created) closed()
-                return false
+            // 握手必须完成 ready_ack，超时、断开和取消都要回收这一代连接。
+            var connected = false
+            try {
+                connected = withTimeoutOrNull(CONNECT_TIMEOUT_MS) {
+                    if (!opened.await()) return@withTimeoutOrNull false
+                    ready.await()
+                    socket === created
+                } == true
+                return connected
+            } finally {
+                if (!connected) {
+                    closed(created)
+                    created.cancel()
+                }
             }
-            return true
         }
 
         private fun onFrame(text: String) {
@@ -723,8 +739,11 @@ class AnonRemoteService(
             return reply.optString("ticket") ?: throw AnonRemoteException("bad_reply", "票据响应无效")
         }
 
-        private fun closed() {
+        @Synchronized
+        private fun closed(current: WebSocket) {
+            if (socket !== current) return
             socket = null
+            readyField.completeExceptionally(DesktopRemoteException("disconnected", "连接已断开"))
             inbound = null
             outbound = null
             failPending(DesktopRemoteException("disconnected", "连接已断开"))

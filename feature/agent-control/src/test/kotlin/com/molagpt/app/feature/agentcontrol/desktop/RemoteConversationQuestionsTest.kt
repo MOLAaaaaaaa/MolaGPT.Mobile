@@ -780,8 +780,8 @@ class RemoteConversationQuestionsTest {
         runCurrent()
         assertEquals(2, opens)
         assertEquals(1, h.channel.reconnectNowCount)
-        // 静默失败不把当前仍 online 的界面切走；link 状态由 reconnectNow 的接入层翻转。
-        assertTrue(h.vm.state.value.live)
+        // 未恢复订阅前不能再用失效的会话提交。
+        assertFalse(h.vm.state.value.live)
         assertFalse(h.vm.state.value.opening)
     }
 
@@ -936,6 +936,7 @@ class RemoteConversationQuestionsTest {
         runCurrent()
         assertEquals(1, answers)
         assertEquals(1, opens)
+        h.vm.dismissNotice()
         assertTrue(h.vm.state.value.readOnly.orEmpty().contains("只读"))
         val ui = requireNotNull(h.vm.state.value.pendingQuestion)
         assertFalse(ui.submitting)

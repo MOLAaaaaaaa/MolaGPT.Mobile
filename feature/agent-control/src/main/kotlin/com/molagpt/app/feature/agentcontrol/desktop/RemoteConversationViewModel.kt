@@ -159,6 +159,8 @@ class RemoteConversationViewModel(
     private var draftJob: Job? = null
 
     private val raw = mutableListOf<JsonObject>()
+    // 已展开的正文和工具结果只在对应的预览发生变化时失效。
+    private val expandedPreviews = mutableMapOf<String, JsonObject>()
     private val mapped = HashMap<String, Pair<JsonObject, ChatMessage>>()
     private val optimistic = mutableListOf<Pending>()
     private var conversation: JsonObject = JsonObject(emptyMap())
@@ -168,6 +170,8 @@ class RemoteConversationViewModel(
     private val openingPushes = mutableListOf<DesktopPush>()
     /** 后台续订中：界面仍保持 live，期间到达的推送先缓冲，快照回来后再按序应用。 */
     private var quietOpening = false
+    private var retryOpen = false
+    private var rebuiltForOpen = false
     private var saveJob: Job? = null
 
     /** 正在逐字放出的回答：消息 id → 进度。见 [trackReveal]。 */
@@ -253,11 +257,14 @@ class RemoteConversationViewModel(
                             retrying = it.retrying && link != DesktopLinkState.Disconnected,
                         )
                     }
-                    if (link == DesktopLinkState.Connected) {
+                    if (link == DesktopLinkState.Connected && service.canOpen(machineId)) {
                         // 不只信在线名单：电脑重连时中转的上下线通知可能乱序，名单会过时。
                         // 直接去打开，电脑真不在线时中转会立刻回「送不到」。
                         openOrDraft()
                     } else {
+                        openJob?.cancel()
+                        draftJob?.cancel()
+                        quietOpening = false
                         opened = false
                         openingPushes.clear()
                         agentJob?.cancel()
@@ -283,19 +290,27 @@ class RemoteConversationViewModel(
 
     /** 打开失败：电脑不在线或连接断了只更新状态（状态行会说明），其余错误才作为提示显示。 */
     private fun onOpenFailed(error: DesktopRemoteException) {
-        if (error.code == "offline" || error.code == "disconnected") {
-            opened = false
-            publish {
-                it.copy(
-                    live = false,
-                    opening = false,
-                    retrying = false,
-                    desktopOnline = if (error.code == "offline") false else it.desktopOnline,
-                )
-            }
-        } else {
-            if (error.code in listOf("unpaired", "not_found", "auth")) clearPendingQuestion()
-            publish { it.copy(opening = false, retrying = false, unpaired = error.code == "unpaired", notice = error.message) }
+        opened = false
+        val lost = error.code in setOf("timeout", "disconnected", "send_failed")
+        retryOpen = lost || error.code == "offline"
+        if (error.code in setOf("unpaired", "not_found", "auth")) {
+            clearPendingQuestion()
+            updateConversationPendingQuestions(0)
+        }
+        publish {
+            it.copy(
+                live = false,
+                opening = false,
+                retrying = false,
+                unpaired = error.code == "unpaired",
+                desktopOnline = it.desktopOnline && error.code != "offline",
+                notice = error.message.takeUnless { retryOpen },
+            )
+        }
+        // 一次故障只主动重建一次，后续由连接状态变化或前台定时器恢复。
+        if (lost && !rebuiltForOpen && service.link.value == DesktopLinkState.Connected) {
+            rebuiltForOpen = true
+            service.reconnectMachine(machineId)
         }
     }
 
@@ -312,20 +327,39 @@ class RemoteConversationViewModel(
         }
         openJob = viewModelScope.launch {
             try {
-                val data = service.request(machineId, "open", DesktopUserQuestions.withCapability(buildJsonObject {
-                    put("conversationId", conversationId)
-                    put("limit", 30)
-                }))
+                suspend fun snapshot(limit: Int) =
+                    service.request(machineId, "open", DesktopUserQuestions.withCapability(buildJsonObject {
+                        put("conversationId", conversationId)
+                        put("limit", limit)
+                    }))
+                // 空闲续订只核对末条。游标或末条不一致时重新取完整窗口，避免漏掉离线消息。
+                val brief = quiet && raw.isNotEmpty() && !_state.value.busy
+                var data = snapshot(if (brief) 1 else 30)
+                if (brief) {
+                    val last = (data["messages"] as? JsonArray)?.lastOrNull() as? JsonObject
+                    if (data.long("seq") != seq || last?.string("id") != raw.lastOrNull()?.string("id")) {
+                        data = snapshot(30)
+                    }
+                }
                 conversation = data["conversation"] as? JsonObject ?: JsonObject(emptyMap())
                 val snapshotMessages = (data["messages"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                 val firstSnapshotId = snapshotMessages.firstOrNull()?.string("id")
                 val anchor = if (firstSnapshotId == null) -1 else raw.indexOfFirst { it.string("id") == firstSnapshotId }
-                // 静默续订不打断正在翻看的历史：保留快照窗口之前的本机旧消息。
-                val older = if (quiet && anchor > 0) raw.take(anchor) else emptyList()
+                val keepOlder = quiet && anchor > 0 && data.bool("hasOlder") == true
+                val previous = raw.associateBy { it.string("id") }
+                val older = if (keepOlder) raw.take(anchor) else emptyList()
                 raw.clear()
                 raw += older
-                raw += snapshotMessages
+                for (message in snapshotMessages) {
+                    val id = message.string("id") ?: continue
+                    val old = previous[id]
+                    if (expandedPreviews[id] != message) expandedPreviews.remove(id)
+                    raw += if (old != null && (old == message || expandedPreviews.containsKey(id))) old else message
+                }
+                expandedPreviews.keys.retainAll(raw.mapNotNull { it.string("id") }.toSet())
                 optimistic.removeAll { pending -> pending.messageId != null && raw.any { it.string("id") == pending.messageId } }
+                retryOpen = false
+                rebuiltForOpen = false
                 seq = data.long("seq") ?: 0
                 opened = true
                 // 草稿刚建成对话时沿用草稿设置，直到电脑的快照带回正式设置，输入区的开关不会闪没。
@@ -343,7 +377,7 @@ class RemoteConversationViewModel(
                         retrying = false,
                         desktopOnline = true,
                         cachedAtMs = null,
-                        hasOlder = data.bool("hasOlder") == true,
+                        hasOlder = if (keepOlder) it.hasOlder else data.bool("hasOlder") == true,
                         approvals = approvals,
                         unpaired = false,
                         notice = if (quiet) it.notice else noticeAfterOpen,
@@ -364,17 +398,14 @@ class RemoteConversationViewModel(
                 scheduleSave()
             } catch (error: DesktopRemoteException) {
                 quietOpening = false
+                val buffered = openingPushes.toList()
                 openingPushes.clear()
-                // 后台续订失败不把正常界面切成离线，也不显示提示；下一轮续订再试。
-                if (quiet) {
-                    // 中继回收时手机旧连接的帧可能丢失；匿名方向密钥的序号严格递增，Desktop 会把下一帧
-                    // 判成鉴权失败并丢弃整个 peer，此后仅重发 open 只会一直失败。重建一次匿名握手才能复原。
-                    if (error.code in listOf("timeout", "disconnected") && service.link.value == DesktopLinkState.Connected) {
-                        service.reconnectNow()
-                    }
-                } else {
-                    onOpenFailed(error)
+                // 续订出错时仍消费已收到的连续事件，避免丢失其他设备的结算。
+                if (quiet) for (push in buffered) {
+                    if (push.seq > seq + 1 || push.event == "reset") break
+                    onPush(push)
                 }
+                onOpenFailed(error)
             }
         }
     }
@@ -392,6 +423,8 @@ class RemoteConversationViewModel(
                 })
                 val defaults = DesktopRemoteService.parseDraftDefaults(data)
                     ?: throw DesktopRemoteException("bad_reply", "电脑未响应")
+                retryOpen = false
+                rebuiltForOpen = false
                 draftSettings = defaults.settings
                 draftPersonas = defaults.personas
                 draftPersonaId = defaults.personaId
@@ -425,7 +458,10 @@ class RemoteConversationViewModel(
         seq = push.seq
         when (push.event) {
             "upsert" -> upsert(push.data)
-            "remove" -> push.data.string("id")?.let { id -> raw.removeAll { it.string("id") == id } }
+            "remove" -> push.data.string("id")?.let { id ->
+                expandedPreviews.remove(id)
+                raw.removeAll { it.string("id") == id }
+            }
             "state" -> {
                 conversation = JsonObject(conversation + buildMap {
                     push.data["busy"]?.let { put("busy", it) }
@@ -477,6 +513,7 @@ class RemoteConversationViewModel(
         if (index < 0 && _state.value.hasOlder && raw.isNotEmpty()
             && (message.long("createdAtMs") ?: 0) < (raw.first().long("createdAtMs") ?: 0)
         ) return
+        expandedPreviews.remove(id)
         if (index >= 0) raw[index] = message
         else {
             raw += message
@@ -741,6 +778,7 @@ class RemoteConversationViewModel(
                 _state.value = _state.value.copy(notice = message, unpaired = true)
             }
             "read_only" -> {
+                conversation = JsonObject(conversation + ("readOnly" to JsonPrimitive(message)))
                 _state.value = _state.value.copy(
                     pendingQuestion = current.copy(submitting = false),
                     readOnly = message,
@@ -1270,6 +1308,7 @@ class RemoteConversationViewModel(
 
     /** 拉取只发了预览的那条消息的全文。 */
     fun loadFull(messageId: String) {
+        val preview = raw.firstOrNull { it.string("id") == messageId } ?: return
         viewModelScope.launch {
             try {
                 val data = service.request(machineId, "full", buildJsonObject {
@@ -1278,7 +1317,9 @@ class RemoteConversationViewModel(
                 })
                 (data["message"] as? JsonObject)?.let { message ->
                     val index = raw.indexOfFirst { it.string("id") == messageId }
-                    if (index >= 0) raw[index] = message
+                    if (index < 0 || raw[index] != preview || message.string("id") != messageId) return@launch
+                    expandedPreviews[messageId] = preview
+                    raw[index] = message
                     publish { it }
                 }
             } catch (error: DesktopRemoteException) {
@@ -1404,7 +1445,10 @@ class RemoteConversationViewModel(
     /** 状态行的「重试」：已连上中转就重新向电脑打开对话，否则立刻重连（跳过退避）。 */
     fun reconnect() {
         publish { it.copy(notice = null, retrying = true) }
-        if (service.link.value == DesktopLinkState.Connected) openOrDraft() else service.reconnectNow()
+        rebuiltForOpen = false
+        if (service.link.value == DesktopLinkState.Connected && service.canOpen(machineId)) {
+            openOrDraft()
+        } else service.reconnectMachine(machineId)
     }
 
     /**
@@ -1414,7 +1458,14 @@ class RemoteConversationViewModel(
      */
     fun refreshSubscription() {
         val state = _state.value
-        if (drafting || !state.live || state.opening || state.sending || state.loadingOlder) return
+        if (state.opening || state.sending || state.loadingOlder) return
+        if (!state.live) {
+            if (retryOpen && service.link.value == DesktopLinkState.Connected && service.canOpen(machineId)) {
+                openOrDraft()
+            }
+            return
+        }
+        if (drafting) return
         if (state.pendingQuestion?.submitting == true || state.settingApprovalMode || configuring > 0) return
         if (state.readOnly != null || state.unpaired || state.agentPage != null) return
         if (service.link.value != DesktopLinkState.Connected) return

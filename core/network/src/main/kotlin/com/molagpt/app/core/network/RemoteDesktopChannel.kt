@@ -23,6 +23,9 @@ interface RemoteDesktopChannel {
     /** 此刻连在中转上的电脑（machineId / deviceId）。 */
     val onlineMachines: StateFlow<Set<String>>
 
+    /** 匿名模式每台电脑单独握手，不能用其他电脑的在线状态发请求。 */
+    fun canOpen(machineId: String): Boolean = true
+
     val pushes: SharedFlow<DesktopPush>
 
     /** 列表可能变化（中转提示）。 */
@@ -38,4 +41,7 @@ interface RemoteDesktopChannel {
 
     /** 网络恢复、回到前台时立刻重连。 */
     fun reconnectNow()
+
+    /** 单个会话失联时，只重建它所在的连接。账号通道共用一个 socket。 */
+    fun reconnectMachine(machineId: String) = reconnectNow()
 }
