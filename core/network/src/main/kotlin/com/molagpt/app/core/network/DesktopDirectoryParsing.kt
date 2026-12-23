@@ -12,5 +12,6 @@ internal fun parseDesktopConversation(data: JsonObject): DesktopConversation? = 
     updatedAtMs = data.optLong("updatedAtMs") ?: 0,
     busy = data.optBool("busy") == true,
     pendingApprovals = data.optLong("pendingApprovals")?.toInt() ?: 0,
+    pendingQuestionId = data.optString("pendingQuestionId")?.takeIf { it.isNotBlank() },
     pendingQuestions = data.optLong("pendingQuestions")?.toInt()?.coerceAtLeast(0) ?: 0,
 )

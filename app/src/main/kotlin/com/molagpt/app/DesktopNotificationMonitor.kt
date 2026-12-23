@@ -39,7 +39,7 @@ internal class DesktopNotificationMonitor(
     private val appForeground: () -> Boolean,
     private val foregroundConversation: () -> String?,
 ) {
-    private data class Seen(val approvals: Int, val busy: Boolean, val questions: Int = 0)
+    private data class Seen(val approvals: Int, val busy: Boolean, val questions: Int, val questionId: String?)
 
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val seen = HashMap<String, Seen>()
@@ -64,6 +64,7 @@ internal class DesktopNotificationMonitor(
             if (notifyEnabled() && (accountReady() || anon.pairedDeviceIds().isNotEmpty())) {
                 runCatching { poll() }.onFailure { Logger.w(TAG, "poll failed: ${it.message}") }
             } else {
+                seen.keys.forEach { cancel(it, Kind.Question) }
                 seen.clear()
                 synchronized(watched) { watched.clear() }
             }
@@ -104,11 +105,19 @@ internal class DesktopNotificationMonitor(
                 val before = seen[key]
                 // 电脑离线期间保留上次待答标记，重连后同一组不重复提醒；在线且已收起的 0 才算结束。
                 val questions = if (desktop.online) conversation.pendingQuestions else before?.questions ?: 0
-                seen[key] = Seen(approvals, busy, questions)
+                val questionId = when {
+                    questions == 0 -> null
+                    !desktop.online -> before?.questionId
+                    else -> conversation.pendingQuestionId
+                }
+                seen[key] = Seen(approvals, busy, questions, questionId)
 
                 if (approvals > (before?.approvals ?: 0)) post(desktop.machineName, desktop.machineId, conversation, Kind.Approval)
                 if (approvals == 0 && (before?.approvals ?: 0) > 0) cancel(key, Kind.Approval)
-                if (questions > (before?.questions ?: 0)) {
+                // 连续两组问题可能在两次轮询间切换，旧版目录没有题组标识时仍按数量去重。
+                val replaced = before?.questionId != null && questionId != null && before.questionId != questionId
+                if (replaced) cancel(key, Kind.Question)
+                if (replaced || questions > (before?.questions ?: 0)) {
                     post(desktop.machineName, desktop.machineId, conversation, Kind.Question)
                 }
                 if (questions == 0 && (before?.questions ?: 0) > 0) cancel(key, Kind.Question)
@@ -128,7 +137,9 @@ internal class DesktopNotificationMonitor(
         // 没读到的电脑保留上次的状态，否则下次读到时会把旧的待审批当成新的再提醒一遍。
         seen.keys.removeAll { key ->
             val machineId = key.substringBefore('/')
-            key !in present && machineId !in unreadable && !(accountFailed && machineId !in anonIds)
+            val removed = key !in present && machineId !in unreadable && !(accountFailed && machineId !in anonIds)
+            if (removed && (seen[key]?.questions ?: 0) > 0) cancel(key, Kind.Question)
+            removed
         }
     }
 
@@ -191,7 +202,7 @@ internal class DesktopNotificationMonitor(
         )
         manager.createNotificationChannel(
             NotificationChannel(QUESTION_CHANNEL, "电脑对话问答", NotificationManager.IMPORTANCE_HIGH)
-                .apply { description = "Work 主 Agent 等待回答问题时的提醒" },
+                .apply { description = "电脑对话有新问题时提醒" },
         )
     }
 

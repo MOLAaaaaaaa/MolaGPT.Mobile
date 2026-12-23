@@ -583,13 +583,13 @@ private fun DesktopSessionRow(
             modifier = Modifier.weight(1f),
         )
         when {
-            conversation.pendingApprovals > 0 -> Box(
+            conversation.pendingApprovals > 0 || (row.online && conversation.pendingQuestions > 0) -> Box(
                 modifier = Modifier
                     .padding(start = 8.dp)
                     .size(8.dp)
                     .clip(CircleShape)
                     .background(colors.error)
-                    .semantics { contentDescription = "等待审批" },
+                    .semantics { contentDescription = if (conversation.pendingApprovals > 0) "等待审批" else "待回答" },
             )
             row.pairing || conversation.busy -> CircularProgressIndicator(
                 strokeWidth = 1.5.dp,

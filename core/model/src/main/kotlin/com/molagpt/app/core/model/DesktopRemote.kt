@@ -23,6 +23,7 @@ data class DesktopConversation(
     val pendingApprovals: Int,
     /** Work 主 Agent 正在等待回答的组数（0 或 1）；旧版电脑不下发，缺省 0。 */
     val pendingQuestions: Int = 0,
+    val pendingQuestionId: String? = null,
 )
 
 /** 手机对电脑交互式问答提案的 v1 能力声明字段。 */
