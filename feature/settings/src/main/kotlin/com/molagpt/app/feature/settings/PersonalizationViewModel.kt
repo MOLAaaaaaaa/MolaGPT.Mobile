@@ -5,11 +5,13 @@ import androidx.lifecycle.viewModelScope
 import com.molagpt.app.core.common.DispatcherProvider
 import com.molagpt.app.core.model.AccountStatus
 import com.molagpt.app.core.model.ConversationStyle
+import com.molagpt.app.core.model.DreamRecord
 import com.molagpt.app.core.model.MemoryCandidate
 import com.molagpt.app.core.model.MemoryEntry
 import com.molagpt.app.core.model.MemoryProjection
 import com.molagpt.app.core.model.MemoryRating
 import com.molagpt.app.core.model.MemorySection
+import com.molagpt.app.core.model.MemoryTopic
 import com.molagpt.app.core.model.StylePreferences
 import com.molagpt.app.core.network.ApiResult
 import com.molagpt.app.core.network.UserDataApi
@@ -26,10 +28,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 记忆中心（MolaGPT Tracks）。聚合三类数据：
+ * 记忆中心（MolaGPT Tracks）。聚合以下数据：
  * - **长期记忆条目 (memory_entries)**：分节展示 / 评分 / 修正 / 删除 / 手动添加，对接 [UserDataApi]；
  * - **待确认候选 (candidates)**：夜间管线抽出但证据不足的事实，由用户裁决记住或忽略；
  * - **对话风格偏好 (style_preferences)**：多选风格 + 自定义指令；
+ * - **整理记录 (dreams) 与主题档案 (topics)**：查看每次整理的变化、手动开始整理、删除主题内容；
  * 以及**总开关**：写入收敛在 [TracksToggle]（与账户页共用），进入时按 [accountStatusLoader] 读回服务端值校正。
  *
  * 所有写操作走**乐观更新**：先改本地 state 立即反馈，网络失败再回滚并提示。
@@ -71,6 +74,17 @@ class PersonalizationViewModel(
     private val _projection = MutableStateFlow(MemoryProjection())
     val projection: StateFlow<MemoryProjection> = _projection.asStateFlow()
 
+    /** 整理记录；null 表示还没读到。 */
+    private val _dreams = MutableStateFlow<List<DreamRecord>?>(null)
+    val dreams: StateFlow<List<DreamRecord>?> = _dreams.asStateFlow()
+
+    /** 主题档案；null 表示还没读到。 */
+    private val _topics = MutableStateFlow<List<MemoryTopic>?>(null)
+    val topics: StateFlow<List<MemoryTopic>?> = _topics.asStateFlow()
+
+    private val _organizing = MutableStateFlow(false)
+    val organizing: StateFlow<Boolean> = _organizing.asStateFlow()
+
     private val _loading = MutableStateFlow(true)
     val loading: StateFlow<Boolean> = _loading.asStateFlow()
     private val _refreshing = MutableStateFlow(false)
@@ -95,7 +109,7 @@ class PersonalizationViewModel(
 
     fun clearMessage() { _message.value = null }
 
-    /** 首次/重进加载：并行拉记忆条目 + 候选 + 风格 + 读回开关。 */
+    /** 首次/重进加载：并行拉记忆条目 + 候选 + 整理记录 + 主题 + 风格 + 读回开关。 */
     fun load() {
         val jwt = jwt() ?: run { _loading.value = false; return }
         viewModelScope.launch {
@@ -103,6 +117,8 @@ class PersonalizationViewModel(
             withContext(dispatchers.io) {
                 val entriesJob = async { userDataApi.getMemoryEntries(jwt) }
                 val candidatesJob = async { userDataApi.getCandidates(jwt) }
+                val dreamsJob = async { userDataApi.getDreams(jwt) }
+                val topicsJob = async { userDataApi.getTopics(jwt) }
                 val styleJob = async { userDataApi.getStylePreferences(jwt) }
                 val statusJob = async { runCatching { accountStatusLoader() }.getOrNull() }
 
@@ -111,6 +127,8 @@ class PersonalizationViewModel(
                     _projection.value = it.projection
                 }
                 candidatesJob.await()?.let { _candidates.value = it }
+                dreamsJob.await()?.let { _dreams.value = it }
+                topicsJob.await()?.let { _topics.value = it }
                 styleJob.await()?.let { _style.value = it; _styleDirty.value = false }
                 // 服务端开关为准：与本地不一致则校正本地（多设备一致）。
                 statusJob.await()?.personalizedMemoryEnabled?.let { server ->
@@ -121,24 +139,29 @@ class PersonalizationViewModel(
         }
     }
 
-    /** 手动刷新记忆条目与候选（保留当前风格编辑态）。 */
+    /** 手动刷新记忆条目、候选、整理记录与主题（保留当前风格编辑态）。 */
     fun refresh() {
         val jwt = jwt() ?: return
         if (_refreshing.value) return
         viewModelScope.launch {
             _refreshing.value = true
-            val (fresh, cands) = withContext(dispatchers.io) {
-                val e = async { userDataApi.getMemoryEntries(jwt) }
-                val c = async { userDataApi.getCandidates(jwt) }
-                e.await() to c.await()
+            withContext(dispatchers.io) {
+                val entriesJob = async { userDataApi.getMemoryEntries(jwt) }
+                val candidatesJob = async { userDataApi.getCandidates(jwt) }
+                val dreamsJob = async { userDataApi.getDreams(jwt) }
+                val topicsJob = async { userDataApi.getTopics(jwt) }
+
+                val entries = entriesJob.await()?.also {
+                    _entries.value = it.entries
+                    _projection.value = it.projection
+                }
+                val candidates = candidatesJob.await()?.also { _candidates.value = it }
+                val dreams = dreamsJob.await()?.also { _dreams.value = it }
+                val topics = topicsJob.await()?.also { _topics.value = it }
+                if (entries == null || candidates == null || dreams == null || topics == null) {
+                    _message.value = "刷新失败，请稍后再试"
+                }
             }
-            if (fresh != null) {
-                _entries.value = fresh.entries
-                _projection.value = fresh.projection
-            } else {
-                _message.value = "刷新失败，请稍后再试"
-            }
-            cands?.let { _candidates.value = it }
             _refreshing.value = false
         }
     }
@@ -174,7 +197,6 @@ class PersonalizationViewModel(
         viewModelScope.launch {
             val result = withContext(dispatchers.io) { userDataApi.rateMemoryEntry(jwt, entryId, rating) }
             if (result.succeeded) {
-                withContext(dispatchers.io) { userDataApi.triggerEvolution(jwt) }
                 _message.value = if (rating == null) "已取消评分" else "已记录反馈 · MolaGPT 将据此调整"
             } else {
                 _entries.value = snapshot
@@ -246,12 +268,43 @@ class PersonalizationViewModel(
         viewModelScope.launch {
             val result = withContext(dispatchers.io) { userDataApi.deleteAllMemories(jwt) }
             if (result.succeeded) {
+                _topics.value = emptyList()
                 _message.value = "已清除全部记忆"
             } else {
                 _entries.value = snapshot
                 _projection.value = snapshotProjection
                 _message.value = result.errorOr("清除失败")
             }
+        }
+    }
+
+    // —— 整理记录与主题档案 ——
+
+    /** 立即整理：服务端在后台进行，结果要稍后刷新才能看到。 */
+    fun organizeNow() {
+        val jwt = jwt() ?: run { _message.value = "请先登录"; return }
+        if (_organizing.value) return
+        viewModelScope.launch {
+            _organizing.value = true
+            val result = withContext(dispatchers.io) { userDataApi.triggerEvolution(jwt) }
+            _message.value = if (result.succeeded) "已开始整理，有变化时会出现在这里" else result.errorOr("暂时无法开始整理")
+            _organizing.value = false
+        }
+    }
+
+    /** 删除主题里的一条内容；[text] 为 null 时删除整个主题。乐观移除，失败恢复。 */
+    fun deleteTopic(slug: String, text: String?) {
+        val jwt = jwt() ?: return
+        val snapshot = _topics.value ?: return
+        val removed = snapshot.first { it.slug == slug }.items.map { it.text }.filter { text == null || it == text }.toSet()
+        // 服务端按内容删除，其他主题里的同一条也会一起消失。
+        _topics.value = snapshot.mapNotNull { topic ->
+            topic.copy(items = topic.items.filterNot { it.text in removed }).takeIf { it.items.isNotEmpty() }
+        }
+        viewModelScope.launch {
+            val result = withContext(dispatchers.io) { userDataApi.deleteTopic(jwt, slug, text) }
+            if (result.succeeded) _message.value = "已删除"
+            else { _topics.value = snapshot; _message.value = result.errorOr("删除失败") }
         }
     }
 

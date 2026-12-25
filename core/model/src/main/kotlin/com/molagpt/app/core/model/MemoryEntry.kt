@@ -59,7 +59,48 @@ data class MemorySource(
     val chatId: String,
     /** 观察时间（unix 秒）。 */
     val ts: Long,
+    /** 对话标题；对话已删除时为 null。 */
+    val title: String? = null,
 )
+
+/** 一次整理的记录（`get_dreams`）。 */
+data class DreamRecord(
+    /** yyyy-MM-dd。 */
+    val date: String,
+    val narrative: String,
+    /** 对记忆的改动，如「新增」to 3；没有改动的类别不出现。 */
+    val changes: List<Pair<String, Int>> = emptyList(),
+)
+
+/** 主题档案（`get_topics`）：不常驻注入，聊到相关话题时才会用到的细节。 */
+data class MemoryTopic(
+    val slug: String,
+    val title: String,
+    /** unix 秒。 */
+    val updatedTs: Long,
+    /** 从新到旧。 */
+    val items: List<MemoryTopicItem>,
+) {
+    /** 标题命中时保留整个主题，否则只留命中的条目；都没有命中为 null。 */
+    fun filtered(query: String): MemoryTopic? {
+        if (matchesMemoryQuery(query, title)) return this
+        return items.filter { matchesMemoryQuery(query, title, it.text) }
+            .takeIf { it.isNotEmpty() }
+            ?.let { copy(items = it) }
+    }
+}
+
+data class MemoryTopicItem(
+    /** yyyy-MM-dd。 */
+    val date: String,
+    val text: String,
+)
+
+/** 记忆中心搜索：空格分隔的词要全部出现，忽略大小写。 */
+fun matchesMemoryQuery(query: String, vararg fields: String?): Boolean {
+    val text = fields.filterNotNull().joinToString(" ")
+    return query.trim().split(Regex("\\s+")).all { text.contains(it, ignoreCase = true) }
+}
 
 /**
  * MEMORY.md 投影统计（`get_memory_entries` 的 `projection` 字段）。

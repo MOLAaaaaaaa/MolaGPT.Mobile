@@ -1,12 +1,15 @@
 package com.molagpt.app.core.network
 
 import com.molagpt.app.core.model.InsightCategory
+import com.molagpt.app.core.model.DreamRecord
 import com.molagpt.app.core.model.MemoryCandidate
 import com.molagpt.app.core.model.MemoryEntry
 import com.molagpt.app.core.model.MemoryProjection
 import com.molagpt.app.core.model.MemoryRating
 import com.molagpt.app.core.model.MemorySection
 import com.molagpt.app.core.model.MemorySource
+import com.molagpt.app.core.model.MemoryTopic
+import com.molagpt.app.core.model.MemoryTopicItem
 import com.molagpt.app.core.model.StylePreferences
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -124,9 +127,27 @@ class UserDataApi(private val http: MolaHttp) {
     suspend fun deleteAllMemories(jwt: String): ApiResult<Unit> =
         write(jwt, buildJsonObject { put("action", "delete_all_memories") })
 
-    /** 触发一次后台记忆巩固（稍后刷新可见新结果）。 */
-    suspend fun triggerEvolution(jwt: String): Boolean =
-        write(jwt, buildJsonObject { put("action", "trigger_user_evolution") }).succeeded
+    /** 立即开始一次整理。在服务端后台进行，可能要等上一段时间；正在整理时会带原因失败。 */
+    suspend fun triggerEvolution(jwt: String): ApiResult<Unit> =
+        write(jwt, buildJsonObject { put("action", "trigger_user_evolution") })
+
+    // —— 整理记录与主题档案 ——
+
+    /** 整理记录，从新到旧。失败返回 null。 */
+    suspend fun getDreams(jwt: String): List<DreamRecord>? =
+        post(jwt, buildJsonObject { put("action", "get_dreams") })?.takeIf { it.isSuccess }?.let(::parseDreams)
+
+    /** 主题档案，按更新时间从新到旧。失败返回 null。 */
+    suspend fun getTopics(jwt: String): List<MemoryTopic>? =
+        post(jwt, buildJsonObject { put("action", "get_topics") })?.takeIf { it.isSuccess }?.let(::parseTopics)
+
+    /** 删除主题里的一条内容；[text] 为 null 时删除整个主题。 */
+    suspend fun deleteTopic(jwt: String, slug: String, text: String?): ApiResult<Unit> =
+        write(jwt, buildJsonObject {
+            put("action", "delete_topic")
+            put("slug", slug)
+            text?.let { put("text", it) }
+        })
 
     // —— 待确认候选 ——
 
@@ -181,7 +202,11 @@ class UserDataApi(private val http: MolaHttp) {
             val o = el as? JsonObject ?: return@mapNotNull null
             val chatId = o["chat_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                 ?: return@mapNotNull null
-            MemorySource(chatId = chatId, ts = o["ts"].asLong())
+            MemorySource(
+                chatId = chatId,
+                ts = o["ts"].asLong(),
+                title = o["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+            )
         }.orEmpty()
         return MemoryEntry(
             id = id,
@@ -278,6 +303,47 @@ class UserDataApi(private val http: MolaHttp) {
         http.json.parseToJsonElement(resp.bodyAsText()) as? JsonObject
     }.getOrElse { if (it is kotlinx.coroutines.CancellationException) throw it else null }
 }
+
+private val DREAM_CHANGE_LABELS = listOf(
+    "added" to "新增",
+    "merged" to "强化",
+    "superseded" to "更新",
+    "deprecated" to "失效",
+    "faded" to "淡忘",
+    "cleaned" to "清理",
+)
+
+internal fun parseDreams(resp: JsonObject): List<DreamRecord> =
+    (resp["dreams"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val date = o.string("date") ?: return@mapNotNull null
+        val diff = o["diff"] as? JsonObject
+        DreamRecord(
+            date = date,
+            narrative = o.string("narrative").orEmpty(),
+            changes = DREAM_CHANGE_LABELS.mapNotNull { (key, label) ->
+                diff?.string(key)?.toIntOrNull()?.takeIf { it > 0 }?.let { label to it }
+            },
+        )
+    }
+
+internal fun parseTopics(resp: JsonObject): List<MemoryTopic> =
+    (resp["topics"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val slug = o.string("slug") ?: return@mapNotNull null
+        MemoryTopic(
+            slug = slug,
+            title = o.string("title") ?: slug,
+            updatedTs = o.string("updated_ts")?.toLongOrNull() ?: 0L,
+            items = (o["items"] as? JsonArray).orEmpty().mapNotNull { item ->
+                val i = item as? JsonObject
+                i?.string("text")?.let { MemoryTopicItem(date = i.string("date").orEmpty(), text = it) }
+            },
+        )
+    }
+
+private fun JsonObject.string(key: String): String? =
+    (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
 
 /** [UserDataApi.getMemoryEntries] 的结果：条目列表 + 投影统计 + 服务端开关状态。 */
 data class MemoryEntriesResult(

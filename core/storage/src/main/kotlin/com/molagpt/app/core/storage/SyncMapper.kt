@@ -46,7 +46,11 @@ import java.util.TimeZone
  */
 object SyncMapper {
     const val EPOCH_ISO = "1970-01-01T00:00:00.000Z"
+    private val CODE_FENCE = Regex("""^ {0,3}(?:```|~~~)""", RegexOption.MULTILINE)
+    private const val DS_OPEN = "<DSanalysis"
     private const val DS_CLOSE = "</DSanalysis>"
+    private val DS_TAG = Regex("""<DSanalysis(?:\s[^<>]*)?>""", RegexOption.IGNORE_CASE)
+    private val DS_SERVER_TAG = Regex("""<DSanalysis\s[^<>]*\bdata-""", RegexOption.IGNORE_CASE)
     private const val BLOCKQUOTE_CLOSE = "</blockquote>"
     private const val META_DISPLAY_CONTENT = "displayContent"
     private const val META_SEND_CONTENT = "sendContent"
@@ -472,7 +476,7 @@ object SyncMapper {
         }
 
         fun appendVisible(segment: String) {
-            toolDecoder.feed(segment)
+            toolDecoder.feed(dropStrayDsTags(segment))
             val text = cleanVisibleText(segment)
             if (text.isBlank()) return
             fragments.add(MessageFragment.Text(Ids.newFragmentId(), text))
@@ -482,10 +486,9 @@ object SyncMapper {
 
         val splitter = InlineThinkSplitter()
         for (segment in splitter.feed(content) + splitter.flush()) {
-            val text = segment.text
             if (segment.thinking) {
                 hasThinking = true
-                toolDecoder.feed(text).forEach { artifact ->
+                toolDecoder.feed(dropStrayDsTags(segment.text)).forEach { artifact ->
                     when (artifact) {
                         is WebToolArtifact.Text -> appendThinkingFragment(fragments, artifact.text)
                         is WebToolArtifact.Tool -> appendTool(artifact)
@@ -493,6 +496,7 @@ object SyncMapper {
                 }
                 continue
             }
+            val text = dropStrayDsTags(segment.text, forDisplay = true)
             var pos = 0
             while (pos < text.length) {
                 val next = findNextCloudTimelineMarker(text, pos)
@@ -809,12 +813,47 @@ object SyncMapper {
         return -1
     }
 
-    private fun findNextCloudTimelineMarker(source: String, start: Int): Int =
-        minPositive(
+    private fun findNextCloudTimelineMarker(source: String, start: Int): Int {
+        var ds = indexOfIgnoreCase(source, DS_OPEN, start)
+        while (ds >= 0 && strayDsTagEnd(source, ds) > 0) ds = indexOfIgnoreCase(source, DS_OPEN, ds + 1)
+        return minPositive(
             indexOfIgnoreCase(source, "<steel-step", start),
-            indexOfIgnoreCase(source, "<DSanalysis", start),
+            ds,
             indexOfNextToolStatusBlockquote(source, start),
         )
+    }
+
+    /**
+     * 服务端写出的不带 data- 属性的 `<DSanalysis>` 都会闭合，里面是不展示的工具摘要。没闭合的是正文里
+     * 提到的标签，不能当成工具内容一直读到结尾。是这种标签时返回它的结束位置，否则返回 -1。
+     */
+    private fun strayDsTagEnd(source: String, start: Int): Int {
+        if (DS_SERVER_TAG.matchesAt(source, start) && !isInCode(source, start)) return -1
+        val end = start + (DS_TAG.matchAt(source, start)?.value ?: DS_OPEN).length
+        val close = indexOfIgnoreCase(source, DS_CLOSE, end)
+        val next = indexOfIgnoreCase(source, DS_OPEN, end)
+        return if (close < 0 || next in 0 until close) end else -1
+    }
+
+    /** 去掉正文里提到的标签，保留后面的文字。[forDisplay] 时能照原样显示的留下：代码里的，以及不完整的。 */
+    private fun dropStrayDsTags(source: String, forDisplay: Boolean = false): String {
+        var start = indexOfIgnoreCase(source, DS_OPEN)
+        if (start < 0) return source
+        val out = StringBuilder()
+        var pos = 0
+        while (start >= 0) {
+            val end = strayDsTagEnd(source, start)
+            if (end > 0 && !(forDisplay && (isInCode(source, start) || !DS_TAG.matchesAt(source, start)))) {
+                out.append(source, pos, start)
+                pos = end
+            }
+            start = indexOfIgnoreCase(source, DS_OPEN, start + DS_OPEN.length)
+        }
+        return out.append(source, pos, source.length).toString()
+    }
+
+    private fun isInCode(source: String, index: Int): Boolean =
+        source.getOrNull(index - 1) == '`' || CODE_FENCE.findAll(source.substring(0, index)).count() % 2 == 1
 
     private fun indexOfNextToolStatusBlockquote(source: String, start: Int): Int {
         var pos = indexOfIgnoreCase(source, "<blockquote", start)
@@ -1098,6 +1137,7 @@ object SyncMapper {
                 info.error?.let { append("<div class=\"tool-status-error\">${escapeHtml(it)}</div>") }
                 info.retryTicket?.let { append("<button class=\"tool-download-retry\" data-tool-ticket=\"${escapeHtml(it)}\">重试</button>") }
                 info.fileTicket?.let { append("<button class=\"tool-retry-file\" data-tool-ticket=\"${escapeHtml(it)}\" data-filename=\"${escapeHtml(info.filename.orEmpty())}\">下载文件</button>") }
+                info.undoId?.let { append("<div class=\"tool-status-actions\"><button class=\"memory-undo-btn\" data-undo-id=\"${escapeHtml(it)}\">撤销</button></div>") }
             }
             val body = tool.resultPreview?.takeIf { it.isNotBlank() }?.let {
                 "<DSanalysis data-tool-type=\"${webToolType(tool.name)}\"$attrs data-analysis-phase=\"$phase\">$it</DSanalysis>"

@@ -1,5 +1,6 @@
 package com.molagpt.app.core.model
 
+import java.net.URI
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -164,6 +165,13 @@ enum class ByokPurpose {
 enum class ByokImageFormat {
     OPENAI_IMAGES,
     OPENAI_CHAT_IMAGE,
+}
+
+/** Gemini 图像请求的默认路径；接入地址没带版本号时（多为中转站根地址）补上 v1beta。与桌面端一致。 */
+fun defaultGeminiImagePath(baseUrl: String): String {
+    val path = "models/{model}:generateContent"
+    val basePath = runCatching { URI(baseUrl.trim()).path }.getOrNull().orEmpty()
+    return if (baseUrl.isBlank() || basePath.contains("/v1", ignoreCase = true)) path else "v1beta/$path"
 }
 
 object ByokProviderPresets {

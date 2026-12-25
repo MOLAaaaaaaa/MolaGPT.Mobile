@@ -141,7 +141,7 @@ fun FragmentRenderer(
                 var actionBusy by remember(fragment.id) { mutableStateOf(false) }
                 var actionError by remember(fragment.id) { mutableStateOf<String?>(null) }
                 val tool = actions?.results?.get(fragment.id) ?: fragment
-                val retryTicket = tool.serverTool?.retryTicket
+                val cardAction = tool.cardAction
                 val fileTicket = tool.serverTool?.fileTicket
                 ToolCallView(
                     name = tool.name,
@@ -153,14 +153,16 @@ fun FragmentRenderer(
                     statusLabel = tool.statusLabel,
                     serverTool = tool.serverTool,
                     actionBusy = actionBusy,
+                    actionEnabled = !(streamingTail && tool.serverTool?.undoId != null),
                     actionError = actionError,
-                    onRetry = if (actions != null && retryTicket != null) ({
+                    actionLabel = cardAction ?: "重试",
+                    onRetry = if (actions != null && cardAction != null) ({
                         scope.launch {
                             actionBusy = true
                             actionError = null
-                            try { actions.results[fragment.id] = actions.retry(retryTicket) }
+                            try { actions.results[fragment.id] = actions.run(tool) }
                             catch (cancelled: CancellationException) { throw cancelled }
-                            catch (error: Exception) { actionError = error.message ?: "重试失败" }
+                            catch (error: Exception) { actionError = error.message ?: "${cardAction}失败" }
                             finally { actionBusy = false }
                         }
                     }) else null,

@@ -105,6 +105,7 @@ import com.molagpt.app.core.model.ThinkingConfig
 import com.molagpt.app.core.model.ThinkingDetectSource
 import com.molagpt.app.core.model.ThinkingKinds
 import com.molagpt.app.core.model.ThinkingParamKind
+import com.molagpt.app.core.model.defaultGeminiImagePath
 import com.molagpt.app.core.render.ImeDismissBackHandler
 import com.molagpt.app.core.render.SegmentedControl
 import kotlinx.coroutines.launch
@@ -516,6 +517,8 @@ private fun MolaAccountConfig(
     }
 }
 
+private val KnownGeminiImagePaths = setOf("models/{model}:generateContent", "v1beta/models/{model}:generateContent")
+
 private fun defaultChatPathFor(type: ByokProviderType): String = when (type) {
     ByokProviderType.OPENAI_COMPAT -> "v1/chat/completions"
     ByokProviderType.OPENAI_RESPONSE -> "v1/responses"
@@ -583,7 +586,7 @@ private fun ConfigSection(
         type == com.molagpt.app.core.model.ByokProviderType.GEMINI
     val isOpenRouter = type == ByokProviderType.OPENAI_COMPAT && provider.copy(baseUrl = baseUrl).isOpenRouter
     val defaultImagePath = when {
-        type == ByokProviderType.GEMINI -> "models/{model}:generateContent"
+        type == ByokProviderType.GEMINI -> defaultGeminiImagePath(baseUrl)
         isOpenRouter -> "v1/images"
         else -> "v1/images/generations"
     }
@@ -639,9 +642,9 @@ private fun ConfigSection(
                             else -> "v1/models"
                         }
                     }
-                    if (imagePath.isBlank() || imagePath.trim() in setOf("v1/images/generations", "v1/images", "models/{model}:generateContent")) {
+                    if (imagePath.isBlank() || imagePath.trim() in setOf("v1/images/generations", "v1/images") + KnownGeminiImagePaths) {
                         imagePath = when {
-                            t == ByokProviderType.GEMINI -> "models/{model}:generateContent"
+                            t == ByokProviderType.GEMINI -> defaultGeminiImagePath(baseUrl)
                             openRouter -> "v1/images"
                             else -> "v1/images/generations"
                         }
@@ -720,6 +723,9 @@ private fun ConfigSection(
                     val openRouter = provider.copy(baseUrl = it).isOpenRouter
                     if (openRouter && imagePath.trim() in setOf("", "v1/images/generations")) imagePath = "v1/images"
                     else if (isOpenRouter && !openRouter && imagePath.trim() == "v1/images") imagePath = "v1/images/generations"
+                }
+                if (type == ByokProviderType.GEMINI && (imagePath.isBlank() || imagePath.trim() in KnownGeminiImagePaths)) {
+                    imagePath = defaultGeminiImagePath(it)
                 }
                 baseUrl = it
                 if (it.startsWith("http://", ignoreCase = true)) httpsEnabled = false

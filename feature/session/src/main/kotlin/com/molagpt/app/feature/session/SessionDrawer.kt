@@ -105,6 +105,8 @@ fun SessionDrawer(
     onOpenImageTask: (String) -> Unit,
     /** 删除统一走多选：长按会话行或点标题栏的多选按钮进入。 */
     onDeleteMany: (sessionIds: Set<String>, nextSessionId: String?) -> Unit,
+    /** 删除对话时，服务端会一并删除只由它们产生的记忆。 */
+    deletesMemories: Boolean = false,
     /** 「全选」向数据层取全量可见会话 id（不止 Paging 已加载的那部分）。 */
     onRequestAllIds: suspend () -> List<String>,
     /** 电脑 Work 会话由 [SessionItemsSource.setDesktopSessions] 提供，正文仍由远程对话页加载。 */
@@ -341,11 +343,33 @@ fun SessionDrawer(
 
     if (confirmingBatch && selectedIds.isNotEmpty()) {
         val count = selectedIds.size
+        val loadedById = items.itemSnapshotList.items
+            .filterIsInstance<SessionListItem.Row>()
+            .associateBy { it.conversation.sessionId }
+        val selectedDeletesMemories = deletesMemories &&
+            sessionFilter != ConversationFilter.IMAGE &&
+            sessionFilter != ConversationFilter.DESKTOP_WORK &&
+            selectedIds.any { id ->
+                loadedById[id]?.conversation?.let {
+                    it.providerKind == ProviderKind.MOLAGPT && !it.isImageTask
+                } ?: true
+            }
+        val memoryNote = when {
+            !selectedDeletesMemories -> ""
+            count == 1 -> "仅来源于该对话的自动记忆将一并删除（已确认的记忆除外）。"
+            else -> "仅来源于所选对话的自动记忆将一并删除（已确认的记忆除外）。"
+        }
         AlertDialog(
             onDismissRequest = { confirmingBatch = false },
-            title = { Text("删除已选对话") },
+            title = { Text(if (count == 1) "删除对话" else "删除已选对话") },
             text = {
-                Text("确定删除已选的 $count 个对话？这些对话的消息将一并移除，此操作不可撤销。")
+                Text(
+                    if (count == 1) {
+                        "确定删除该对话？对话消息将一并移除，${memoryNote}此操作不可撤销。"
+                    } else {
+                        "确定删除已选的 $count 个对话？这些对话的消息将一并移除，${memoryNote}此操作不可撤销。"
+                    },
+                )
             },
             confirmButton = {
                 TextButton(

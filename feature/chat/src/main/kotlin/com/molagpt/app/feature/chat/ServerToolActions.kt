@@ -12,7 +12,8 @@ import com.molagpt.app.core.model.ToolStatus
 import com.molagpt.app.core.network.ServerToolApi
 
 internal class ServerToolActions(
-    val retry: suspend (String) -> MessageFragment.ToolCall,
+    /** 执行卡片上的 [cardAction]，返回新的卡片。 */
+    val run: suspend (MessageFragment.ToolCall) -> MessageFragment.ToolCall,
     val download: (ticket: String, filename: String) -> Unit,
     val prepareSlides: () -> Unit = {},
     val openSlides: ((id: String, rowKey: String) -> Unit)? = null,
@@ -25,6 +26,14 @@ internal class ServerToolActions(
     var exportingSlidesId by mutableStateOf<String?>(null)
     var exportProgressLabel by mutableStateOf<String?>(null)
 }
+
+/** 卡片按钮：记忆改动可撤销，失败的下载可重试。 */
+internal val MessageFragment.ToolCall.cardAction: String?
+    get() = when {
+        serverTool?.undoId != null -> "撤销"
+        serverTool?.retryTicket != null -> "重试"
+        else -> null
+    }
 
 internal val LocalServerToolActions = staticCompositionLocalOf<ServerToolActions?> { null }
 

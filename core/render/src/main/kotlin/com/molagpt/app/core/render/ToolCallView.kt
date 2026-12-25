@@ -47,7 +47,9 @@ fun ToolCallView(
     onRetry: (() -> Unit)? = null,
     onDownload: (() -> Unit)? = null,
     actionBusy: Boolean = false,
+    actionEnabled: Boolean = true,
     actionError: String? = null,
+    actionLabel: String = "重试",
     modifier: Modifier = Modifier,
 ) {
     val title = label ?: readableToolName(name)
@@ -110,8 +112,8 @@ fun ToolCallView(
         (actionError ?: serverTool?.error)?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 6.dp))
         }
-        if (onRetry != null) androidx.compose.material3.TextButton(onClick = onRetry, enabled = !actionBusy) {
-            Text(if (actionBusy) "正在重试" else "重试")
+        if (onRetry != null) androidx.compose.material3.TextButton(onClick = onRetry, enabled = actionEnabled && !actionBusy) {
+            Text(if (actionBusy) "正在$actionLabel" else actionLabel)
         }
         if (onDownload != null) androidx.compose.material3.TextButton(onClick = onDownload, enabled = !actionBusy) { Text("下载文件") }
 
@@ -184,6 +186,7 @@ fun readableToolName(name: String): String = when (name) {
     "search_document" -> "检索文档"
     "molagpt_fast_codebase_search", "code-search" -> "项目代码检索"
     "activate_skill" -> "加载技能"
+    "memory" -> "记忆"
     "recall_memory" -> "查找记忆"
     "forget_memories_by_description" -> "删除记忆"
     "molagpt_import_sandbox_to_project" -> "导入项目文件"

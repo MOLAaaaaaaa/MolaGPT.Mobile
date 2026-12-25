@@ -111,6 +111,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.map
 
 private object Routes {
     const val LOGIN = "login"
@@ -1713,7 +1714,11 @@ private fun ChatHost(
         ) {
             val personaLabels by sessionVm.personaLabels.collectAsStateWithLifecycle()
             val awaitingSessions by container.awaitingSessions.collectAsStateWithLifecycle(emptySet())
+            val memorySyncEnabled by remember {
+                container.settingsStore.settings.map { it.tracksEnabled && it.cloudSyncEnabled }
+            }.collectAsStateWithLifecycle(false)
             SessionDrawer(
+                deletesMemories = account.loggedIn && memorySyncEnabled,
                 sessions = sessionVm.sessionItems,
                 personaLabels = personaLabels,
                 awaitingSessionIds = awaitingSessions,

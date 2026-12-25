@@ -315,7 +315,7 @@ class ByokModelApi(private val http: MolaHttp, private val modelsDevCatalog: Mod
                 ?.mapNotNull { it.jsonPrimitive.contentOrNull }
                 .orEmpty()
             val declaredImagesApi = "image-generation" in endpointTypes
-            if (id.isBlank() || !(catalogFormat != null || declaredImagesApi || looksLikeByokImageModel(id))) return@mapNotNull null
+            if (id.isBlank() || !(catalogFormat != null || declaredImagesApi || ImageModelNames.isImageModel(id))) return@mapNotNull null
             val imageFormat = catalogFormat ?: inferByokImageFormat(provider, id, declaredImagesApi)
             val apiUrl = when {
                 provider.type == ByokProviderType.GEMINI -> provider.imagePath
@@ -325,7 +325,7 @@ class ByokModelApi(private val http: MolaHttp, private val modelsDevCatalog: Mod
             }
             val supportsEdit = when {
                 catalogFormat == ByokImageFormat.OPENAI_IMAGES -> "input_references" in parseSupportedParameters(obj).orEmpty()
-                else -> looksLikeByokImageEditModel(id)
+                else -> ImageModelNames.supportsEdit(id)
             }
             ProviderModel(
                 id = id,
@@ -381,12 +381,12 @@ internal fun looksLikeByokChatModel(id: String): Boolean {
     // deep-research/live/veo/lyria，以及所有图像模型。
     if (listOf(
             "embedding", "moderation", "tts", "transcribe", "whisper", "audio", "realtime",
-            "computer-use", "deep-research", "live", "veo", "lyria", "imagen",
+            "computer-use", "deep-research", "live", "veo", "lyria", "imagen", "imagine",
         ).any { lower.contains(it) }
     ) {
         return false
     }
-    if (looksLikeByokImageModel(id)) return false
+    if (ImageModelNames.isImageModel(id)) return false
     val leaf = lower.substringAfterLast('/')
     val chatPrefixes = listOf(
         "gpt-", "gpt5", "o1", "o3", "o4", "deepseek", "moonshot", "kimi", "qwen", "qwq",
@@ -401,69 +401,6 @@ internal fun looksLikeByokChatModel(id: String): Boolean {
 }
 
 /**
- * 图像生成模型启发式判定（覆盖 OpenRouter 全量图像输出清单 + 常见原生图像模型）。
- * 按家族列匹配，ID 含任一即判为图像模型：
- *  - OpenAI: gpt-image-*, gpt-5-image / gpt-5.4-image / gpt-5.1-image 等 gpt-N.N-image-*, dall-e-*
- *  - Google: imagen-*, gemini-*-flash-image, gemini-*-pro-image, gemini-3.1-*-image
- *  - Black Forest Labs: flux / flux.2-*（含 klein/max/pro/flex）
- *  - ByteDance: seedream-*
- *  - Microsoft: mai-image-*
- *  - Recraft: recraft-*
- *  - Stability: sdxl, stable-diffusion
- *  - Sourceful (OpenRouter): riverflow-*
- *  - Midjourney: midjourney-*
- *  - xAI: grok-imagine-* (Grok Imagine)
- *  - 通用兜底: *-image-generation, image generation 短语
- * 不用裸 `image` 子串——避免误伤视觉理解模型 / 带 image 的对话模型。
- */
-internal fun looksLikeByokImageModel(id: String): Boolean {
-    val lower = id.lowercase()
-    val leaf = lower.substringAfterLast('/')
-    // 中转站常把同家族的视频模型（grok-imagine-video 等）一起列出。
-    if (lower.contains("video")) return false
-    // OpenAI 图像：gpt-image-1 / gpt-5-image / gpt-5.4-image-2 / gpt-5.1-image-mini ...
-    if (Regex("gpt-image").containsMatchIn(lower)) return true
-    if (Regex("gpt-\\d+(?:\\.\\d+)?-image").containsMatchIn(lower)) return true
-    if (lower.contains("dall-e") || lower.contains("dall·e")) return true
-    // Google
-    if (lower.contains("imagen")) return true
-    if (Regex("gemini-.*-image").containsMatchIn(lower)) return true
-    // Black Forest Labs flux（flux / flux.2-flex / flux.2-pro / flux-klein ...）
-    if (Regex("flux[.0-9-]*").matches(leaf) || lower.contains("flux")) return true
-    // ByteDance
-    if (lower.contains("seedream")) return true
-    // Microsoft
-    if (Regex("mai-image").containsMatchIn(lower)) return true
-    // Recraft / Stability / Sourceful / Midjourney / xAI Grok Imagine
-    if (lower.contains("recraft") || lower.contains("sdxl") ||
-        lower.contains("stable-diffusion") || lower.contains("riverflow") ||
-        lower.contains("midjourney") || lower.contains("grok-imagine")) return true
-    // Nano Banana、SeedEdit、千问图像、万相、智谱、可图、混元、Z-Image、Ideogram、即梦、HiDream
-    if (lower.contains("nano-banana") || lower.contains("seededit") || lower.contains("qwen-image") ||
-        Regex("^wanx?\\d.*(?:t2i|image)").containsMatchIn(leaf) ||
-        lower.contains("cogview") || leaf.startsWith("glm-image") || lower.contains("kolors") ||
-        lower.contains("hunyuan-image") || leaf.startsWith("z-image") || lower.contains("ideogram") ||
-        lower.contains("jimeng") || lower.contains("hidream")) return true
-    // 中转站的对话式出图模型：sora_image、grok-4-image、gpt-4o-image
-    if (CHAT_ONLY_IMAGE_RE.containsMatchIn(leaf)) return true
-    // 通用兜底：image generation / image-generation 短语
-    if (lower.contains("image-generation") || lower.contains("image generation")) return true
-    return false
-}
-
-private val CHAT_ONLY_IMAGE_RE = Regex("^(?:sora[-_]image|grok-\\d+(?:\\.\\d+)?-image|gpt-4o-image)")
-
-/**
- * 只能从对话接口出图的模型：Gemini 图像（Nano Banana）、OpenAI 的 gpt-N-image 多模态模型，
- * 以及中转站的对话式出图模型。中转站转给 Gemini 原生渠道时，/images/generations 只接受 imagen。
- */
-internal fun looksLikeChatImageModel(id: String): Boolean {
-    val leaf = id.lowercase().substringAfterLast('/')
-    return Regex("gemini-.*image").containsMatchIn(leaf) || leaf.contains("nano-banana") ||
-        Regex("^gpt-\\d+(?:\\.\\d+)?-image").containsMatchIn(leaf) || CHAT_ONLY_IMAGE_RE.containsMatchIn(leaf)
-}
-
-/**
  * 按模型推断图像接口；与服务默认一致时返回 null，跟随服务。
  * OpenRouter 模型目录的接口来源由拉取过程明确指定。
  */
@@ -471,7 +408,7 @@ fun inferByokImageFormat(provider: ByokProvider, modelId: String, declaredImages
     val inferred = when {
         provider.type == ByokProviderType.GEMINI -> ByokImageFormat.OPENAI_CHAT_IMAGE
         declaredImagesApi -> ByokImageFormat.OPENAI_IMAGES
-        looksLikeChatImageModel(modelId) -> ByokImageFormat.OPENAI_CHAT_IMAGE
+        ImageModelNames.usesChatApi(modelId) -> ByokImageFormat.OPENAI_CHAT_IMAGE
         else -> return null
     }
     return inferred.takeIf { it != provider.imageFormat }
@@ -497,32 +434,6 @@ internal fun looksLikeByokVisionModel(id: String): Boolean {
         lower.contains("gpt-5") || lower.contains("gemini") ||
         lower.contains("claude-3") || lower.contains("sonnet-4") || lower.contains("opus-4") ||
         lower.contains("haiku-4") || lower.contains("deepseek-chat") || lower.contains("qwen-vl")
-}
-
-/**
- * 图像「编辑」能力启发式：仅判定 OpenRouter 已知支持编辑/重绘的图像模型家族。
- * 避免裸 `edit` 子串误伤带 edited/editable 后缀的对话模型。
- *  - gpt-image-1 / gpt-5-image 系列（OpenAI 原生多模态编辑）
- *  - imagen-4（Imagen edit）
- *  - gemini flash-image / pro-image（Nano Banana 系列支持原生编辑）
- *  - recraft-v3 / v4 及以上（Recraft 支持 inpaint/edit）
- *  - grok-imagine（Grok Imagine 编辑）
- *  - 明确 -edit / -inpaint / -outpaint 后缀
- */
-internal fun looksLikeByokImageEditModel(id: String): Boolean {
-    val lower = id.lowercase()
-    if (lower.contains("gpt-image") || Regex("gpt-\\d+(?:\\.\\d+)?-image").containsMatchIn(lower)) return true
-    if (lower.contains("imagen")) return true
-    if (Regex("gemini-.*-(flash|pro)-image").containsMatchIn(lower)) return true
-    if (Regex("recraft-v[3-9]").containsMatchIn(lower)) return true
-    if (lower.contains("grok-imagine")) return true
-    if (Regex("-(edit|inpaint|outpaint)\\b").containsMatchIn(lower)) return true
-    // Seedream 4 起支持参考图（3.0 只有文生图）；SeedEdit、千问图像 2/3 代、Nano Banana、Kontext、sora_image
-    if (lower.contains("seedream") && !lower.contains("t2i")) return true
-    if (lower.contains("seededit") || lower.contains("nano-banana") || lower.contains("kontext")) return true
-    if (Regex("qwen-image-(?:edit|[23])").containsMatchIn(lower)) return true
-    if (Regex("sora[-_]image").containsMatchIn(lower)) return true
-    return false
 }
 
 /**

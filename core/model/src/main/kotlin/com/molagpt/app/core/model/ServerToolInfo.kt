@@ -12,6 +12,8 @@ data class ServerToolInfo(
     val retryTicket: String? = null,
     val fileTicket: String? = null,
     val filename: String? = null,
+    /** 对话里记住或忘记一条记忆后，可用它撤销。 */
+    val undoId: String? = null,
     val slidesId: String? = null,
     val slidesRevision: Int? = null,
 )

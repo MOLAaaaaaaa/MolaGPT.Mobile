@@ -81,7 +81,11 @@ import com.molagpt.app.core.model.MemoryCandidate
 import com.molagpt.app.core.model.MemoryEntry
 import com.molagpt.app.core.model.MemoryRating
 import com.molagpt.app.core.model.MemorySection
+import com.molagpt.app.core.model.MemoryTopic
+import com.molagpt.app.core.model.matchesMemoryQuery
 import com.molagpt.app.core.render.ImeDismissBackHandler
+import com.molagpt.app.core.render.MolaSearchField
+import com.molagpt.app.core.render.SegmentedTabs
 
 // 语义色、分节小标题、TagChip、预算行等共享零件见 MemoryComponents.kt（与本地记忆页共用）。
 
@@ -97,8 +101,10 @@ private fun ratingColor(r: MemoryRating): Color = when (r) {
 /**
  * 记忆中心。从「设置 → MolaGPT 账户 → 管理个性化回答」进入。
  *
- * 展示服务端夜间「做梦管线」维护的长期记忆：待确认候选（用户裁决）→ 记忆条目（按分节分组）
- * → 对话风格 → 数据清除。条目最终投影成 MEMORY.md 注入 system prompt，故顶部给出 token 预算占用。
+ * 分三栏展示服务端夜间「做梦管线」维护的内容，顶部搜索对三栏都生效：
+ * - 记忆：待确认候选（用户裁决）→ 记忆条目（按分节分组）→ 对话风格 → 数据清除。
+ *   条目最终投影成 MEMORY.md 注入 system prompt，故顶部给出 token 预算占用；
+ * - 整理记录、主题档案：见 MemoryRecordViews.kt。
  *
  * 本页不单独注册返回拦截，返回行为交给 NavHost 统一处理；顶栏返回箭头仅调 [onBack]。
  */
@@ -114,6 +120,9 @@ fun PersonalizationScreen(
     val entries by viewModel.entries.collectAsStateWithLifecycle()
     val candidates by viewModel.candidates.collectAsStateWithLifecycle()
     val projection by viewModel.projection.collectAsStateWithLifecycle()
+    val dreams by viewModel.dreams.collectAsStateWithLifecycle()
+    val topics by viewModel.topics.collectAsStateWithLifecycle()
+    val organizing by viewModel.organizing.collectAsStateWithLifecycle()
     val loading by viewModel.loading.collectAsStateWithLifecycle()
     val refreshing by viewModel.refreshing.collectAsStateWithLifecycle()
     val togglingMaster by viewModel.togglingMaster.collectAsStateWithLifecycle()
@@ -135,6 +144,8 @@ fun PersonalizationScreen(
     var adding by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf<ConfirmAction?>(null) }
     var entriesExpanded by rememberSaveable { mutableStateOf(false) }
+    var tab by rememberSaveable { mutableStateOf(MemoryTab.ENTRIES) }
+    var query by rememberSaveable { mutableStateOf("") }
 
     // 键盘弹着时返回先收键盘，不退页面（三星等未启用预测式返回的机型会穿透到 NavHost）。
     ImeDismissBackHandler()
@@ -168,96 +179,145 @@ fun PersonalizationScreen(
         ) {
             MasterToggleCard(enabled, togglingMaster, viewModel::setEnabled)
 
-            // —— 待确认候选：夜间管线抽出但证据不足，交给用户裁决 ——
-            if (candidates.isNotEmpty()) {
-                SectionHeader(title = "待确认 · ${candidates.size}")
-                candidates.forEach { c ->
-                    CandidateCard(
-                        candidate = c,
-                        now = now,
-                        onAccept = { viewModel.acceptCandidate(c) },
-                        onDismiss = { viewModel.dismissCandidate(c.id) },
-                    )
-                }
-            }
-
-            // —— 记忆条目 ——
-            SectionHeader(
-                title = "记忆条目",
-                trailing = { RefreshButton(spinning = refreshing, onClick = viewModel::refresh) },
+            MolaSearchField(
+                query = query,
+                onQueryChange = { query = it },
+                placeholder = "搜索记忆、整理记录和主题",
+                modifier = Modifier.padding(top = 6.dp),
             )
-            when {
-                loading -> LoadingEntries()
-                entries.isEmpty() -> EmptyEntries()
-                else -> {
-                    MemoryProjectionRow(
-                        injected = projection.entries,
-                        skipped = projection.skipped,
-                        tokens = projection.tokens,
-                        budget = projection.budget,
-                        overflowHint = "${projection.skipped} 条因超出预算未注入 · 删除或降低低价值记忆可让其生效",
-                    )
-                    // 折叠时按分节顺序取前 N 条，展开后全量分组展示。
-                    val visibleSections = if (entriesExpanded) {
-                        sections
-                    } else {
-                        var budget = COLLAPSED_MEMORY_ENTRY_COUNT
-                        sections.mapNotNull { (section, list) ->
-                            if (budget <= 0) return@mapNotNull null
-                            val take = list.take(budget)
-                            budget -= take.size
-                            section to take
-                        }
+            SegmentedTabs(
+                labels = remember { MemoryTab.entries.map { it.label } },
+                selectedIndex = tab.ordinal,
+                onSelect = { tab = MemoryTab.entries[it] },
+                modifier = Modifier.padding(top = 4.dp),
+            )
+
+            val searching = query.isNotBlank()
+            when (tab) {
+                MemoryTab.ENTRIES -> {
+                    val shownCandidates = candidates.filter { matchesMemoryQuery(query, it.text, it.quote) }
+                    val shownSections = sections.mapNotNull { (section, list) ->
+                        list.filter { e -> matchesMemoryQuery(query, e.text, *e.sources.map { it.title }.toTypedArray()) }
+                            .takeIf { it.isNotEmpty() }
+                            ?.let { section to it }
                     }
-                    visibleSections.forEach { (section, list) ->
-                        SectionDivider(section.label, list.size)
-                        list.forEach { entry ->
-                            MemoryEntryCard(
-                                entry = entry,
+                    // —— 待确认候选：夜间管线抽出但证据不足，交给用户裁决 ——
+                    if (shownCandidates.isNotEmpty()) {
+                        SectionHeader(title = "待确认 · ${shownCandidates.size}")
+                        shownCandidates.forEach { c ->
+                            CandidateCard(
+                                candidate = c,
                                 now = now,
-                                onRate = { r ->
-                                    // 再次点击已选中项 = 撤销评分。
-                                    viewModel.rateEntry(entry.id, if (entry.userRating == r) null else r)
-                                },
-                                onEdit = { editing = entry },
-                                onDelete = { confirm = ConfirmAction.DeleteEntry(entry.id) },
+                                onAccept = { viewModel.acceptCandidate(c) },
+                                onDismiss = { viewModel.dismissCandidate(c.id) },
                             )
                         }
                     }
-                    if (entries.size > COLLAPSED_MEMORY_ENTRY_COUNT) {
-                        TextButton(
-                            onClick = { entriesExpanded = !entriesExpanded },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                if (entriesExpanded) "收起记忆条目" else "查看全部 ${entries.size} 条记忆",
-                            )
+
+                    // —— 记忆条目 ——
+                    SectionHeader(
+                        title = "记忆条目",
+                        trailing = { RefreshButton(spinning = refreshing, onClick = viewModel::refresh) },
+                    )
+                    when {
+                        loading -> LoadingEntries()
+                        entries.isEmpty() -> EmptyEntries()
+                        searching && shownSections.isEmpty() -> NoSearchResult()
+                        else -> {
+                            if (!searching) {
+                                MemoryProjectionRow(
+                                    injected = projection.entries,
+                                    skipped = projection.skipped,
+                                    tokens = projection.tokens,
+                                    budget = projection.budget,
+                                    overflowHint = "${projection.skipped} 条因超出预算未注入 · 删除或降低低价值记忆可让其生效",
+                                )
+                            }
+                            // 折叠时按分节顺序取前 N 条，展开后全量分组展示；搜索时列出全部命中。
+                            val visibleSections = if (searching) {
+                                shownSections
+                            } else if (entriesExpanded) {
+                                sections
+                            } else {
+                                var budget = COLLAPSED_MEMORY_ENTRY_COUNT
+                                sections.mapNotNull { (section, list) ->
+                                    if (budget <= 0) return@mapNotNull null
+                                    val take = list.take(budget)
+                                    budget -= take.size
+                                    section to take
+                                }
+                            }
+                            visibleSections.forEach { (section, list) ->
+                                SectionDivider(section.label, list.size)
+                                list.forEach { entry ->
+                                    MemoryEntryCard(
+                                        entry = entry,
+                                        now = now,
+                                        onRate = { r ->
+                                            // 再次点击已选中项 = 撤销评分。
+                                            viewModel.rateEntry(entry.id, if (entry.userRating == r) null else r)
+                                        },
+                                        onEdit = { editing = entry },
+                                        onDelete = { confirm = ConfirmAction.DeleteEntry(entry.id) },
+                                    )
+                                }
+                            }
+                            if (!searching && entries.size > COLLAPSED_MEMORY_ENTRY_COUNT) {
+                                TextButton(
+                                    onClick = { entriesExpanded = !entriesExpanded },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        if (entriesExpanded) "收起记忆条目" else "查看全部 ${entries.size} 条记忆",
+                                    )
+                                }
+                            }
                         }
+                    }
+                    if (!searching) {
+                        AddMemoryButton(enabled = !loading && !addingEntry, onClick = { adding = true })
+
+                        // —— 对话风格 ——
+                        SectionHeader(title = "对话风格")
+                        StyleSection(
+                            style = style,
+                            dirty = styleDirty,
+                            saving = savingStyle,
+                            onToggle = viewModel::toggleStyle,
+                            onCustom = viewModel::setCustomInstruction,
+                            onSave = viewModel::saveStyle,
+                        )
+
+                        // —— 数据清除 ——
+                        DangerZone(onClearAll = { confirm = ConfirmAction.ClearAll })
+
+                        Text(
+                            "记忆由 MolaGPT 在夜间自动整理生成，可能不完全准确；你可随时评分、修正、删除或自行添加，帮助它更懂你。",
+                            style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
+                        )
                     }
                 }
+
+                MemoryTab.DREAMS -> DreamsPanel(
+                    dreams = dreams?.filter { matchesMemoryQuery(query, it.date, it.narrative) },
+                    loading = loading,
+                    searching = searching,
+                    canOrganize = enabled && !organizing,
+                    onOrganize = viewModel::organizeNow,
+                    refreshButton = { RefreshButton(spinning = refreshing, onClick = viewModel::refresh) },
+                )
+
+                MemoryTab.TOPICS -> TopicsPanel(
+                    topics = topics,
+                    loading = loading,
+                    query = query,
+                    now = now,
+                    onDelete = { topic, text -> confirm = ConfirmAction.DeleteTopic(topic, text) },
+                    refreshButton = { RefreshButton(spinning = refreshing, onClick = viewModel::refresh) },
+                )
             }
-            AddMemoryButton(enabled = !loading && !addingEntry, onClick = { adding = true })
-
-            // —— 对话风格 ——
-            SectionHeader(title = "对话风格")
-            StyleSection(
-                style = style,
-                dirty = styleDirty,
-                saving = savingStyle,
-                onToggle = viewModel::toggleStyle,
-                onCustom = viewModel::setCustomInstruction,
-                onSave = viewModel::saveStyle,
-            )
-
-            // —— 数据清除 ——
-            DangerZone(onClearAll = { confirm = ConfirmAction.ClearAll })
-
-            Text(
-                "记忆由 MolaGPT 在夜间自动整理生成，可能不完全准确；你可随时评分、修正、删除或自行添加，帮助它更懂你。",
-                style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
-                color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                modifier = Modifier.fillMaxWidth().padding(vertical = 14.dp),
-            )
         }
     }
 
@@ -285,6 +345,7 @@ fun PersonalizationScreen(
             onConfirm = {
                 when (action) {
                     is ConfirmAction.DeleteEntry -> viewModel.deleteEntry(action.id)
+                    is ConfirmAction.DeleteTopic -> viewModel.deleteTopic(action.topic.slug, action.text)
                     ConfirmAction.ClearAll -> viewModel.clearAllMemories()
                 }
                 confirm = null
@@ -293,8 +354,17 @@ fun PersonalizationScreen(
     }
 }
 
+private enum class MemoryTab(val label: String) {
+    ENTRIES("记忆"),
+    DREAMS("整理记录"),
+    TOPICS("主题档案"),
+}
+
 private sealed interface ConfirmAction {
     data class DeleteEntry(val id: String) : ConfirmAction
+
+    /** [text] 为 null 表示删除整个主题。 */
+    data class DeleteTopic(val topic: MemoryTopic, val text: String?) : ConfirmAction
     data object ClearAll : ConfirmAction
 }
 
@@ -454,7 +524,17 @@ private fun SourceRow(entry: MemoryEntry, now: Long, modifier: Modifier = Modifi
     val style = androidx.compose.material3.MaterialTheme.typography.labelSmall
     FlowRow(modifier = modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
         if (entry.sources.isNotEmpty()) {
-            Text("来自 ${entry.sources.size} 次对话", style = style, color = cs.onSurfaceVariant)
+            val title = entry.sources.firstNotNullOfOrNull { it.title }
+            val count = entry.sources.size
+            Text(
+                when {
+                    title == null -> "来自 $count 次对话"
+                    count == 1 -> "来自「$title」"
+                    else -> "来自「$title」等 $count 次对话"
+                },
+                style = style,
+                color = cs.onSurfaceVariant,
+            )
         }
         if (entry.recurrence > 1) {
             Text("提及 ${entry.recurrence} 次", style = style, color = cs.onSurfaceVariant)
@@ -574,19 +654,20 @@ private fun PrivacySheet(onDismiss: () -> Unit) {
             PrivacyBlock(
                 "学习机制",
                 "每晚分三步：先从你的消息中抽取候选事实，再聚类反思、与既有记忆比对后写入长期记忆，每周还会做一次全库整理（合并近义、清理过期）。" +
-                    "只从你说的话里学习，不会把 AI 的回复当成事实。",
+                    "只从你说的话里学习，不会把 AI 的回复当成事实；计划到期后会改写成过去的事。",
             )
             PrivacyBlock(
                 "记忆如何生效",
-                "记忆按分节整理成一份档案，随每次提问一并提供给模型；受 token 预算限制，超出部分不会注入。" +
-                    "长尾细节则由模型按需检索。",
+                "长期记忆，以及近 30 天内最多 20 个对话的日期、标题和部分原话，会随提问一并发送给你所选模型的提供商，" +
+                    "角色扮演和含敏感信息的内容除外。需要当时的细节时，MolaGPT 会查找你的历史对话。",
             )
-            PrivacyBlock("你的控制权", "随时启停总开关；证据不足的事实会先问过你再记；每条记忆可评分、修正或单独删除；也可一键清空服务器上的全部记忆。")
+            PrivacyBlock("你的控制权", "随时启停总开关；证据不足的事实会先问过你再记；每条记忆可评分、修正或单独删除；也可一键清空服务器上的全部记忆。" +
+                "在对话里可以直接让 MolaGPT 记住或忘记某件事，7 天内可以撤销；删除对话时，只由它产生的记忆会一并删除。")
             Box(
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(13.dp)).background(cs.primary.copy(alpha = 0.1f)).padding(13.dp),
             ) {
                 Text(
-                    "隐私承诺：严格遵循「数据最小化」与「用户可控」原则，健康、信仰等敏感信息不会进入长期记忆。",
+                    "隐私承诺：严格遵循「数据最小化」与「用户可控」原则，健康、信仰、证件和联系方式等敏感信息不会进入长期记忆。",
                     style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
                     color = cs.onSurface,
                 )
@@ -704,6 +785,9 @@ private fun AddMemorySheet(onDismiss: () -> Unit, onSave: (String, MemorySection
 private fun ConfirmDialog(action: ConfirmAction, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     val (title, msg) = when (action) {
         is ConfirmAction.DeleteEntry -> "删除此记忆" to "确定删除这条记忆吗？删除后 MolaGPT 将不再基于它回答，且不会再次学习到相同内容。"
+        is ConfirmAction.DeleteTopic ->
+            if (action.text != null) "删除这条内容" to "确定删除吗？删除后 MolaGPT 不会再从旧对话中学到同一内容。"
+            else "删除主题「${action.topic.title}」" to "其中 ${action.topic.items.size} 条内容会一并删除，也不会再从旧对话中学回。"
         ConfirmAction.ClearAll -> "清除全部记忆" to "将永久删除服务器上的全部长期记忆与主题档案，此操作不可撤销。"
     }
     AlertDialog(

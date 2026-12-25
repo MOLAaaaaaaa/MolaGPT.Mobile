@@ -81,7 +81,7 @@ import androidx.compose.ui.window.PopupProperties
 import com.molagpt.app.core.model.ByokImageFormat
 import com.molagpt.app.core.model.ByokProvider
 import com.molagpt.app.core.model.ProviderModel
-import com.molagpt.app.core.network.isGptImageModel
+import com.molagpt.app.core.network.ImageModelNames
 import com.molagpt.app.core.network.looksLikeByokImageReasoningModel
 import com.molagpt.app.core.render.ImeDismissBackHandler
 import com.molagpt.app.core.render.InlineBadge
@@ -173,7 +173,7 @@ internal fun ParamsSheet(
     onDismiss: () -> Unit,
 ) {
     val format = if (provider != null && model != null) provider.imageFormatFor(model.id) else null
-    val imagesApi = model != null && isGptImageModel(model.id) && format == ByokImageFormat.OPENAI_IMAGES &&
+    val imagesApi = model != null && ImageModelNames.isGptImage(model.id) && format == ByokImageFormat.OPENAI_IMAGES &&
         provider?.type != com.molagpt.app.core.model.ByokProviderType.GEMINI
     val canReason = model != null && looksLikeByokImageReasoningModel(model.id) &&
         provider?.isOpenRouter == true && format == ByokImageFormat.OPENAI_CHAT_IMAGE

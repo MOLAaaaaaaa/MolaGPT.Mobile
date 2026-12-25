@@ -282,14 +282,15 @@ class WebToolArtifactSplitter {
             .find(raw)?.groupValues?.get(1)?.let(::stripHtml).orEmpty()
         fun field(css: String) = Regex("""<(?:div|span)\b[^>]*class=["'][^"']*\b$css\b[^"']*["'][^>]*>(.*?)</(?:div|span)>""", RegexOption.DOT_MATCHES_ALL)
             .find(raw)?.groupValues?.get(1)?.let(::stripHtml)
-        fun ticket(css: String) = Regex("""<button\b[^>]*class=["'][^"']*\b$css\b[^"']*["'][^>]*>""")
-            .find(raw)?.value?.let { attr(it, "data-tool-ticket") }
+        fun ticket(css: String, attribute: String = "data-tool-ticket") = Regex("""<button\b[^>]*class=["'][^"']*\b$css\b[^"']*["'][^>]*>""")
+            .find(raw)?.value?.let { attr(it, attribute) }
         val info = ServerToolInfo(
             callId = id, icon = attr(raw, "data-tool-icon") ?: previous?.serverTool?.icon,
             runningLabel = previous?.serverTool?.runningLabel ?: label.takeIf { status == ToolStatus.RUNNING },
             metadata = field("tool-status-meta") ?: field("tool-steel-meta-item") ?: previous?.serverTool?.metadata,
             error = field("tool-status-error"), retryTicket = ticket("tool-download-retry"),
             fileTicket = ticket("tool-retry-file"), filename = attr(raw, "data-filename"),
+            undoId = ticket("memory-undo-btn", "data-undo-id"),
             slidesId = attr(raw, "data-slides-id") ?: previous?.serverTool?.slidesId,
             slidesRevision = attr(raw, "data-slides-revision")?.toIntOrNull() ?: previous?.serverTool?.slidesRevision,
         )
@@ -382,7 +383,7 @@ class WebToolArtifactSplitter {
         "read_document", "search_document" -> "会话文档"
         "molagpt_fast_codebase_search", "code-search" -> "项目代码"
         "activate_skill" -> "技能"
-        "recall_memory", "forget_memories_by_description" -> "记忆"
+        "memory", "recall_memory", "forget_memories_by_description" -> "记忆"
         "molagpt_import_sandbox_to_project" -> "项目文件"
         "analyze_image", "visual_search" -> "图片查看"
         "image_file_process" -> "图片处理"

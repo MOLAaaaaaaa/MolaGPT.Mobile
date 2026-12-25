@@ -72,6 +72,7 @@ import com.molagpt.app.feature.file.AttachmentStore
 import com.molagpt.app.feature.file.DocumentTextExtractor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -152,7 +153,41 @@ class ChatViewModel(
     private val savedState: SavedStateHandle = SavedStateHandle(),
     private val onReconcileSession: (suspend (String) -> Unit)? = null,
 ) : ViewModel() {
-    suspend fun retryServerTool(ticket: String) = serverToolApi.retry(ticket)
+    suspend fun runToolCardAction(tool: MessageFragment.ToolCall): MessageFragment.ToolCall {
+        val info = requireNotNull(tool.serverTool)
+        val undoId = info.undoId ?: return serverToolApi.retry(requireNotNull(info.retryTicket))
+        check(!backgroundStreams.isStreaming(sessionId)) { "生成完成后可撤销" }
+        // 离开页面也要把撤销结果写回消息，否则重新打开时卡片仍显示已保存状态。
+        return viewModelScope.async {
+            val undone = serverToolApi.undoMemory(tool, undoId)
+            uiState.value.messages.firstOrNull { message -> message.fragments.any { it.id == tool.id } }?.let { message ->
+                val newFragments = message.fragments.map { if (it.id == tool.id) undone else it }
+                val updated = message.copy(
+                    fragments = newFragments,
+                    metadata = updateCurrentRetryAttemptFragments(message.metadata, newFragments),
+                    updatedAt = System.currentTimeMillis(),
+                )
+                if (chatRepository.updateMessage(updated, openingIdentity, conversationFlow.value?.bodyVersion)) {
+                    backgroundStreams.updateInFlight(sessionId, updated)
+                    syncEngine.schedulePush(sessionId)
+                }
+            }
+            undone
+        }.await()
+    }
+
+    private fun updateCurrentRetryAttemptFragments(
+        metadata: Map<String, String>,
+        fragments: List<MessageFragment>,
+    ): Map<String, String> {
+        val attempts = RetryAttempts.decode(metadata[RetryAttempts.KEY_ATTEMPTS])
+        if (attempts.isEmpty()) return metadata
+        val current = metadata[RetryAttempts.KEY_CURRENT]?.toIntOrNull()
+            ?.coerceIn(0, attempts.lastIndex) ?: attempts.lastIndex
+        val updated = attempts.toMutableList()
+        updated[current] = updated[current].copy(fragments = fragments)
+        return metadata + (RetryAttempts.KEY_ATTEMPTS to RetryAttempts.encode(updated))
+    }
 
     internal val slidesSummaries: StateFlow<Map<String, SlidesPresentationSummary>> = slidesSummaryStore.summaries
 

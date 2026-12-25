@@ -275,7 +275,14 @@ private sealed interface PureToolUnit {
     }
 }
 
-/** 将纯工具步骤按「连续同类成功」归并；失败 / 运行中 / 子代理独立成组以便平级直出。 */
+/** 记忆保存/删除及撤销后的结果卡片：不折叠隐藏，确保用户能直接看到改动摘要与撤销入口。 */
+private fun isVisibleMemoryCard(fragment: MessageFragment.ToolCall): Boolean =
+    fragment.name == "memory" && (
+        fragment.serverTool?.undoId != null ||
+            fragment.label in setOf("已撤销保存", "已恢复原记忆", "已恢复")
+        )
+
+/** 将纯工具步骤按「连续同类成功」归并；失败 / 运行中 / 子代理 / 记忆变动独立成组以便平级直出。 */
 private fun groupPureToolUnits(steps: List<ProcessTimelineStep>): List<PureToolUnit> {
     val result = ArrayList<PureToolUnit>(steps.size)
     var i = 0
@@ -287,7 +294,7 @@ private fun groupPureToolUnits(steps: List<ProcessTimelineStep>): List<PureToolU
             }
             is ProcessTimelineStep.Tool -> {
                 val first = step.fragment
-                if (first.status == ToolStatus.SUCCESS && first.name != "server_subagents") {
+                if (first.status == ToolStatus.SUCCESS && first.name != "server_subagents" && !isVisibleMemoryCard(first)) {
                     val kind = canonicalToolKind(first)
                     val group = ArrayList<ProcessTimelineStep.Tool>()
                     group += step
@@ -296,6 +303,7 @@ private fun groupPureToolUnits(steps: List<ProcessTimelineStep>): List<PureToolU
                         val candidate = steps[j] as? ProcessTimelineStep.Tool ?: break
                         if (candidate.fragment.status == ToolStatus.SUCCESS &&
                             candidate.fragment.name != "server_subagents" &&
+                            !isVisibleMemoryCard(candidate.fragment) &&
                             canonicalToolKind(candidate.fragment) == kind
                         ) {
                             group += candidate
@@ -387,26 +395,36 @@ internal fun ProcessTimelineRenderer(
         }
     }
 
-    ProcessTimelineContainer(
-        title = header.title,
-        icon = header.icon,
-        active = header.active,
-        stopped = header.stopped,
-        expanded = expanded,
-        onToggle = {
-            userToggled = true
-            expanded = !expanded
-        },
-        modifier = modifier,
-    ) {
-        // 只有一个工具时标题已经写着它的名字，步骤行不再重复，改显示来源 / 详情入口。
-        val soloTool = steps.size == 1 && steps.first() is ProcessTimelineStep.Tool
-        steps.forEachIndexed { index, step ->
-            val isLast = index == steps.lastIndex
-            when (step) {
-                is ProcessTimelineStep.Thinking -> ThinkingStepRow(step, isLast)
-                is ProcessTimelineStep.Search -> SearchStepRow(step, isLast)
-                is ProcessTimelineStep.Tool -> GeneralToolStepRow(step, isLast, showTitle = !soloTool)
+    val pinnedMemorySteps = remember(steps) {
+        steps.filterIsInstance<ProcessTimelineStep.Tool>().filter { isVisibleMemoryCard(it.fragment) }
+    }
+
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        ProcessTimelineContainer(
+            title = header.title,
+            icon = header.icon,
+            active = header.active,
+            stopped = header.stopped,
+            expanded = expanded,
+            onToggle = {
+                userToggled = true
+                expanded = !expanded
+            },
+        ) {
+            // 只有一个工具时标题已经写着它的名字，步骤行不再重复，改显示来源 / 详情入口。
+            val soloTool = steps.size == 1 && steps.first() is ProcessTimelineStep.Tool
+            steps.forEachIndexed { index, step ->
+                val isLast = index == steps.lastIndex
+                when (step) {
+                    is ProcessTimelineStep.Thinking -> ThinkingStepRow(step, isLast)
+                    is ProcessTimelineStep.Search -> SearchStepRow(step, isLast)
+                    is ProcessTimelineStep.Tool -> GeneralToolStepRow(step, isLast, showTitle = !soloTool, streaming = streaming)
+                }
+            }
+        }
+        if (!expanded && pinnedMemorySteps.isNotEmpty()) {
+            pinnedMemorySteps.forEach { step ->
+                FlatMemoryChangeRow(step, streaming = streaming)
             }
         }
     }
@@ -423,8 +441,12 @@ private fun PureToolTimelineRenderer(
 ) {
     val activeNow = streaming && !hasFollowingBody
     val units = remember(steps) { groupPureToolUnits(steps) }
-    val okUnits = remember(units) { units.filter { it.isSuccess } }
-    val nonOkUnits = remember(units) { units.filter { !it.isSuccess } }
+    val pinnedUnits = remember(units) {
+        units.filter { it is PureToolUnit.SameToolGroup && it.tools.size == 1 && isVisibleMemoryCard(it.tools.first().fragment) }
+    }
+    val regularUnits = remember(units, pinnedUnits) { units - pinnedUnits.toSet() }
+    val okUnits = remember(regularUnits) { regularUnits.filter { it.isSuccess } }
+    val nonOkUnits = remember(regularUnits) { regularUnits.filter { !it.isSuccess } }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -452,7 +474,7 @@ private fun PureToolTimelineRenderer(
                     val isLast = idx == innerSteps.lastIndex
                     when (step) {
                         is ProcessTimelineStep.Search -> SearchStepRow(step, isLast)
-                        is ProcessTimelineStep.Tool -> GeneralToolStepRow(step, isLast, showTitle = true)
+                        is ProcessTimelineStep.Tool -> GeneralToolStepRow(step, isLast, showTitle = true, streaming = streaming)
                         is ProcessTimelineStep.Thinking -> Unit
                     }
                 }
@@ -461,9 +483,14 @@ private fun PureToolTimelineRenderer(
                 PureToolUnitRow(
                     timelineKey = timelineKey,
                     unit = unit,
+                    streaming = streaming,
                     activeTail = false,
                     stoppedTail = messageStopped && !hasFollowingBody,
                 )
+            }
+            pinnedUnits.forEach { unit ->
+                val step = (unit as PureToolUnit.SameToolGroup).tools.first()
+                FlatMemoryChangeRow(step, streaming = streaming)
             }
         } else {
             units.forEachIndexed { index, unit ->
@@ -471,6 +498,7 @@ private fun PureToolTimelineRenderer(
                 PureToolUnitRow(
                     timelineKey = timelineKey,
                     unit = unit,
+                    streaming = streaming,
                     activeTail = activeNow && isTail,
                     stoppedTail = messageStopped && !hasFollowingBody && isTail,
                 )
@@ -483,6 +511,7 @@ private fun PureToolTimelineRenderer(
 private fun PureToolUnitRow(
     timelineKey: String,
     unit: PureToolUnit,
+    streaming: Boolean,
     activeTail: Boolean,
     stoppedTail: Boolean,
 ) {
@@ -538,11 +567,15 @@ private fun PureToolUnitRow(
             val firstStep = unit.tools.first()
             val first = firstStep.fragment
             if (unit.tools.size == 1 && first.status == ToolStatus.FAILED) {
-                FlatFailedToolRow(firstStep)
+                FlatFailedToolRow(firstStep, streaming = streaming)
+                return
+            }
+            if (unit.tools.size == 1 && isVisibleMemoryCard(first)) {
+                FlatMemoryChangeRow(firstStep, streaming = streaming)
                 return
             }
             if (unit.tools.size == 1 && first.name == "server_subagents") {
-                GeneralToolStepRow(firstStep, isLast = true, showTitle = true)
+                GeneralToolStepRow(firstStep, isLast = true, showTitle = true, streaming = streaming)
                 return
             }
             val isRunning = unit.isRunning
@@ -579,6 +612,7 @@ private fun PureToolUnitRow(
                         step = toolStep,
                         isLast = idx == unit.tools.lastIndex,
                         showTitle = false,
+                        streaming = streaming,
                     )
                 }
             }
@@ -633,7 +667,90 @@ private fun FlatFailedSearchRow(step: ProcessTimelineStep.Search) {
 }
 
 @Composable
-private fun FlatFailedToolRow(step: ProcessTimelineStep.Tool) {
+private fun FlatMemoryChangeRow(step: ProcessTimelineStep.Tool, streaming: Boolean) {
+    val cs = MaterialTheme.colorScheme
+    val actions = LocalServerToolActions.current
+    val scope = rememberCoroutineScope()
+    var actionBusy by remember(step.key) { mutableStateOf(false) }
+    var actionError by remember(step.key) { mutableStateOf<String?>(null) }
+
+    val tool = actions?.results?.get(step.fragment.id) ?: step.fragment
+    val title = tool.label?.takeIf { it.isNotBlank() } ?: readableToolName(tool.name)
+    val subtitle = tool.serverTool?.metadata?.takeIf { it.isNotBlank() }
+    val cardAction = tool.cardAction
+    val undoBlocked = streaming && tool.serverTool?.undoId != null
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = toolIconVector(tool.name, tool.serverTool?.icon),
+                contentDescription = null,
+                tint = cs.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = cs.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitle != null) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = cs.onSurfaceVariant.copy(alpha = 0.78f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (actions != null && cardAction != null) {
+                TextButton(
+                    enabled = !actionBusy && !undoBlocked,
+                    onClick = {
+                        scope.launch {
+                            actionBusy = true
+                            actionError = null
+                            try {
+                                actions.results[step.fragment.id] = actions.run(tool)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                actionError = error.message ?: "${cardAction}失败"
+                            } finally {
+                                actionBusy = false
+                            }
+                        }
+                    },
+                ) { Text(if (actionBusy) "正在$cardAction" else cardAction) }
+            }
+        }
+        if (actionError != null) {
+            Text(
+                text = actionError!!,
+                style = MaterialTheme.typography.labelSmall,
+                color = cs.error,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 24.dp, top = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun FlatFailedToolRow(step: ProcessTimelineStep.Tool, streaming: Boolean = false) {
     val cs = MaterialTheme.colorScheme
     val links = LocalSubagentLinks.current
     val actions = LocalServerToolActions.current
@@ -649,7 +766,7 @@ private fun FlatFailedToolRow(step: ProcessTimelineStep.Tool) {
         ?: tool.provider?.takeIf { it.isNotBlank() && it != title }
     val preview = tool.resultPreview?.takeIf { it.isNotBlank() }
         ?: tool.argsJson?.takeIf { it.isNotBlank() }?.let { "参数：\n```json\n$it\n```" }
-    val retryTicket = tool.serverTool?.retryTicket
+    val cardAction = tool.cardAction
     val fileTicket = tool.serverTool?.fileTicket
     val agentId = tool.agentId?.takeIf { it in (links?.available ?: emptySet()) }
     val errorText = actionError
@@ -728,30 +845,30 @@ private fun FlatFailedToolRow(step: ProcessTimelineStep.Tool) {
                     modifier = Modifier.padding(top = 2.dp),
                 )
             }
-            if ((actions != null && (retryTicket != null || fileTicket != null)) || (agentId != null && links != null)) {
+            if ((actions != null && (cardAction != null || fileTicket != null)) || (agentId != null && links != null)) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (actions != null && retryTicket != null) {
+                    if (actions != null && cardAction != null) {
                         TextButton(
-                            enabled = !actionBusy,
+                            enabled = !actionBusy && !(streaming && tool.serverTool?.undoId != null),
                             onClick = {
                                 scope.launch {
                                     actionBusy = true
                                     actionError = null
                                     try {
-                                        actions.results[step.fragment.id] = actions.retry(retryTicket)
+                                        actions.results[step.fragment.id] = actions.run(tool)
                                     } catch (cancelled: CancellationException) {
                                         throw cancelled
                                     } catch (error: Exception) {
-                                        actionError = error.message ?: "重试失败"
+                                        actionError = error.message ?: "${cardAction}失败"
                                     } finally {
                                         actionBusy = false
                                     }
                                 }
                             },
-                        ) { Text(if (actionBusy) "正在重试" else "重试") }
+                        ) { Text(if (actionBusy) "正在$cardAction" else cardAction) }
                     }
                     if (actions != null && fileTicket != null) {
                         TextButton(
@@ -929,7 +1046,12 @@ private fun SearchStepRow(step: ProcessTimelineStep.Search, isLast: Boolean) {
 }
 
 @Composable
-private fun GeneralToolStepRow(step: ProcessTimelineStep.Tool, isLast: Boolean, showTitle: Boolean = true) {
+private fun GeneralToolStepRow(
+    step: ProcessTimelineStep.Tool,
+    isLast: Boolean,
+    showTitle: Boolean = true,
+    streaming: Boolean = false,
+) {
     val cs = MaterialTheme.colorScheme
     val links = LocalSubagentLinks.current
     val actions = LocalServerToolActions.current
@@ -998,7 +1120,7 @@ private fun GeneralToolStepRow(step: ProcessTimelineStep.Tool, isLast: Boolean, 
         ?: tool.provider?.takeIf { it.isNotBlank() && it != title }
     val preview = tool.resultPreview?.takeIf { it.isNotBlank() }
         ?: tool.argsJson?.takeIf { it.isNotBlank() }?.let { "参数：\n```json\n$it\n```" }
-    val retryTicket = tool.serverTool?.retryTicket
+    val cardAction = tool.cardAction
     val fileTicket = tool.serverTool?.fileTicket
     val errorText = actionError
         ?: tool.serverTool?.error?.takeIf { it.isNotBlank() }
@@ -1089,30 +1211,30 @@ private fun GeneralToolStepRow(step: ProcessTimelineStep.Tool, isLast: Boolean, 
             )
         }
 
-        if ((actions != null && (retryTicket != null || fileTicket != null)) || (agentId != null && links != null)) {
+        if ((actions != null && (cardAction != null || fileTicket != null)) || (agentId != null && links != null)) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (actions != null && retryTicket != null) {
+                if (actions != null && cardAction != null) {
                     TextButton(
-                        enabled = !actionBusy,
+                        enabled = !actionBusy && !(streaming && tool.serverTool?.undoId != null),
                         onClick = {
                             scope.launch {
                                 actionBusy = true
                                 actionError = null
                                 try {
-                                    actions.results[step.fragment.id] = actions.retry(retryTicket)
+                                    actions.results[step.fragment.id] = actions.run(tool)
                                 } catch (cancelled: CancellationException) {
                                     throw cancelled
                                 } catch (error: Exception) {
-                                    actionError = error.message ?: "重试失败"
+                                    actionError = error.message ?: "${cardAction}失败"
                                 } finally {
                                     actionBusy = false
                                 }
                             }
                         },
-                    ) { Text(if (actionBusy) "正在重试" else "重试") }
+                    ) { Text(if (actionBusy) "正在$cardAction" else cardAction) }
                 }
                 if (actions != null && fileTicket != null) {
                     TextButton(

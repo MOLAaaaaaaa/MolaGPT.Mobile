@@ -112,12 +112,29 @@ class ServerToolApi(private val http: MolaHttp, private val accountTokenProvider
         fun isPresentationId(id: String) = presentationIdPattern.matches(id)
     }
 
-    private suspend fun request(ticket: String, action: String): Request {
+    private fun post(path: String, body: JsonObject): Request {
         val token = accountTokenProvider()?.takeIf { it.isNotBlank() } ?: throw MolaAuthExpiredException()
-        val body = buildJsonObject { put("ticket", ticket); put("action", action) }
-        return Request.Builder().url(MolaEndpoints.absolute("api/auth/tool_retry.php"))
+        return Request.Builder().url(MolaEndpoints.absolute(path))
             .header("Authorization", "Bearer $token")
             .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
+    }
+
+    private fun request(ticket: String, action: String): Request =
+        post("api/auth/tool_retry.php", buildJsonObject { put("ticket", ticket); put("action", action) })
+
+    /** 撤销对话里的一次“记住”或“忘记”，返回撤销后的卡片。 */
+    suspend fun undoMemory(tool: MessageFragment.ToolCall, undoId: String): MessageFragment.ToolCall {
+        val request = post("api/auth/memory_undo.php", buildJsonObject { put("undo_id", undoId) })
+        return withContext(Dispatchers.IO) {
+            client.newCall(request).useCancellable { response ->
+                val body = http.json.parseToJsonElement(response.body!!.string()).jsonObject
+                if (!response.isSuccessful) throw IOException(body["message"]?.jsonPrimitive?.contentOrNull ?: "请求失败（${response.code}）")
+                tool.copy(
+                    label = body["title"]!!.jsonPrimitive.content,
+                    serverTool = tool.serverTool?.copy(metadata = body["detail"]!!.jsonPrimitive.content, undoId = null),
+                )
+            }
+        }
     }
 
     suspend fun retry(ticket: String): MessageFragment.ToolCall {

@@ -3,7 +3,9 @@ package com.molagpt.app.core.network
 import com.molagpt.app.core.model.ByokImageFormat
 import com.molagpt.app.core.model.ByokProvider
 import com.molagpt.app.core.model.ByokProviderType
+import com.molagpt.app.core.model.HostUrl
 import com.molagpt.app.core.model.ImageGenerationConfig
+import com.molagpt.app.core.model.defaultGeminiImagePath
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.async
@@ -141,13 +143,14 @@ class ByokImageApi(private val http: MolaHttp) {
     ): ByokImageWorkbenchResult {
         val editPath = provider.imageEditPath.ifBlank { "v1/images/edits" }
         val raw = when (imagesDialect(provider, modelId)) {
-            ImagesDialect.OPENAI, ImagesDialect.ZHIPU -> executeMultipart(
+            ImagesDialect.ZHIPU -> throw MolaApiException(400, "当前图像接口不支持图像编辑")
+            ImagesDialect.OPENAI -> executeMultipart(
                 provider, editPath, buildEditMultipart(provider, modelId, prompt, config, attachments), config.timeoutSeconds, gate,
             )
             ImagesDialect.XAI -> executeJson(
                 provider, editPath, imagesRequestBody(provider, modelId, prompt, config, attachments), config.timeoutSeconds, gate,
             )
-            ImagesDialect.OPENROUTER, ImagesDialect.REFS_IN_BODY, ImagesDialect.SEEDREAM, ImagesDialect.SILICONFLOW -> executeJson(
+            ImagesDialect.OPENROUTER, ImagesDialect.SEEDREAM, ImagesDialect.SILICONFLOW -> executeJson(
                 provider,
                 imagesPath(provider),
                 imagesRequestBody(provider, modelId, prompt, config, attachments),
@@ -236,7 +239,7 @@ class ByokImageApi(private val http: MolaHttp) {
         if (modelId.substringAfterLast('/').startsWith("imagen-", ignoreCase = true)) {
             throw MolaApiException(400, "Imagen 已停止服务，请选择 Gemini 图像模型")
         }
-        val path = provider.imagePath.ifBlank { provider.chatPath }
+        val path = provider.imagePath.ifBlank { defaultGeminiImagePath(provider.baseUrl) }
             .replace("{model}", modelId)
             .replace(":streamGenerateContent", ":generateContent")
         val key = provider.apiKey?.takeIf { it.isNotBlank() }
@@ -384,8 +387,8 @@ class ByokImageApi(private val http: MolaHttp) {
             }
             ImagesDialect.OPENAI -> {
                 put("n", 1)
-                put("size", size)
-                if (isGptImageModel(modelId)) {
+                put("size", openAiSize(modelId, size))
+                if (ImageModelNames.isGptImage(modelId)) {
                     openAiImageExtras(config).forEach { (key, value) -> put(key, value) }
                 } else {
                     put("response_format", "b64_json")
@@ -415,7 +418,7 @@ class ByokImageApi(private val http: MolaHttp) {
                 }
             }
             ImagesDialect.SEEDREAM -> {
-                put("size", seedreamSize(size))
+                put("size", seedreamSize(modelId, size))
                 put("response_format", "b64_json")
                 // 方舟默认在右下角加「AI 生成」水印。
                 put("watermark", false)
@@ -430,11 +433,6 @@ class ByokImageApi(private val http: MolaHttp) {
                     put("image_size", size)
                 }
                 refUrls.forEachIndexed { index, url -> put(if (index == 0) "image" else "image${index + 1}", url) }
-            }
-            ImagesDialect.REFS_IN_BODY -> {
-                put("n", 1)
-                put("size", size)
-                putRefs(refUrls)
             }
         }
         modelCustomBody(provider, modelId).forEach { (key, value) -> put(key, value) }
@@ -456,33 +454,49 @@ class ByokImageApi(private val http: MolaHttp) {
             "For any image immediately followed by a duplicate with a semi-transparent red overlay, the red overlay marks the ONLY region to edit in that image; treat it as an instruction, not image content. Keep everything outside it unchanged.\n\nInstruction:\n$prompt"
         }
 
-    /** Seedream 4.5 / 5.0 lite 要求总像素不低于 2560x1440，小尺寸按原比例放大到下限。 */
-    private fun seedreamSize(size: String): String {
+    /** Seedream 4.5 / 5.0 lite 要求总像素不低于 2560x1440，5.0 Pro / Flash 另有上限；超出范围的尺寸按原比例缩放。 */
+    private fun seedreamSize(modelId: String, size: String): String {
         val match = SIZE_RE.matchEntire(size.trim()) ?: return size
         val w = match.groupValues[1].toInt()
         val h = match.groupValues[2].toInt()
         val pixels = w.toLong() * h
+        if (pixels > SEEDREAM_CAPPED_PIXELS && ImageModelNames.isSeedreamCapped(modelId)) {
+            val shrink = sqrt(SEEDREAM_CAPPED_PIXELS.toDouble() / pixels)
+            fun down(v: Int) = (v * shrink / 16).toInt() * 16
+            return "${down(w)}x${down(h)}"
+        }
         if (pixels >= SEEDREAM_MIN_PIXELS) return "${w}x$h"
         val scale = sqrt(SEEDREAM_MIN_PIXELS.toDouble() / pixels)
         fun up(v: Int) = ceil(v * scale / 16).toInt() * 16
         return "${up(w)}x${up(h)}"
     }
 
+    /**
+     * 官方域名使用厂商自己的格式，中转站按标准的 OpenAI 图像接口请求。
+     * Seedream 例外：它没有 /images/edits，参考图放在生成请求的 image 字段里；New API 会丢掉
+     * 上传到 /images/edits 的文件，直接当成文生图。与桌面端的 ImagesDialectFor 保持一致。
+     */
     private fun imagesDialect(provider: ByokProvider, modelId: String): ImagesDialect {
-        val host = provider.host
-        val id = modelId.substringAfterLast('/').lowercase()
+        fun on(vararg domains: String) = domains.any { HostUrl.matchesDomain(provider.host, it) }
         return when {
             provider.isOpenRouter -> ImagesDialect.OPENROUTER
-            com.molagpt.app.core.model.HostUrl.matchesDomain(host, "siliconflow.cn") ||
-                com.molagpt.app.core.model.HostUrl.matchesDomain(host, "siliconflow.com") -> ImagesDialect.SILICONFLOW
-            host == "api.x.ai" || id.startsWith("grok-imagine") || id.startsWith("grok-2-image") -> ImagesDialect.XAI
-            com.molagpt.app.core.model.HostUrl.matchesDomain(host, "bigmodel.cn") ||
-                id.startsWith("cogview") || id.startsWith("glm-image") -> ImagesDialect.ZHIPU
-            com.molagpt.app.core.model.HostUrl.matchesDomain(host, "volces.com") ||
-                id.contains("seedream") -> ImagesDialect.SEEDREAM
-            id.startsWith("qwen-image") || id.startsWith("wan2") || id.startsWith("wanx") -> ImagesDialect.REFS_IN_BODY
+            on("siliconflow.cn", "siliconflow.com") -> ImagesDialect.SILICONFLOW
+            on("api.x.ai", "api.grok.com") -> ImagesDialect.XAI
+            on("bigmodel.cn", "api.z.ai") -> ImagesDialect.ZHIPU
+            on("volces.com", "bytepluses.com") || ImageModelNames.isSeedream(modelId) -> ImagesDialect.SEEDREAM
             else -> ImagesDialect.OPENAI
         }
+    }
+
+    /** 标准图像接口的尺寸。gpt-image-1.x 和 dall-e-3 只收固定尺寸，取比例最接近的一档。 */
+    private fun openAiSize(modelId: String, size: String): String {
+        val fixed = when {
+            ImageModelNames.isGptImage1(modelId) -> GPT_IMAGE_1_SIZES
+            ImageModelNames.isDallE3(modelId) -> DALL_E_3_SIZES
+            else -> return size
+        }
+        if (SIZE_RE.matchEntire(size.trim()) == null) return size
+        return aspectRatioForSize(size, fixed.map { it.replace('x', ':') }).replace(':', 'x')
     }
 
     private fun imagesPath(provider: ByokProvider): String = when {
@@ -497,12 +511,14 @@ class ByokImageApi(private val http: MolaHttp) {
         config: ByokImageWorkbenchConfig,
         attachments: List<ByokImageAttachment>,
     ): MultipartBody {
+        // 这些模型没有蒙版参数，经中转站编辑时改用红色标注图指明区域。
+        val overlayMask = ImageModelNames.lacksMask(modelId) && attachments.any { it.maskedOverlayBytes != null }
         val fields = linkedMapOf(
             "model" to modelId,
-            "prompt" to prompt,
-            "size" to config.size.ifBlank { "1024x1024" },
+            "prompt" to if (overlayMask) overlayPrompt(prompt, attachments) else prompt,
+            "size" to openAiSize(modelId, config.size.ifBlank { "1024x1024" }),
         )
-        if (isGptImageModel(modelId)) {
+        if (ImageModelNames.isGptImage(modelId)) {
             fields += openAiImageExtras(config).mapValues { it.value.content }
         } else {
             fields["response_format"] = "b64_json"
@@ -512,14 +528,18 @@ class ByokImageApi(private val http: MolaHttp) {
         }
         val builder = MultipartBody.Builder().setType(MultipartBody.FORM)
         fields.forEach { (key, value) -> builder.addFormDataPart(key, value) }
+        val partName = if (attachments.size == 1 && !overlayMask) "image" else "image[]"
         attachments.forEach { attachment ->
             builder.addFormDataPart(
-                if (attachments.size == 1) "image" else "image[]",
+                partName,
                 attachment.fileName.ifBlank { "image.png" },
                 attachment.bytes.toRequestBody((attachment.mimeType.ifBlank { "image/png" }).toMediaTypeOrNull()),
             )
+            attachment.maskedOverlayBytes?.takeIf { overlayMask }?.let { overlay ->
+                builder.addFormDataPart(partName, "overlay.png", overlay.toRequestBody("image/png".toMediaType()))
+            }
         }
-        attachments.first().maskPngBytes?.let { mask ->
+        attachments.first().maskPngBytes?.takeIf { !overlayMask }?.let { mask ->
             builder.addFormDataPart(
                 "mask",
                 "mask.png",
@@ -729,7 +749,7 @@ class ByokImageApi(private val http: MolaHttp) {
         if (modelId.substringAfterLast('/').startsWith("imagen-", ignoreCase = true)) {
             throw MolaApiException(400, "Imagen 已停止服务，请选择 Gemini 图像模型")
         }
-        val path = provider.imagePath.ifBlank { provider.chatPath }
+        val path = provider.imagePath.ifBlank { defaultGeminiImagePath(provider.baseUrl) }
             .replace("{model}", modelId)
             .replace(":streamGenerateContent", ":generateContent")
         val key = provider.apiKey?.takeIf { it.isNotBlank() }
@@ -855,7 +875,9 @@ class ByokImageApi(private val http: MolaHttp) {
                         }
                         key == "b64_json" -> value.jsonPrimitive.contentOrNull?.takeIf { it.isNotBlank() }?.let { data ->
                             val mime = element["media_type"]?.jsonPrimitive?.contentOrNull ?: "image/png"
-                            hits += ByokImageHit(url = dataUrl(mime, data), isData = true)
+                            // 有的中转站在 b64_json 里直接放完整的 data URL。
+                            val url = if (data.startsWith("data:", ignoreCase = true)) normalizeDataUrl(data) else dataUrl(mime, data)
+                            hits += ByokImageHit(url = url, isData = true)
                         }
                         else -> runCatching { value.jsonPrimitive.contentOrNull }.getOrNull()?.let { hits += hitFromValue(it) }
                     }
@@ -917,7 +939,7 @@ class ByokImageApi(private val http: MolaHttp) {
         Regex("""<img[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE).findAll(text).forEach { match ->
             hits += hitFromValue(match.groupValues[1])
         }
-        Regex("""!\[[^\]]*]\((https?://[^)\s]+)\)""", RegexOption.IGNORE_CASE).findAll(text).forEach { match ->
+        Regex("""!\[[^\]]*]\(\s*(https?://[^)\s]+)\s*\)""", RegexOption.IGNORE_CASE).findAll(text).forEach { match ->
             hits += ByokImageHit(url = match.groupValues[1], isData = false)
         }
         Regex("""data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+""", RegexOption.IGNORE_CASE).findAll(text).forEach { match ->
@@ -1009,15 +1031,12 @@ class ByokImageApi(private val http: MolaHttp) {
         val SIZE_RE = Regex("""(\d+)\s*[xX×*]\s*(\d+)""")
         val CHAT_RATIOS = listOf("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9")
         val XAI_RATIOS = listOf("1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "1:2", "2:1", "21:9")
+        val GPT_IMAGE_1_SIZES = listOf("1024x1024", "1024x1536", "1536x1024")
+        val DALL_E_3_SIZES = listOf("1024x1024", "1024x1792", "1792x1024")
         const val SEEDREAM_MIN_PIXELS = 2560L * 1440
+        const val SEEDREAM_CAPPED_PIXELS = 2048L * 2048
         val PROTECTED_BODY_KEYS = setOf("prompt", "messages", "contents", "stream")
     }
-}
-
-/** gpt-image 系列：认质量、格式、背景与审核参数，且不接受 response_format。 */
-fun isGptImageModel(modelId: String): Boolean {
-    val id = modelId.substringAfterLast('/').lowercase()
-    return id.startsWith("gpt-image-") || id.startsWith("chatgpt-image-")
 }
 
 /** 各家 /images/generations 的参数差异。 */
@@ -1039,9 +1058,6 @@ private enum class ImagesDialect {
 
     /** SiliconFlow：image_size 代替 size，参考图是 image / image2 / image3。 */
     SILICONFLOW,
-
-    /** 千问图像、万相等：参考图放生成请求的 image 字段。 */
-    REFS_IN_BODY,
 }
 
 @Serializable

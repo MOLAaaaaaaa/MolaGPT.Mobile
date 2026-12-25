@@ -421,7 +421,7 @@ fun ChatScreen(
 
     val toolActions = remember(viewModel, saveToolFile, slidesAllowed) {
         ServerToolActions(
-            retry = viewModel::retryServerTool,
+            run = viewModel::runToolCardAction,
             download = { ticket, filename ->
                 downloadTicket = ticket
                 saveToolFile.launch(filename.ifBlank { "download" })
