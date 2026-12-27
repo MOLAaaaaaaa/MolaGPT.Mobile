@@ -65,7 +65,7 @@ class NotificationController(
         if (appForeground() && foregroundSessionId() == sessionId) return
         val identity = sessionRepository.identity.value
         val title = runCatching { sessionRepository.get(sessionId) }.getOrNull()?.title.orEmpty()
-        val body = if (title.isBlank()) "有问题等待你回答" else "「$title」等待你回答"
+        val body = if (title.isBlank()) "对话待回答" else "「$title」待回答"
         synchronized(notificationGate) {
             if (identity == sessionRepository.identity.value) post(sessionId, "MolaGPT", body, EXTRA_OPEN_SESSION, QUESTION_TAG)
         }

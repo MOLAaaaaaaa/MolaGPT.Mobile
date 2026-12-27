@@ -11,7 +11,7 @@ import com.molagpt.app.core.model.ChatMessage
 
 /**
  * 聊天页的消息列表，只读：给别的页面显示一段不在本机生成的对话（如电脑上的对话）。
- * 渲染与聊天页完全相同，只是不提供编辑和重新生成。
+ * 渲染与聊天页完全相同，仅开放调用方允许的远程操作。
  */
 @Composable
 fun ReadOnlyMessageList(
@@ -20,6 +20,9 @@ fun ReadOnlyMessageList(
     contentPadding: PaddingValues = PaddingValues(12.dp),
     bottomOverlayPadding: Dp = 0.dp,
     header: (@Composable () -> Unit)? = null,
+    onRetry: (() -> Unit)? = null,
+    onBranch: ((String) -> Unit)? = null,
+    onLoadFull: ((String) -> Unit)? = null,
     listState: LazyListState = rememberLazyListState(),
 ) {
     MessageList(
@@ -29,7 +32,10 @@ fun ReadOnlyMessageList(
         bottomOverlayPadding = bottomOverlayPadding,
         canEdit = false,
         canEditAssistant = false,
-        canRegenerate = false,
+        canRegenerate = onRetry != null,
+        onRegenerate = { onRetry?.invoke() },
+        onBranch = onBranch,
+        onLoadFull = onLoadFull,
         allowSlidesCards = false,
         header = header,
         listState = listState,

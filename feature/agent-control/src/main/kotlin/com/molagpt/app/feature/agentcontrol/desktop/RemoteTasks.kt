@@ -114,6 +114,7 @@ object RemoteTasks {
 
     fun statusText(status: String): String = when (status) {
         "running" -> "运行中"
+        "history" -> "历史记录"
         "completed" -> "已完成"
         "failed" -> "失败"
         "cancelled" -> "已停止"

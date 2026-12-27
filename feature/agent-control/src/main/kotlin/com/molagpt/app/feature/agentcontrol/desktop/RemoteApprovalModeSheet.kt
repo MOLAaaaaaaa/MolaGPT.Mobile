@@ -35,7 +35,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.molagpt.app.core.model.RemoteApprovalMode
 import com.molagpt.app.core.render.ToolChip
-import com.molagpt.app.feature.agentcontrol.agentPalette
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -44,6 +43,7 @@ internal fun RemoteApprovalModeControl(
     machineName: String,
     enabled: Boolean,
     changing: Boolean,
+    pendingOperations: Boolean = false,
     onSelect: (String) -> Unit,
 ) {
     var showSheet by remember { mutableStateOf(false) }
@@ -71,15 +71,15 @@ internal fun RemoteApprovalModeControl(
             ) {
                 Text("审批模式", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "应用于「$machineName」上的所有对话",
+                    if (approval.perConversation) "仅应用于当前对话" else "应用于「$machineName」上的所有对话",
                     style = MaterialTheme.typography.bodySmall,
                     color = cs.onSurfaceVariant,
                     modifier = Modifier.padding(top = 6.dp, bottom = 12.dp),
                 )
                 val choices = listOf(
-                    Triple("approval", "按需审批", "需要授权的操作由你确认"),
-                    Triple("auto", "自动审批", "由电脑上配置的审批模型判断"),
-                    Triple("full", "完全访问", "工具操作无需逐次确认"),
+                    Triple("approval", "按需审批", if (approval.perConversation) "运行命令、修改文件前需确认" else "需要授权的操作由你确认"),
+                    Triple("auto", "自动审批", if (approval.perConversation) "由 Agent 自动审查操作，存在风险时转为人工确认" else "由电脑上配置的审批模型判断"),
+                    Triple("full", "完全权限", if (approval.perConversation) "所有操作直接执行，不再确认" else "工具操作无需逐次确认"),
                 )
                 choices.forEach { (mode, title, description) ->
                     val selectable = enabled && !changing && (mode != "auto" || approval.autoSelectable || approval.mode == "auto")
@@ -120,11 +120,18 @@ internal fun RemoteApprovalModeControl(
         AlertDialog(
             onDismissRequest = { confirmFull = false },
             icon = { Icon(Icons.Outlined.Shield, contentDescription = null) },
-            title = { Text("启用完全访问？") },
-            text = { Text("「$machineName」上的工具操作将无需逐次确认，包括写入文件和执行命令。此设置影响电脑上的所有对话。") },
+            title = { Text("开启完全权限？") },
+            text = {
+                Text(
+                    if (approval.perConversation) "当前对话中的命令和文件修改将在「$machineName」上直接执行，不再请求确认。" +
+                        (if (pendingOperations) "当前待审批的操作也将执行。" else "") +
+                        "存在数据丢失、泄露及提示注入风险。"
+                    else "「$machineName」上的工具操作将无需逐次确认，包括写入文件和执行命令。此设置影响电脑上的所有对话。",
+                )
+            },
             confirmButton = {
                 TextButton(onClick = { confirmFull = false; onSelect("full") }, enabled = enabled && !changing) {
-                    Text("启用", color = cs.error)
+                    Text("开启", color = cs.error)
                 }
             },
             dismissButton = { TextButton(onClick = { confirmFull = false }) { Text("取消") } },

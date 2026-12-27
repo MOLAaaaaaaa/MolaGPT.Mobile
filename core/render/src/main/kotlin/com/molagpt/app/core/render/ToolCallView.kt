@@ -158,15 +158,22 @@ fun toolIconVector(name: String, icon: String? = null) = when (icon ?: name) {
     "slides_render", "slides_inspect" -> Icons.Filled.Slideshow
     "web", "steel_browser", "browser", "fetch_url", "web_fetch" -> Icons.Filled.Language
     "mcp", "mcp_call", "mcp_list_tools" -> Icons.Filled.Extension
-    "spawn_agent", "wait_agents", "server_subagents" -> Icons.Filled.Groups
+    "spawn_agent", "wait_agents", "server_subagents", "agent_task" -> Icons.Filled.Groups
+    "read_file" -> Icons.Filled.Description
+    "glob_files" -> Icons.Filled.FolderOpen
+    "grep_files" -> Icons.Filled.Search
+    "agent_command" -> Icons.Filled.Terminal
+    "agent_edit" -> Icons.Filled.Edit
+    "agent_todo" -> Icons.AutoMirrored.Filled.FormatListBulleted
+    "agent_tool" -> Icons.Filled.Extension
     else -> Icons.Filled.Build
 }
 
 fun readableToolName(name: String): String = when (name) {
-    "spawn_agent" -> "派发子 Agent"
-    "followup_agent" -> "继续派活"
+    "spawn_agent" -> "派发子代理"
+    "followup_agent" -> "追加任务"
     "send_agent_message" -> "发送消息"
-    "wait_agents" -> "等待子 Agent"
+    "wait_agents" -> "等待子代理"
     "task_status" -> "查看任务"
     "stop_task" -> "停止任务"
     "ask_user_question" -> "交互式问答"
@@ -194,6 +201,15 @@ fun readableToolName(name: String): String = when (name) {
     "slides_edit" -> "修改演示文稿"
     "slides_render" -> "渲染页面预览"
     "slides_inspect" -> "检查演示文稿"
+    "read_file" -> "读取文件"
+    "glob_files" -> "查找文件"
+    "grep_files" -> "搜索内容"
+    "web_fetch" -> "网页阅读"
+    "agent_command" -> "运行命令"
+    "agent_edit" -> "修改文件"
+    "agent_task" -> "子代理"
+    "agent_todo" -> "任务列表"
+    "agent_tool" -> "使用工具"
     else -> name.ifBlank { "工具调用" }
 }
 

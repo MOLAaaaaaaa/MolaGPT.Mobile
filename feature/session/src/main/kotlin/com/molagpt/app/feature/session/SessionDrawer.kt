@@ -607,7 +607,10 @@ private fun DesktopSessionRow(
             .padding(start = 10.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SourceIcon(
+        if (com.molagpt.app.core.render.remoteAgentIcon(conversation.providerLabel) != null) {
+            com.molagpt.app.core.render.RemoteAgentIcon(conversation.providerLabel, Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
+        } else SourceIcon(
             icon = Icons.Outlined.DesktopWindows,
             tint = if (row.online) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.5f),
         )
@@ -643,7 +646,7 @@ private fun DesktopSessionRow(
         }
         when {
             conversation.pendingApprovals > 0 || (row.online && conversation.pendingQuestions > 0) ->
-                AttentionDot(if (conversation.pendingApprovals > 0) "等待审批" else "待回答")
+                AttentionDot(if (conversation.pendingApprovals > 0) "待审批" else "待回答")
             row.pairing || conversation.busy -> CircularProgressIndicator(
                 strokeWidth = 1.5.dp,
                 modifier = Modifier

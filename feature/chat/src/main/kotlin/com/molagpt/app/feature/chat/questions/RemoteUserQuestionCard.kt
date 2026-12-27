@@ -78,6 +78,7 @@ fun RemoteUserQuestionCard(
     onPrevious: () -> Unit,
     onNext: () -> Unit,
     onSubmit: () -> Unit,
+    agentName: String = "MolaGPT",
     onStop: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -94,7 +95,7 @@ fun RemoteUserQuestionCard(
     val textOnly = question.options.isEmpty()
     val selectedOption = if (draft.choice == UserQuestionChoice.ANSWERED) draft.selectedIds else emptySet()
     val clock = questionRemainingClock(ui.remainingMs)
-    val policyLabel = if (pending.timeoutPolicy == UserQuestionTimeoutPolicy.DELEGATED) "交给 MolaGPT 决定" else "跳过"
+    val policyLabel = if (pending.timeoutPolicy == UserQuestionTimeoutPolicy.DELEGATED) "交给 $agentName 决定" else "跳过"
     val kind = when {
         textOnly -> "简答"
         question.multiSelect -> "可多选"
@@ -220,7 +221,7 @@ fun RemoteUserQuestionCard(
                             containerColor = if (draft.choice == UserQuestionChoice.DELEGATED) cs.secondaryContainer else Color.Transparent,
                             contentColor = if (draft.choice == UserQuestionChoice.DELEGATED) cs.onSecondaryContainer else cs.onSurfaceVariant,
                         ),
-                    ) { Text("交给 MolaGPT 决定") }
+                    ) { Text("交给 $agentName 决定") }
                 }
                 val last = page == pending.questions.lastIndex
                 Button(

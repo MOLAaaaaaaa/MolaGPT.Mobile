@@ -11,6 +11,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -183,6 +184,10 @@ fun MessageActionBar(
     onCopy: () -> Unit,
     onSelect: (() -> Unit)? = null,
     onRegenerate: (() -> Unit)? = null,
+    onBranch: (() -> Unit)? = null,
+    showCopy: Boolean = true,
+    preview: String? = null,
+    onLoadFull: (() -> Unit)? = null,
     onEdit: (() -> Unit)? = null,
     /** 长按「重新生成」可换模型重试（对齐 Web 的重试模型下拉）；为空则只保留普通重试。 */
     regenerateModels: List<ProviderModel> = emptyList(),
@@ -191,10 +196,14 @@ fun MessageActionBar(
 ) {
     var modelMenuOpen by remember { mutableStateOf(false) }
     val names = remember(regenerateModels) { regenerateModels.groupingBy { it.displayName }.eachCount() }
-    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        ActionChip("复制", onCopy)
+    FlowRow(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (preview != null && onLoadFull != null) {
+            ActionChip(if (preview == "question") "查看问答" else "展开全文", onLoadFull)
+        }
+        if (showCopy) ActionChip("复制", onCopy)
         if (onSelect != null) ActionChip("选择", onSelect)
         if (onEdit != null) ActionChip("编辑", onEdit)
+        if (onBranch != null) ActionChip("分支", onBranch)
         if (onRegenerate != null) {
             Box {
                 ActionChip(

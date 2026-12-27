@@ -2,6 +2,7 @@ package com.molagpt.app.feature.agentcontrol.desktop
 
 import android.content.Context
 import android.net.Uri
+import com.molagpt.app.core.render.visual.VisualExport
 import com.molagpt.app.feature.file.AttachmentStore
 import com.molagpt.app.feature.file.PickedFileMeta
 import java.io.File
@@ -15,12 +16,16 @@ import java.util.UUID
  * 重试因此不依赖系统选择器给的临时授权，文件内容也不会在算摘要和发送之间变化。
  * 发送成功或移除后删除；进程被杀留下的副本下次进入时清掉。
  */
-/** 远控会话只依赖这四个操作；真实实现是本文件的磁盘暂存，测试可用不触碰 Android 的替身。 */
+/** 远控会话只依赖这些操作；真实实现是本文件的磁盘暂存，测试可用不触碰 Android 的替身。 */
 interface RemoteAttachmentStorage {
     fun probe(uri: Uri): PickedFileMeta?
     fun stage(uri: Uri): RemoteAttachmentFiles.Staged?
     fun delete(file: File?)
     fun sweepStale()
+
+    /** 从电脑下载文件时先写进的临时文件，收全后用 [keepDownload] 换成原来的文件名。 */
+    fun newDownload(): File
+    fun keepDownload(part: File, name: String): File
 }
 
 class RemoteAttachmentFiles(context: Context) : RemoteAttachmentStorage {
@@ -80,6 +85,11 @@ class RemoteAttachmentFiles(context: Context) : RemoteAttachmentStorage {
         val deadline = System.currentTimeMillis() - STALE_AFTER_MS
         root.listFiles().orEmpty().forEach { if (it.lastModified() < deadline) it.delete() }
     }
+
+    override fun newDownload(): File = VisualExport.prepareSharedTempFile(appContext)
+
+    override fun keepDownload(part: File, name: String): File =
+        VisualExport.moveToUniqueSharedFile(appContext, part, VisualExport.safeName(name, "文件"))
 
     companion object {
         private const val DIR = "remote-uploads"

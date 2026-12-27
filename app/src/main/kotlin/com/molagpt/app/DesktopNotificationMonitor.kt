@@ -156,10 +156,10 @@ internal class DesktopNotificationMonitor(
         if (kind == Kind.Finished) cancel(key, Kind.Approval)
 
         val (channel, title, body) = when (kind) {
-            Kind.Approval -> Triple(APPROVAL_CHANNEL, "电脑对话等待审批", "「${conversation.title}」 · $machineName")
+            Kind.Approval -> Triple(APPROVAL_CHANNEL, "电脑对话待审批", "「${conversation.title}」 · $machineName")
             Kind.Finished -> Triple(RESULT_CHANNEL, "电脑已完成回答", "「${conversation.title}」 · $machineName")
             // 通知只带会话标题与电脑名，不放题目、选项、答案或倒计时。
-            Kind.Question -> Triple(QUESTION_CHANNEL, "电脑对话等待回答", "「${conversation.title}」 · $machineName")
+            Kind.Question -> Triple(QUESTION_CHANNEL, "电脑对话待回答", "「${conversation.title}」 · $machineName")
         }
         val tap = Intent(context, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)

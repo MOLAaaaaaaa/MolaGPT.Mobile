@@ -64,11 +64,6 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
-        <service
-            android:name=".AgentMonitorForegroundService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
-
         <!-- 拍照中转文件的出口，authority 与 CameraCapture.AUTHORITY_SUFFIX 对应。 -->
         <provider
             android:name="androidx.core.content.FileProvider"

@@ -3,6 +3,8 @@ package com.molagpt.app.feature.agentcontrol.desktop
 import com.molagpt.app.core.model.Attachment
 import com.molagpt.app.core.model.ChatMessage
 import com.molagpt.app.core.model.ChatMessageMetadataKeys
+import com.molagpt.app.core.model.FileChange
+import com.molagpt.app.core.model.FileInfo
 import com.molagpt.app.core.model.MessageFragment
 import com.molagpt.app.core.model.MessageStatus
 import com.molagpt.app.core.model.QuestionRecord
@@ -11,6 +13,7 @@ import com.molagpt.app.core.model.SearchStatus
 import com.molagpt.app.core.model.SourceReference
 import com.molagpt.app.core.model.ToolStatus
 import com.molagpt.app.core.model.UserQuestionAnswerStatus
+import com.molagpt.app.core.network.DesktopRemoteService
 import com.molagpt.app.core.network.DesktopUserQuestions
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.Json
@@ -68,7 +71,8 @@ object DesktopMessageMapper {
             meta.bool("stopped") == true -> MessageStatus.STOPPED
             else -> MessageStatus.COMPLETE
         }
-        val fragments = assistantFragments(id, content, meta, status == MessageStatus.STREAMING)
+        val children = (meta["childIds"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+        val fragments = assistantFragments(id, content, meta, status == MessageStatus.STREAMING, children) + files(id, message)
         return ChatMessage(
             messageId = id,
             sessionId = conversationId,
@@ -81,6 +85,7 @@ object DesktopMessageMapper {
             rawText = content,
             model = meta.string("model"),
             metadata = stats(meta) + buildMap {
+                if (children.isNotEmpty()) put("remoteChildren", children.joinToString("\n"))
                 if (truncated != null) put(TRUNCATED_KEY, truncated.toString())
                 else if ((meta["tool_calls"] as? JsonArray).orEmpty().any { item ->
                         val tool = item as? JsonObject ?: return@any false
@@ -99,7 +104,7 @@ object DesktopMessageMapper {
         }
     }
 
-    const val TRUNCATED_KEY = "desktopTruncated"
+    const val TRUNCATED_KEY = com.molagpt.app.core.model.REMOTE_PREVIEW_KEY
 
     private sealed interface Insert {
         val offset: Int
@@ -109,7 +114,7 @@ object DesktopMessageMapper {
     private data class ThinkingInsert(override val offset: Int, override val order: Int, val text: String, val seconds: Double?) : Insert
     private data class ToolInsert(override val offset: Int, override val order: Int, val tool: JsonObject) : Insert
 
-    private fun assistantFragments(id: String, content: String, meta: JsonObject, streaming: Boolean): List<MessageFragment> {
+    private fun assistantFragments(id: String, content: String, meta: JsonObject, streaming: Boolean, children: List<String>): List<MessageFragment> {
         val inserts = mutableListOf<Insert>()
         (meta["thinking_segments"] as? JsonArray)?.forEachIndexed { index, item ->
             val segment = item as? JsonObject ?: return@forEachIndexed
@@ -153,10 +158,18 @@ object DesktopMessageMapper {
                     text = insert.text,
                     durationMs = insert.seconds?.let { (it * 1000).toLong() },
                 )
-                is ToolInsert -> fragments += tool(id, insert.tool, fragments.size)
+                is ToolInsert -> fragments += modeNotice(id, insert.tool, fragments.size) ?: tool(id, insert.tool, fragments.size)
             }
         }
         text(content.length)
+
+        // 旧版电脑只发子代理列表，工具行上没有关联 ID。
+        if (children.isNotEmpty()) {
+            val dispatches = fragments.filterIsInstance<MessageFragment.ToolCall>().filter { it.name == "agent_task" }
+            if (dispatches.size == children.size && dispatches.all { it.agentId == null }) {
+                dispatches.forEachIndexed { index, tool -> fragments[fragments.indexOf(tool)] = tool.copy(agentId = children[index]) }
+            }
+        }
 
         // 与聊天页一致：思考进行中展开，后面出现正文才收起；写完的回答一律收起。
         fragments.forEachIndexed { index, fragment ->
@@ -173,6 +186,19 @@ object DesktopMessageMapper {
         return fragments
     }
 
+    /** 回答途中切换了审批模式：不是工具调用，显示为一行提示。 */
+    private fun modeNotice(messageId: String, tool: JsonObject, position: Int): MessageFragment.Tip? {
+        if (tool.string("name") != "agent_mode") return null
+        val args = parseObject(tool.string("arguments_json"))
+        val mode = when (args?.string("mode")) {
+            "FullAccess" -> "完全权限"
+            "AutoReview" -> "自动审批"
+            else -> "按需审批"
+        }
+        val text = if (args?.string("from") == "next_turn") "审批模式将在下一轮切换为$mode" else "审批模式已切换为$mode"
+        return MessageFragment.Tip("$messageId:mode:${tool.string("id") ?: position}", text)
+    }
+
     internal fun tool(messageId: String, tool: JsonObject, position: Int): MessageFragment.ToolCall {
         val toolId = tool.string("id")?.takeIf { it.isNotBlank() } ?: "p$position"
         val name = tool.string("name").orEmpty()
@@ -183,8 +209,9 @@ object DesktopMessageMapper {
         val taskState = taskId?.let { tool.string("task_state") ?: "running" }
         val status = when (taskState) {
             null -> when (tool.string("status")?.lowercase()) {
-                "completed", "succeeded", "success" -> ToolStatus.SUCCESS
-                "failed", "cancelled", "canceled", "error", "denied", "interrupted" -> ToolStatus.FAILED
+                "completed", "succeeded", "success", "info" -> ToolStatus.SUCCESS
+                "failed", "error", "denied", "interrupted" -> ToolStatus.FAILED
+                "cancelled", "canceled", "declined" -> ToolStatus.CANCELLED
                 else -> ToolStatus.RUNNING
             }
             "running" -> ToolStatus.RUNNING
@@ -195,7 +222,7 @@ object DesktopMessageMapper {
             "running" -> "后台运行中"
             "cancelled" -> "已停止"
             "interrupted" -> "已中断"
-            else -> null
+            else -> if (tool.string("status")?.lowercase() == "declined") "已拒绝" else null
         }
         val subagent = name == "spawn_agent" || name == "followup_agent"
         val agentId = tool.string("agent_id") ?: resultJson?.string("agent_id")?.takeIf { subagent }
@@ -204,18 +231,39 @@ object DesktopMessageMapper {
         val question = if (name == DesktopUserQuestions.TOOL_NAME) {
             userQuestionSummary(tool, resultJson, status, taskState)
         } else null
+        val changes = DesktopRemoteService.parseFileChanges(tool["changes"])
+        val todos = if (name == "agent_todo") tool.string("detail")?.lines() else null
+        // 外部 Agent 的结果是包在 JSON 里的原样输出。
+        val output = if (resultJson?.bool("plain") == true) {
+            listOfNotNull(
+                resultJson.string("content")?.takeIf { it.isNotBlank() },
+                resultJson.int("exit_code")?.takeIf { it != 0 }?.let { "退出码 $it" },
+            ).joinToString("\n")
+        } else null
         return MessageFragment.ToolCall(
             id = "$messageId:tool:$toolId",
             name = name,
             status = question?.status ?: status,
-            label = if (question != null) "问答记录" else agentLabel?.let { "子 Agent · $it" } ?: tool.string("label")?.takeIf { it.isNotBlank() }
+            label = if (question != null) "问答记录" else agentLabel?.let { "子代理 · $it" } ?: tool.string("label")?.takeIf { it.isNotBlank() }
                 ?: tool.string("summary")?.takeIf { it.isNotBlank() },
             argsJson = tool.string("arguments_json"),
-            resultPreview = question?.detail ?: task?.takeIf { it.isNotBlank() }?.let { "**任务**\n\n$it" } ?: result ?: tool.string("detail"),
-            provider = tool.string("provider"),
+            resultPreview = question?.detail ?: task?.takeIf { it.isNotBlank() }?.let { "**任务**\n\n$it" }
+                ?: output ?: result ?: tool.string("detail"),
+            provider = when {
+                changes.isNotEmpty() -> changesSummary(changes)
+                todos != null -> "${todos.count { it.startsWith('✓') }}/${todos.size}"
+                else -> tool.string("provider")
+            },
             statusLabel = question?.statusLabel ?: statusLabel,
             agentId = agentId,
+            changes = changes,
+            plainResult = output != null || todos != null,
         )
+    }
+
+    private fun changesSummary(changes: List<FileChange>): String {
+        val name = changes.singleOrNull()?.let { it.movedTo ?: it.path } ?: "${changes.size} 个文件"
+        return "$name  +${changes.sumOf { it.added }} −${changes.sumOf { it.removed }}"
     }
 
     private data class QuestionSummary(val status: ToolStatus, val statusLabel: String, val detail: String)
@@ -236,7 +284,7 @@ object DesktopMessageMapper {
                 val question = byId[answer.id]
                 val value = when (answer.status) {
                     UserQuestionAnswerStatus.SKIPPED -> "已跳过"
-                    UserQuestionAnswerStatus.DELEGATED -> "交给 MolaGPT 决定"
+                    UserQuestionAnswerStatus.DELEGATED -> "交给 ${resultJson.string("agent") ?: "MolaGPT"} 决定"
                     UserQuestionAnswerStatus.ANSWERED -> {
                         val parts = ArrayList<String>()
                         if (answer.selectedLabels.isNotEmpty()) parts += answer.selectedLabels.joinToString("、")
@@ -317,6 +365,18 @@ object DesktopMessageMapper {
         }
         return refs.ifEmpty { null }
     }
+
+    /** 回答交付的文件，内容点开时才向电脑取。 */
+    private fun files(messageId: String, message: JsonObject): List<MessageFragment.FileCard> =
+        (message["files"] as? JsonArray).orEmpty().mapNotNull { item ->
+            val file = item as? JsonObject ?: return@mapNotNull null
+            val fileId = file.string("id") ?: return@mapNotNull null
+            val name = file.string("name") ?: return@mapNotNull null
+            MessageFragment.FileCard(
+                "$messageId:f:$fileId",
+                FileInfo(id = fileId, name = name, sizeBytes = file.long("size"), label = file.string("label")),
+            )
+        }
 
     private fun attachments(messageId: String, meta: JsonObject): List<Attachment> =
         (meta["attachments"] as? JsonArray).orEmpty().mapIndexedNotNull { index, item ->

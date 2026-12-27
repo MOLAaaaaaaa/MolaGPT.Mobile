@@ -112,14 +112,26 @@ data class RemoteApproval(
     val capabilities: List<String>,
     val options: List<String>,
     val createdAtMs: Long,
+    /** 外部 Agent 要修改的文件。 */
+    val changes: List<FileChange> = emptyList(),
+    /** 「本对话内允许…」的完整文案；没有时用通用文案。 */
+    val sessionGrant: String? = null,
+    /** 命令或参数过长，只发来了开头。 */
+    val clipped: Boolean = false,
+    /** 拒绝时可以附说明，对方据此继续。 */
+    val acceptsNote: Boolean = false,
 ) {
     val isPython: Boolean get() = kind == "python"
+    val isAgent: Boolean get() = kind.startsWith("agent_")
+    val isPlan: Boolean get() = kind == "agent_plan"
 }
 
 object RemoteApprovalDecision {
     const val ONCE = "once"
     const val SESSION = "session"
     const val DENY = "deny"
+    const val PLAN = "plan"
+    const val PLAN_AUTO = "plan_auto"
 }
 
 enum class DesktopLinkState { Disconnected, Connecting, Connected }
@@ -133,7 +145,7 @@ data class RemoteSettings(
     val modelId: String,
     val model: String,
     val provider: String,
-    /** `work` 或 `byok`。 */
+    /** `work`、`byok` 或 `agent`。 */
     val family: String,
     val networkAvailable: Boolean,
     val networkOn: Boolean,
@@ -146,8 +158,16 @@ data class RemoteSettings(
     /** 电脑能收的附件；旧版电脑不收附件，为 null。 */
     val attachments: RemoteAttachmentRules? = null,
     val approval: RemoteApprovalMode? = null,
+    val agentControls: Boolean = false,
+    val plan: Boolean = false,
+    val canBranch: Boolean = false,
 ) {
-    val familyLabel: String get() = if (family == "work") "Work" else "BYOK"
+    val isAgent: Boolean get() = family == REMOTE_FAMILY_AGENT
+
+    val familyLabel: String get() = if (isAgent) "Agent" else "MolaGPT"
+
+    /** 回答者的名字：外部 Agent 用它自己的名字，其内部模型另行选择。 */
+    val speaker: String get() = if (isAgent) provider else model
 
     /** 交给输入区的模型：能力按电脑给的来。 */
     fun composerModel(): ProviderModel {
@@ -179,21 +199,31 @@ data class RemoteApprovalMode(
     val autoSelectable: Boolean,
     val reviewModel: String?,
     val reviewMissing: String?,
+    /** 只作用于当前对话；为 false 时作用于电脑上的所有对话。 */
+    val perConversation: Boolean = false,
 ) {
     val label: String get() = when (mode) {
         "auto" -> "自动审批"
-        "full" -> "完全访问"
+        "full" -> "完全权限"
         else -> "按需审批"
     }
 }
 
-/** 电脑上可切换到的模型，按服务商分组。 */
+/** 外部 Agent（Claude Code / Codex）的 family。 */
+const val REMOTE_FAMILY_AGENT = "agent"
+
+/** 预览消息的原文字数，或仅问答工具被截短时的 question。 */
+const val REMOTE_PREVIEW_KEY = "desktopTruncated"
+
+/** 电脑上可切换到的模型，按服务商分组；外部 Agent 自成一组，[models] 是它内部的模型。 */
 data class RemoteModelGroup(
     val providerId: String,
     val provider: String,
     val family: String,
     val models: List<RemoteModelChoice>,
-)
+) {
+    val isAgent: Boolean get() = family == REMOTE_FAMILY_AGENT
+}
 
 data class RemoteModelChoice(val id: String, val label: String)
 
@@ -212,8 +242,15 @@ data class RemoteAttachmentRules(val images: Boolean, val files: Boolean)
  */
 data class RemotePersona(val id: String, val name: String, val preview: String = "")
 
-/** 电脑上可用来新建对话的项目。 */
-data class RemoteProject(val id: String, val name: String)
+/**
+ * 电脑上可用来新建对话的项目。
+ *
+ * @property source 外部 Agent 自己记录、电脑尚未添加的项目注明来自哪个 Agent；用到时电脑才添加。
+ */
+data class RemoteProject(val id: String, val name: String, val source: String? = null)
+
+/** 在电脑终端里开始的一个外部 Agent 会话，可作为对话接续。 */
+data class RemoteAgentSession(val id: String, val title: String, val updatedAtMs: Long)
 
 /** 在电脑上新建对话时的初始设置，见协议文档 §5.8。 */
 data class RemoteDraftDefaults(

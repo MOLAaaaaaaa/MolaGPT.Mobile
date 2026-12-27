@@ -46,6 +46,17 @@ import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.material.icons.outlined.CollectionsBookmark
 import androidx.compose.material.icons.outlined.Slideshow
 import androidx.compose.material3.CircularProgressIndicator
@@ -148,8 +159,8 @@ fun Composer(
     onCancelEdit: () -> Unit = {},
     /** BYOK：打开当前模型的推理参数编辑页；MolaGPT 传 null。 */
     onOpenModelReasoningSettings: (() -> Unit)? = null,
-    /** 发送键左侧的上下文用量环；没有时不占位。 */
-    contextGauge: (@Composable () -> Unit)? = null,
+    /** 发送键左侧的上下文用量或远程审批模式。 */
+    beforeSend: (@Composable () -> Unit)? = null,
     /** 浮在消息列表上方时用玻璃底。 */
     glass: Boolean = false,
     /** 附件入口；电脑不收附件时隐藏。 */
@@ -160,9 +171,14 @@ fun Composer(
     holdSendForAttachments: Boolean = false,
     /** 工具行（角色、记忆、网络访问、推理）；拿不到可调设置时整行不显示。 */
     showTools: Boolean = true,
+    /** 外部 Agent 的网络由它自己管理，不显示开关。 */
+    showNetworkChip: Boolean = true,
     extraTools: (@Composable () -> Unit)? = null,
-    /** 生成中仍可发送：输入内容加入当前回答，输入框为空时才显示停止。 */
+    /** 生成中允许发送文本，保留独立的停止键。 */
     sendWhileStreaming: Boolean = false,
+    onQueue: ((String) -> Unit)? = null,
+    queueDefault: Boolean = false,
+    onSetQueueDefault: ((Boolean) -> Unit)? = null,
     /** 推理面板的「查看请求参数」，见 [ReasoningSheet]。 */
     showReasoningWireDetail: Boolean = true,
     /** 发送失败后放回输入框的原文；输入框已有新内容时不覆盖。 */
@@ -214,11 +230,12 @@ fun Composer(
     LaunchedEffect(sendEnabled, text.isNotEmpty()) {
         if (sendEnabled && text.isNotEmpty() && voice?.recording == null) voice?.voiceMode = false
     }
+    var restoredRevision by rememberSaveable { mutableStateOf<Long?>(null) }
     LaunchedEffect(restoreDraft?.revision) {
         val draft = restoreDraft ?: return@LaunchedEffect
-        if (text.isBlank()) {
-            localText = draft.text
-        }
+        if (restoredRevision == draft.revision) return@LaunchedEffect
+        restoredRevision = draft.revision
+        localText = if (text.isBlank()) draft.text else draft.text + "\n\n" + text
     }
     val hasReadyAttachment = pendingAttachments.any { it.isReadyToSend }
     val attachmentsUnsettled = holdSendForAttachments && pendingAttachments.any { !it.isReadyToSend }
@@ -248,10 +265,21 @@ fun Composer(
     // 网络访问（搜索/网页）：MolaGPT 始终可用；BYOK 需模型支持工具调用。
     val networkEnabled = if (isByok) byokToolEnabled else toolsEnabled
 
-    fun submit() {
-        if (canSend) {
-            onSend(text.trim())
+    val canGuide = isStreaming && sendWhileStreaming && canSend
+    val canQueue = canGuide && onQueue != null
+    val queueFirst = canQueue && queueDefault
+    var sendMenu by remember(canQueue) { mutableStateOf(false) }
+    fun submit(queue: Boolean = queueFirst) {
+        if (canSend && (!isStreaming || canGuide)) {
+            (if (queue && onQueue != null) onQueue else onSend)(text.trim())
             if (draftText == null) localText = ""
+        }
+    }
+
+    if (canQueue && sendMenu) {
+        SendModeSheet(queueFirst, onSetQueueDefault, onDismiss = { sendMenu = false }) {
+            sendMenu = false
+            submit(it)
         }
     }
 
@@ -337,13 +365,15 @@ fun Composer(
                         onClick = { onSetMemory(!memoryEnabled) },
                     )
                 }
-                val webOn = enabledTools.network || enabledTools.steelBrowser
-                ToolChip(
-                    label = if (isByok) "网络访问" else "联网搜索",
-                    checked = webOn,
-                    enabled = networkEnabled,
-                    onClick = { onSetWebAccess(!webOn) },
-                )
+                if (showNetworkChip) {
+                    val webOn = enabledTools.network || enabledTools.steelBrowser
+                    ToolChip(
+                        label = if (isByok) "网络访问" else "联网搜索",
+                        checked = webOn,
+                        enabled = networkEnabled,
+                        onClick = { onSetWebAccess(!webOn) },
+                    )
+                }
                 if (showThinking) {
                     val toggleOnly = effortLevels.isEmpty()
                     val alwaysOn = thinkingConfig != null &&
@@ -419,6 +449,13 @@ fun Composer(
                             .onGloballyPositioned { regions.field = it.boundsInWindow() }
                             .onFocusChanged { if (it.isFocused && voice?.setupOpen == true) voice.setupOpen = false }
                             .focusRequester(inputFocus)
+                            .onPreviewKeyEvent {
+                                if (!canQueue || !it.isAltPressed || it.isShiftPressed || it.key != Key.Enter) false
+                                else {
+                                    if (it.type == KeyEventType.KeyDown) submit(!queueFirst)
+                                    true
+                                }
+                            }
                             .heightIn(min = 48.dp, max = 126.dp)
                             .padding(horizontal = 4.dp, vertical = 2.dp),
                         textStyle = MaterialTheme.typography.bodyLarge.copy(color = colorScheme.onSurface),
@@ -441,7 +478,6 @@ fun Composer(
                                     Text(
                                         text = when {
                                             isEditing -> "修改输入..."
-                                            isStreaming && sendWhileStreaming -> "补充消息..."
                                             slidesModeLabel != null -> "描述演示文稿的主题和要求…"
                                             voice != null -> "发消息"
                                             else -> "输入消息..."
@@ -493,7 +529,7 @@ fun Composer(
                         )
                     }
                 }
-                contextGauge?.invoke()
+                beforeSend?.invoke()
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (voice != null) {
                         RoundIconButton(
@@ -530,8 +566,16 @@ fun Composer(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (voice != null) Spacer(Modifier.width(6.dp))
+                            if (canGuide) {
+                                RoundIconButton(
+                                    icon = Icons.Filled.Stop, contentDescription = "停止生成",
+                                    selected = true, containerColor = colorScheme.error, contentColor = colorScheme.onError,
+                                    onClick = onStop,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
                             Crossfade(
-                                targetState = isStreaming && !(sendWhileStreaming && canSend),
+                                targetState = isStreaming && !canGuide,
                                 animationSpec = MolaMotion.effects(),
                                 label = "sendStop",
                             ) { streaming ->
@@ -546,8 +590,9 @@ fun Composer(
                                     )
                                 } else {
                                     RoundIconButton(
-                                        icon = Icons.AutoMirrored.Filled.Send,
-                                        contentDescription = if (isStreaming) "补充消息" else "发送",
+                                        icon = if (queueFirst) Icons.Filled.Schedule else Icons.AutoMirrored.Filled.Send,
+                                        onLongClick = if (canQueue) ({ sendMenu = true }) else null,
+                                        contentDescription = if (!isStreaming) "发送" else if (queueFirst) "加入队列" else "插队引导",
                                         selected = canSend,
                                         enabled = canSend,
                                         containerColor = if (canSend) colorScheme.primary else colorScheme.surfaceVariant,
@@ -792,5 +837,41 @@ private fun PersonaChip(
             modifier = Modifier.size(16.dp),
             tint = cs.primary,
         )
+    }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+private fun SendModeSheet(
+    queueFirst: Boolean,
+    onSetDefault: ((Boolean) -> Unit)?,
+    onDismiss: () -> Unit,
+    onSend: (Boolean) -> Unit,
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
+        for (queue in listOf(false, true)) {
+            DropdownMenuItem(
+                text = {
+                    Column {
+                        Text(if (queue) "加入队列" else "插队引导")
+                        Text(
+                            if (queue) "当前任务结束后按顺序发送" else "优先交给当前任务处理",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                leadingIcon = { Icon(if (queue) Icons.Filled.Schedule else Icons.AutoMirrored.Filled.Send, null) },
+                trailingIcon = { if (queue == queueFirst) Icon(Icons.Filled.Check, "默认", tint = MaterialTheme.colorScheme.primary) },
+                onClick = { onSend(queue) },
+            )
+        }
+        if (onSetDefault != null) {
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text(if (queueFirst) "各端默认改为「插队引导」" else "各端默认改为「加入队列」") },
+                leadingIcon = { Icon(Icons.Filled.Settings, null) },
+                onClick = { onDismiss(); onSetDefault(!queueFirst) },
+            )
+        }
     }
 }

@@ -15,7 +15,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
@@ -42,10 +44,17 @@ internal fun RemoteProjectControl(
     selected: RemoteProject?,
     enabled: Boolean,
     onSelect: (projectId: String?) -> Unit,
+    compact: Boolean = true,
 ) {
     var showSheet by remember { mutableStateOf(false) }
-    ToolChip(
-        label = selected?.name ?: "项目",
+    if (!compact && selected != null) {
+        TextButton(onClick = { showSheet = true }, enabled = enabled) {
+            Text(selected.name, modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall)
+            Icon(Icons.Filled.ArrowDropDown, contentDescription = "切换项目")
+        }
+    } else ToolChip(
+        label = selected?.name ?: "选择项目",
+        limitLabel = true,
         checked = selected != null,
         enabled = enabled,
         onClick = { showSheet = true },
@@ -89,6 +98,10 @@ internal fun RemoteProjectControl(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
+                        project?.source?.let {
+                            Spacer(Modifier.width(12.dp))
+                            Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                         Spacer(Modifier.width(12.dp))
                         RadioButton(selected = current, onClick = null)
                     }

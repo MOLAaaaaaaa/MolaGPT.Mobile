@@ -18,7 +18,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +35,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.molagpt.app.core.model.FileInfo
@@ -202,25 +207,40 @@ private fun SourceRow(
     }
 }
 
-/** 文件卡片片段。 */
+/** 文件卡片片段。[progress] 不为空时正在下载。 */
 @Composable
-fun FileCardView(file: FileInfo, modifier: Modifier = Modifier) {
+fun FileCardView(file: FileInfo, modifier: Modifier = Modifier, progress: Float? = null, onClick: (() -> Unit)? = null) {
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
             .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column {
-            Text(file.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val sub = buildString {
-                file.mimeType?.let { append(it) }
-                file.sizeBytes?.let { if (isNotEmpty()) append(" · "); append(formatSize(it)) }
-            }
+        Column(Modifier.weight(1f)) {
+            Text(file.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+            val sub = listOfNotNull(file.label ?: file.mimeType, file.sizeBytes?.let(::formatSize)).joinToString(" · ")
             if (sub.isNotBlank()) {
                 Text(sub, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        }
+        if (progress != null) {
+            Spacer(Modifier.width(12.dp))
+            CircularProgressIndicator(
+                progress = { progress },
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(18.dp).semantics { contentDescription = "正在下载" },
+            )
+        } else if (onClick != null) {
+            Spacer(Modifier.width(12.dp))
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
         }
     }
 }

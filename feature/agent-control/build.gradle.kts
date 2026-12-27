@@ -31,6 +31,7 @@ dependencies {
     implementation(project(":core:markdown"))
     implementation(project(":feature:chat"))
     implementation(project(":feature:file"))
+    implementation(project(":feature:webview"))
 
     implementation(libs.bundles.compose)
     implementation(libs.androidx.compose.material.icons.extended)

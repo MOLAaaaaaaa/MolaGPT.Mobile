@@ -13,6 +13,8 @@ data class FileInfo(
     val localPath: String? = null,
     val sandboxPath: String? = null,
     val uploadStatus: UploadStatus = UploadStatus.PENDING,
+    /** 给用户看的类型，如「PDF 文档」；没有时显示 [mimeType]。 */
+    val label: String? = null,
 )
 
 enum class UploadStatus {

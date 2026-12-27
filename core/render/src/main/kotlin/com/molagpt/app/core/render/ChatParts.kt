@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -96,6 +97,7 @@ fun ToolChip(
     trailingIcon: ImageVector? = null,
     role: Role = Role.Checkbox,
     accentColor: Color? = null,
+    limitLabel: Boolean = false,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(50)
@@ -152,6 +154,8 @@ fun ToolChip(
         }
         Text(
             text = label,
+            modifier = if (limitLabel) Modifier.widthIn(max = 115.dp) else Modifier,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             color = contentColor,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Medium,
@@ -174,6 +178,7 @@ fun RoundIconButton(
     enabled: Boolean = true,
     containerColor: Color? = null,
     contentColor: Color? = null,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -200,11 +205,13 @@ fun RoundIconButton(
             .clip(CircleShape)
             .background(animatedContainer)
             .border(1.dp, colorScheme.outline.copy(alpha = 0.12f), CircleShape)
-            .clickable(
+            .combinedClickable(
                 enabled = enabled,
                 role = Role.Button,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = ripple(),
+                onLongClick = onLongClick,
+                onLongClickLabel = if (onLongClick != null) "选择发送方式" else null,
                 onClick = onClick,
             ),
         contentAlignment = Alignment.Center,

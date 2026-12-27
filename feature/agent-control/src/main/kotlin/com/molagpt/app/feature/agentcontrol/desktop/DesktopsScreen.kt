@@ -28,7 +28,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
@@ -73,19 +72,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.molagpt.app.core.model.DesktopConversation
 import com.molagpt.app.core.render.MolaScaffold
 import com.molagpt.app.core.render.MolaTopBar
-import com.molagpt.app.feature.agentcontrol.MonitorIcon
-import com.molagpt.app.feature.agentcontrol.Pill
-import com.molagpt.app.feature.agentcontrol.agentPalette
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 
-/** 「电脑」页：开启了远控的电脑与它们最近的对话；外部 Agent（Claude Code / Codex）在最下面。 */
+/** 「电脑」页：开启了远控的电脑与它们最近的对话。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DesktopsScreen(
     vm: DesktopsViewModel,
     onOpenConversation: (machineId: String, conversationId: String) -> Unit,
-    onOpenExternalAgents: () -> Unit,
     onExit: () -> Unit,
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
@@ -162,7 +157,7 @@ fun DesktopsScreen(
                 item(key = "conversations:" + row.info.machineId) {
                     val conversations = row.info.conversations
                     if (conversations.isEmpty()) {
-                        Hint("暂无 Work / BYOK 对话")
+                        Hint("暂无对话")
                     } else {
                         ConversationGroup(
                             conversations = conversations,
@@ -174,29 +169,7 @@ fun DesktopsScreen(
                     }
                 }
             }
-            // 首次加载完再放：否则列表开头只有它，电脑与对话插到它前面时，
-            // LazyColumn 按 key 保持首个可见项，页面会停在最底部。
-            if (state.loaded) item(key = "external") {
-                Surface(
-                    onClick = onOpenExternalAgents,
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).navigationBarsPadding(),
-                ) {
-                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Claude Code / Codex", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "外部 Agent 会话（实验）",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
+            item(key = "bottom") { Spacer(Modifier.navigationBarsPadding()) }
         }
     }
 
@@ -453,6 +426,7 @@ private fun ConversationGroup(
                         .padding(horizontal = 14.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    com.molagpt.app.core.render.RemoteAgentIcon(conversation.providerLabel, Modifier.padding(end = 10.dp).size(20.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
                             conversation.title,
@@ -471,7 +445,7 @@ private fun ConversationGroup(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (online && conversation.pendingApprovals > 0) {
-                            Pill("等待审批", p.amber, p.amberSoft)
+                            Pill("待审批", p.amber, p.amberSoft)
                         }
                         if (online && conversation.pendingQuestions > 0) {
                             Pill("待回答", p.amber, p.amberSoft)

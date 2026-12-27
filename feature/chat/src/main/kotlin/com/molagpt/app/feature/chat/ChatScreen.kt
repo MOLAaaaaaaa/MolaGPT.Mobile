@@ -234,7 +234,25 @@ fun ChatScreen(
     }
     var subagentPanelOpen by remember(state.sessionId) { mutableStateOf(false) }
     var subagentBatch by remember(state.sessionId) { mutableStateOf<String?>(null) }
-    val subagentLinks = SubagentLinks(serverAgents.map { "server:" + it.batch }.toSet()) {
+    val subagentLinks = SubagentLinks(serverAgents.map { "server:" + it.batch }.toSet(), inlineRow = { ids ->
+        val batch = ids.first().removePrefix("server:")
+        val agents = serverAgents.filter { it.batch == batch }
+        val single = agents.singleOrNull()
+        var now by remember(batch) { mutableStateOf(System.currentTimeMillis()) }
+        LaunchedEffect(single?.running) {
+            while (single?.running == true) {
+                now = System.currentTimeMillis()
+                kotlinx.coroutines.delay(1000)
+            }
+        }
+        SubagentSummary(
+            title = single?.text("label")?.takeIf { it.isNotBlank() } ?: "${agents.size} 个子代理",
+            state = if (single != null) listOfNotNull(single.statusText,
+                single.takeIf { it.text("started_at").isNotEmpty() }?.elapsed(now)).joinToString(" · ")
+                else agents.groupingBy { it.statusText }.eachCount().entries.joinToString(" · ") { "${it.value} 个${it.key}" },
+            running = agents.any { it.running }, failed = agents.any { it.text("status") == "failed" },
+        ) { subagentBatch = batch; subagentPanelOpen = true }
+    }) {
         subagentBatch = it.removePrefix("server:")
         subagentPanelOpen = true
     }
@@ -948,7 +966,7 @@ fun ChatScreen(
                             onOpenByokModelSettings(model.providerId, model.id)
                         }
                     },
-                    contextGauge = contextUsage?.let { usage ->
+                    beforeSend = contextUsage?.let { usage ->
                         {
                             ContextGaugeButton(
                                 usage = usage,

@@ -421,15 +421,6 @@ class SettingsStore(
 
     suspend fun setIsDonorCached(v: Boolean) = edit { it[Keys.IS_DONOR_CACHED] = v }
 
-    /** 已点过"知道了"的命令失败 key（每个只弹一次）；不进 [AppSettings] 流，避免无关订阅方重组。 */
-    suspend fun seenAgentCommandFailureKeys(): Set<String> =
-        dataStore.data.map { it[Keys.SEEN_AGENT_COMMAND_FAILURES] ?: emptySet() }.first()
-
-    suspend fun addSeenAgentCommandFailureKey(key: String) = edit {
-        it[Keys.SEEN_AGENT_COMMAND_FAILURES] =
-            ((it[Keys.SEEN_AGENT_COMMAND_FAILURES] ?: emptySet()) + key).toList().takeLast(100).toSet()
-    }
-
     suspend fun setSkillEnabled(id: String, enabled: Boolean) = edit { p ->
         val disabled = p[Keys.DISABLED_SKILL_IDS] ?: emptySet()
         p[Keys.DISABLED_SKILL_IDS] = if (enabled) disabled - id else disabled + id
@@ -523,7 +514,6 @@ class SettingsStore(
         val RESPONSE_REGEX_RULES = stringPreferencesKey("response_regex_rules")
         val SEEN_OPS_MESSAGE_IDS = stringSetPreferencesKey("seen_ops_message_ids")
         val SEEN_PROMO_IDS = stringSetPreferencesKey("seen_promo_ids")
-        val SEEN_AGENT_COMMAND_FAILURES = stringSetPreferencesKey("seen_agent_command_failure_keys")
         val COMPLETED_TURN_COUNT = longPreferencesKey("completed_turn_count")
         val IS_DONOR_CACHED = booleanPreferencesKey("molagpt_is_donor")
         val STREAM_CLIENT_ID = stringPreferencesKey("stream_client_id")

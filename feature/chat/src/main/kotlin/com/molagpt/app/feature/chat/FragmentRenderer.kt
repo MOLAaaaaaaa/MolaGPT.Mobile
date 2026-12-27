@@ -103,38 +103,9 @@ fun FragmentRenderer(
             val links = LocalSubagentLinks.current
             val agentId = fragment.agentId?.takeIf { it in (links?.available ?: emptySet()) }
             if (fragment.name == "server_subagents") {
-                val colors = MaterialTheme.colorScheme
-                Row(
-                    modifier = modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                        .background(colors.surfaceVariant.copy(alpha = 0.42f))
-                        .clickable(enabled = agentId != null) { agentId?.let { links?.open(it) } }
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (fragment.status == ToolStatus.RUNNING) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = colors.onSurfaceVariant)
-                    } else {
-                        Icon(
-                            Icons.Filled.Groups,
-                            contentDescription = null, modifier = Modifier.size(16.dp),
-                            tint = if (fragment.status == ToolStatus.FAILED) colors.error else colors.onSurfaceVariant,
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = fragment.label ?: "子代理任务",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    fragment.statusLabel?.let {
-                        Text(it, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant.copy(alpha = 0.75f))
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(16.dp))
-                }
+                SubagentSummary(fragment.label ?: "子代理任务", fragment.statusLabel,
+                    fragment.status == ToolStatus.RUNNING, fragment.status == ToolStatus.FAILED, modifier,
+                    agentId?.let { { links?.open(it) } })
             } else Column(modifier) {
                 val actions = LocalServerToolActions.current
                 val scope = rememberCoroutineScope()
@@ -169,11 +140,19 @@ fun FragmentRenderer(
                     onDownload = if (actions != null && fileTicket != null) ({ actions.download(fileTicket, tool.serverTool?.filename.orEmpty()) }) else null,
                 )
                 if (agentId != null && links != null) {
-                    TextButton(onClick = { links.open(agentId) }) { Text("查看子 Agent") }
+                    TextButton(onClick = { links.open(agentId) }) { Text("查看子代理") }
                 }
             }
         }
-        is MessageFragment.FileCard -> FileCardView(fragment.file, modifier)
+        is MessageFragment.FileCard -> {
+            val actions = LocalFileCardActions.current
+            FileCardView(
+                file = fragment.file,
+                modifier = modifier,
+                progress = actions?.progress?.get(fragment.file.id),
+                onClick = actions?.let { { it.open(fragment.file) } },
+            )
+        }
         is MessageFragment.Image -> com.molagpt.app.feature.file.RemoteImage(fragment.url, modifier)
         is MessageFragment.Tip -> androidx.compose.material3.Text(
             text = fragment.text,
@@ -326,3 +305,42 @@ private fun searchQuery(argsJson: String?): String? = runCatching {
             ?.joinToString(" / ")
             ?.takeIf { it.isNotEmpty() }
 }.getOrNull()
+
+@Composable
+fun SubagentSummary(
+    title: String, state: String?, running: Boolean, failed: Boolean,
+    modifier: Modifier = Modifier, onClick: (() -> Unit)?,
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(colors.surfaceVariant.copy(alpha = 0.42f))
+            .clickable(enabled = onClick != null) { onClick?.invoke() }
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (running) {
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = colors.onSurfaceVariant)
+        } else {
+            Icon(
+                Icons.Filled.Groups,
+                contentDescription = null, modifier = Modifier.size(16.dp),
+                tint = if (failed) colors.error else colors.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Medium,
+            color = colors.onSurfaceVariant,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        state?.let {
+            Text(it, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 6.dp))
+        }
+        Spacer(Modifier.width(8.dp))
+        if (onClick != null) Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = colors.onSurfaceVariant, modifier = Modifier.size(16.dp))
+    }
+}

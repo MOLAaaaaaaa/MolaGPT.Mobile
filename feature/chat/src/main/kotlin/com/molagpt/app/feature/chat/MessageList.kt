@@ -72,6 +72,7 @@ import com.molagpt.app.core.model.MessageFragment
 import com.molagpt.app.core.model.MessageStats
 import com.molagpt.app.core.model.MessageStatus
 import com.molagpt.app.core.model.ProviderModel
+import com.molagpt.app.core.model.REMOTE_PREVIEW_KEY
 import com.molagpt.app.core.model.Role
 import com.molagpt.app.core.model.SlidesPresentationSummary
 import com.molagpt.app.core.model.SourceReference
@@ -99,6 +100,8 @@ internal fun MessageList(
     contentPadding: PaddingValues = PaddingValues(12.dp),
     bottomOverlayPadding: Dp = 0.dp,
     onRegenerate: () -> Unit = {},
+    onBranch: ((String) -> Unit)? = null,
+    onLoadFull: ((String) -> Unit)? = null,
     onAccountSecurity: () -> Unit = {},
     onViewUsage: (() -> Unit)? = null,
     onSignIn: () -> Unit = {},
@@ -279,7 +282,8 @@ internal fun MessageList(
     var pendingAnchor by remember { mutableStateOf<SwitcherAnchor?>(null) }
     // 以排好版的行为准触发跟随：行在后台异步排版，按消息变化去滚，滚到的是还没长高的旧布局，
     // 总慢一拍；电脑对话逐字放出时 updatedAt 不变，按消息签名判断则完全不跟。
-    LaunchedEffect(rows, pauseAutoFollow) {
+    // 队列和审批卡也会改变可阅读高度，即使末条回答的内容没有变化。
+    LaunchedEffect(rows, pauseAutoFollow, bottomOverlayPadding) {
         // 编辑期间保留卡片所在的视口，后台回复继续在原对话更新。
         if (pauseAutoFollow) {
             lastSeenMessageId = lastMessage?.messageId
@@ -335,7 +339,7 @@ internal fun MessageList(
             autoFollow = true
             pinnedTurn = -1
             listState.scrollToBottom()
-        } else if (autoFollow) {
+        } else if (autoFollow && !userScrolling) {
             listState.scrollToBottom()
         }
     }
@@ -434,7 +438,12 @@ internal fun MessageList(
                     .padding(top = row.topPaddingDp.dp)
                 when (row) {
                     is MessageListRow.User -> MessageBubble(message = row.message, modifier = rowModifier)
-                    is MessageListRow.Pending -> AssistantPendingText(row.text, rowModifier)
+                    is MessageListRow.Pending -> if (com.molagpt.app.core.render.remoteAgentIcon(row.text) != null) {
+                        androidx.compose.foundation.layout.Row(rowModifier, verticalAlignment = Alignment.CenterVertically) {
+                            com.molagpt.app.core.render.RemoteAgentIcon(row.text, Modifier.padding(end = 6.dp).size(18.dp))
+                            AssistantPendingText(row.text, Modifier)
+                        }
+                    } else AssistantPendingText(row.text, rowModifier)
                     is MessageListRow.ToolGroup -> ToolCallGroupRenderer(row.fragments, rowModifier)
                     is MessageListRow.ProcessTimeline -> CompositionLocalProvider(
                         LocalCitationSources provides row.citationSources,
@@ -494,7 +503,9 @@ internal fun MessageList(
                             "sign_in" -> onSignIn
                             "switch_model" -> onSwitchModel
                             "retry" -> onRegenerate.takeIf {
-                                canRegenerate && messages.lastOrNull { it.role == Role.ASSISTANT }?.messageId == row.messageId
+                                canRegenerate && messages.lastOrNull { it.role == Role.ASSISTANT }?.let {
+                                    it.messageId == row.messageId && it.metadata["remoteAgent"] != "true"
+                                } == true
                             }
                             else -> null
                         }
@@ -540,6 +551,14 @@ internal fun MessageList(
                         }
                     }
                     is MessageListRow.StreamingPlaceholder -> AssistantStreamingPlaceholder(rowModifier)
+                    is MessageListRow.Children -> {
+                        val links = LocalSubagentLinks.current
+                        Column(rowModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val available = row.ids.filter { it in (links?.available ?: emptySet()) }
+                            if (available.isNotEmpty()) links?.inlineRow?.invoke(available)
+                            row.tools.filter { it.agentId !in available }.forEach { FragmentRenderer(it) }
+                        }
+                    }
                     is MessageListRow.Stats -> MessageStatsRow(row.stats, rowModifier, spend)
                     is MessageListRow.Actions -> Box(
                         modifier = rowModifier,
@@ -547,6 +566,10 @@ internal fun MessageList(
                     ) {
                         MessageActionBar(
                             onCopy = { clipboard.setText(AnnotatedString(row.text)) },
+                            showCopy = row.text.isNotBlank(),
+                            preview = row.preview,
+                            onLoadFull = if (onLoadFull != null) ({ onLoadFull(row.messageId) }) else null,
+                            onBranch = if (row.editsAssistant && onBranch != null) ({ onBranch(row.messageId) }) else null,
                             onSelect = if (reader != null && selectableMessages.containsKey(row.messageId)) {
                                 { selectMessage(row.messageId, null) }
                             } else {
@@ -845,11 +868,20 @@ internal sealed interface MessageListRow {
         override val contentType = "stats"
     }
 
+    data class Children(
+        val messageId: String, val ids: List<String>, override val topPaddingDp: Int,
+        val tools: List<MessageFragment.ToolCall> = emptyList(),
+    ) : MessageListRow {
+        override val key = "$messageId:children:${ids.first()}"
+        override val contentType = "children"
+    }
+
     /** 消息下方操作栏（复制 / 编辑 / 重新生成）。 */
     data class Actions(
         val messageId: String,
         val text: String,
         val canRegenerate: Boolean,
+        val preview: String? = null,
         val canEdit: Boolean = false,
         /** 编辑的是助手回答：改写后存成一个新版本，不重新请求模型。 */
         val editsAssistant: Boolean = false,
@@ -908,6 +940,7 @@ private val MessageListRow.ownerMessageId: String?
         is MessageListRow.SlidesCard -> messageId
         is MessageListRow.AssistantText -> messageId
         is MessageListRow.StreamingPlaceholder -> messageId
+        is MessageListRow.Children -> messageId
         is MessageListRow.Stats -> messageId
         is MessageListRow.Actions -> messageId
         is MessageListRow.Retry -> messageId
@@ -961,6 +994,7 @@ internal fun List<ChatMessage>.toMessageRows(
 
     forEach { message ->
         var emittedForMessage = false
+        val preview = message.metadata[REMOTE_PREVIEW_KEY]
 
         fun addMessageRow(row: (Int) -> MessageListRow) {
             addRow(startsMessage = !emittedForMessage, row = row)
@@ -990,6 +1024,7 @@ internal fun List<ChatMessage>.toMessageRows(
                         messageId = message.messageId,
                         text = copyText,
                         canRegenerate = false,
+                        preview = preview,
                         // 已有分支的、以及最后一条用户消息可编辑；中途消息不给入口，
                         // 避免在长对话里误编辑（分支条也只挂在最后被编辑的那条上）。
                         canEdit = canEditUser &&
@@ -1074,7 +1109,23 @@ internal fun List<ChatMessage>.toMessageRows(
             }
         }
 
+        val placed = mutableSetOf<String>()
         while (fragmentIndex < bodyFragments.size) {
+            val dispatch = bodyFragments[fragmentIndex] as? MessageFragment.ToolCall
+            if (dispatch != null && dispatch.isDispatch()) {
+                val tools = mutableListOf<MessageFragment.ToolCall>()
+                while (fragmentIndex < bodyFragments.size) {
+                    val next = bodyFragments[fragmentIndex] as? MessageFragment.ToolCall ?: break
+                    if (!next.isDispatch()) break
+                    if (placed.add(next.agentId!!)) tools += next
+                    fragmentIndex++
+                    if (next.name == "server_subagents") break
+                }
+                if (tools.isNotEmpty()) addMessageRow { top ->
+                    MessageListRow.Children(message.messageId, tools.mapNotNull { it.agentId }, top, tools)
+                }
+                continue
+            }
             val timeline = collectProcessTimeline(bodyFragments, fragmentIndex, message, heldToolId)
             if (timeline != null) {
                 if (timeline.steps.isNotEmpty()) {
@@ -1193,6 +1244,10 @@ internal fun List<ChatMessage>.toMessageRows(
             }
         }
 
+        message.metadata["remoteChildren"]?.lines()?.filterNot { it in placed }?.takeIf { it.isNotEmpty() }?.let { ids ->
+            addMessageRow { top -> MessageListRow.Children(message.messageId, ids, top) }
+        }
+
         // 助手消息（非流式、有内容）下方追加操作栏：复制 + 重新生成（仅最后一条可重新生成）。
         if (message.role == Role.ASSISTANT && message.status != MessageStatus.STREAMING &&
             message.status != MessageStatus.PENDING && emittedForMessage
@@ -1219,13 +1274,14 @@ internal fun List<ChatMessage>.toMessageRows(
                     MessageListRow.Stats(message.messageId, stats, top)
                 }
             }
-            if (copyText.isNotBlank()) {
+            if (copyText.isNotBlank() || preview != null || message.metadata["remoteAgent"] == "true") {
                 addRow(startsMessage = false) { top ->
                     MessageListRow.Actions(
                         messageId = message.messageId,
                         text = copyText,
                         // 开场白是卡里写好的台词，不是模型生成的，「重新生成」对它没有意义
                         // （此时也还没有任何用户消息可供重答）。备选开场白走下面的版本栏切换。
+                        preview = preview,
                         canRegenerate = message.messageId == lastAssistantId && !message.isRoleGreeting,
                         // 只给最新一条回答开编辑口子：改中途的回答不会重新生成后文，
                         // 留在那里的只会是一段和上下文对不上的历史。
@@ -1310,6 +1366,9 @@ internal fun consecutiveWebSearchTools(
 private fun MessageFragment.ToolCall.isWebSearchTool(): Boolean =
     name == "search_web" || name == "web_search"
 
+private fun MessageFragment.ToolCall.isDispatch() =
+    agentId != null && (name == "agent_task" || name == "spawn_agent" || name == "server_subagents")
+
 internal data class CollectedProcessTimeline(
     val firstFragmentId: String,
     val steps: List<ProcessTimelineStep>,
@@ -1333,7 +1392,7 @@ internal fun collectProcessTimeline(
     if (startIndex !in fragments.indices) return null
 
     fun isProcessCore(fragment: MessageFragment): Boolean =
-        fragment is MessageFragment.Thinking || fragment is MessageFragment.ToolCall
+        fragment is MessageFragment.Thinking || fragment is MessageFragment.ToolCall && !fragment.isDispatch()
 
     fun isBodyContent(fragment: MessageFragment): Boolean = when (fragment) {
         is MessageFragment.Text -> !fragment.isVisuallyEmpty()
@@ -1352,7 +1411,7 @@ internal fun collectProcessTimeline(
     // 先前已出现的纯工具调用（例如口播正文后的执行动作）不被后续思考倒吸。
     val startedWithThinking = first is MessageFragment.Thinking
     fun canContinueRun(fragment: MessageFragment): Boolean = when (fragment) {
-        is MessageFragment.ToolCall -> true
+        is MessageFragment.ToolCall -> !fragment.isDispatch()
         is MessageFragment.Thinking -> startedWithThinking
         else -> false
     }

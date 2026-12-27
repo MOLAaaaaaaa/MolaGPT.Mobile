@@ -40,7 +40,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
  * `OnBackPressedDispatcher` 是 **LIFO**：越晚注册的回调越先收到。Compose 里 composition
  * 顺序越靠后／越内层的 `BackHandler` 优先级越高。因此：
  * - 屏幕里若还有别的 `BackHandler`（如「退出会话」），本函数必须写在**它们之后**，否则
- *   键盘弹着时会被那个先抢走。见 `AgentControlScreen` 的调用点注释。
+ *   键盘弹着时会被那个先抢走。
  * - `ModalBottomSheet` 里写在 content lambda 内即可——sheet 自身的关闭回调注册得更早，
  *   天然低一级。
  *

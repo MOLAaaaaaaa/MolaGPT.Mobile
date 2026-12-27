@@ -48,7 +48,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.molagpt.app.core.model.MessageFragment
 import com.molagpt.app.core.model.ToolStatus
+import com.molagpt.app.core.render.FileChangesView
 import com.molagpt.app.core.render.MolaMotion
+import com.molagpt.app.core.render.PlainOutputView
 import com.molagpt.app.core.render.ProcessTimelineContainer
 import com.molagpt.app.core.render.StreamingMarkdownView
 import com.molagpt.app.core.render.TimelineRailStep
@@ -194,7 +196,7 @@ internal fun processTimelineHeader(
             val name = onlyTool.label?.takeIf { it.isNotBlank() } ?: readableToolName(onlyTool.name)
             when (onlyTool.status) {
                 ToolStatus.FAILED -> formatFailedToolLabel(name)
-                ToolStatus.CANCELLED -> if (name.endsWith("停止")) name else "${name}已停止"
+                ToolStatus.CANCELLED -> if (name.endsWith("停止")) name else name + (onlyTool.statusLabel ?: "已停止")
                 else -> formatCompletedSingleToolTitle(onlyTool)
             }
         }
@@ -586,7 +588,7 @@ private fun PureToolUnitRow(
                     ?: "正在${baseToolActionLabel(first)}…"
                 isStopped -> {
                     val base = baseToolActionLabel(first)
-                    if (base.endsWith("停止")) base else "${base}已停止"
+                    if (base.endsWith("停止")) base else base + (first.statusLabel?.takeIf { unit.isCancelled } ?: "已停止")
                 }
                 unit.tools.size == 1 -> formatCompletedSingleToolTitle(first)
                 else -> formatCompletedRepeatedToolTitle(first, unit.tools.size)
@@ -772,6 +774,7 @@ private fun FlatFailedToolRow(step: ProcessTimelineStep.Tool, streaming: Boolean
     val errorText = actionError
         ?: tool.serverTool?.error?.takeIf { it.isNotBlank() }
         ?: if (failed) extractToolErrorSummary(tool) else null
+    val expandable = preview != null || tool.changes.isNotEmpty()
     var detailsOpen by rememberSaveable(step.key) { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -779,7 +782,7 @@ private fun FlatFailedToolRow(step: ProcessTimelineStep.Tool, streaming: Boolean
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .then(if (preview != null) Modifier.clickable { detailsOpen = !detailsOpen } else Modifier)
+                .then(if (expandable) Modifier.clickable { detailsOpen = !detailsOpen } else Modifier)
                 .padding(top = 5.dp, bottom = 5.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -813,7 +816,7 @@ private fun FlatFailedToolRow(step: ProcessTimelineStep.Tool, streaming: Boolean
                     color = if (failed) cs.error else cs.onSurfaceVariant.copy(alpha = 0.72f),
                 )
             }
-            if (preview != null) {
+            if (expandable) {
                 Spacer(Modifier.width(2.dp))
                 Icon(
                     imageVector = Icons.Filled.ExpandMore,
@@ -877,20 +880,12 @@ private fun FlatFailedToolRow(step: ProcessTimelineStep.Tool, streaming: Boolean
                         ) { Text("下载文件") }
                     }
                     if (agentId != null && links != null) {
-                        TextButton(onClick = { links.open(agentId) }) { Text("查看子 Agent") }
+                        TextButton(onClick = { links.open(agentId) }) { Text("查看子代理") }
                     }
                 }
             }
-            AnimatedVisibility(visible = detailsOpen && preview != null) {
-                CompositionLocalProvider(LocalContentColor provides cs.onSurfaceVariant) {
-                    StreamingMarkdownView(
-                        markdown = preview.orEmpty().trim(),
-                        textScale = 0.72f,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 6.dp),
-                    )
-                }
+            AnimatedVisibility(visible = detailsOpen && expandable) {
+                ToolDetail(tool, preview, Modifier.padding(top = 6.dp))
             }
         }
     }
@@ -1045,6 +1040,11 @@ private fun SearchStepRow(step: ProcessTimelineStep.Search, isLast: Boolean) {
     }
 }
 
+/** 单独一次工具调用，样式与回答过程里展开的步骤相同。 */
+@Composable
+fun ToolCallRow(tool: MessageFragment.ToolCall) =
+    GeneralToolStepRow(ProcessTimelineStep.Tool(tool.id, tool), isLast = true, showTitle = true)
+
 @Composable
 private fun GeneralToolStepRow(
     step: ProcessTimelineStep.Tool,
@@ -1126,10 +1126,11 @@ private fun GeneralToolStepRow(
         ?: tool.serverTool?.error?.takeIf { it.isNotBlank() }
         ?: if (failed) extractToolErrorSummary(tool) else null
 
+    val expandable = preview != null || tool.changes.isNotEmpty()
     val primaryText = when {
         showTitle -> title
         subtitle != null -> subtitle
-        preview != null -> "查看详情"
+        expandable -> "查看详情"
         else -> title
     }
 
@@ -1150,7 +1151,7 @@ private fun GeneralToolStepRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(6.dp))
-                .then(if (preview != null) Modifier.clickable { detailsOpen = !detailsOpen } else Modifier)
+                .then(if (expandable) Modifier.clickable { detailsOpen = !detailsOpen } else Modifier)
                 .padding(vertical = 1.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1177,7 +1178,7 @@ private fun GeneralToolStepRow(
                     color = if (failed) cs.error else cs.onSurfaceVariant.copy(alpha = 0.72f),
                 )
             }
-            if (preview != null) {
+            if (expandable) {
                 Spacer(Modifier.width(2.dp))
                 Icon(
                     imageVector = Icons.Filled.ExpandMore,
@@ -1243,24 +1244,48 @@ private fun GeneralToolStepRow(
                     ) { Text("下载文件") }
                 }
                 if (agentId != null && links != null) {
-                    TextButton(onClick = { links.open(agentId) }) { Text("查看子 Agent") }
+                    TextButton(onClick = { links.open(agentId) }) { Text("查看子代理") }
                 }
             }
         }
 
-        AnimatedVisibility(visible = detailsOpen && preview != null) {
-            CompositionLocalProvider(LocalContentColor provides cs.onSurfaceVariant) {
-                StreamingMarkdownView(
-                    markdown = preview.orEmpty().trim(),
-                    textScale = 0.72f,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp),
-                )
-            }
+        AnimatedVisibility(visible = detailsOpen && expandable) {
+            ToolDetail(tool, preview, Modifier.padding(top = 6.dp))
         }
     }
 }
+
+/** 展开后的内容。命令和文件改动原样显示，其余工具的结果按 Markdown 显示。 */
+@Composable
+private fun ToolDetail(tool: MessageFragment.ToolCall, preview: String?, modifier: Modifier = Modifier) {
+    val input = remember(tool.name, tool.argsJson) {
+        when (tool.name) {
+            "agent_command" -> toolArg(tool, "command")?.let { "$ $it" }
+            "agent_tool" -> tool.argsJson?.takeIf { it.isNotBlank() }
+            else -> null
+        }
+    }
+    val output = tool.resultPreview?.takeIf { tool.plainResult && it.isNotBlank() }
+    if (tool.changes.isNotEmpty() || input != null || output != null) {
+        Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (tool.changes.isNotEmpty()) FileChangesView(tool.changes)
+            if (input != null) PlainOutputView(input, wrap = true)
+            if (output != null) PlainOutputView(output)
+        }
+        return
+    }
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant) {
+        StreamingMarkdownView(
+            markdown = preview.orEmpty().trim(),
+            textScale = 0.72f,
+            modifier = modifier.fillMaxWidth(),
+        )
+    }
+}
+
+private fun toolArg(tool: MessageFragment.ToolCall, key: String): String? = runCatching {
+    (timelineToolJson.parseToJsonElement(tool.argsJson.orEmpty()).jsonObject[key] as? JsonPrimitive)?.contentOrNull
+}.getOrNull()
 
 private val timelineToolJson = Json { ignoreUnknownKeys = true }
 

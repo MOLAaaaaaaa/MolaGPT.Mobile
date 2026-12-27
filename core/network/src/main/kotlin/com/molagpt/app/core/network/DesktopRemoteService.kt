@@ -5,6 +5,8 @@ import com.molagpt.app.core.common.Logger
 import com.molagpt.app.core.model.DesktopConversation
 import com.molagpt.app.core.model.DesktopInfo
 import com.molagpt.app.core.model.DesktopLinkState
+import com.molagpt.app.core.model.FileChange
+import com.molagpt.app.core.model.RemoteAgentSession
 import com.molagpt.app.core.model.RemoteApproval
 import com.molagpt.app.core.model.RemoteApprovalMode
 import com.molagpt.app.core.model.RemoteAttachmentRules
@@ -558,18 +560,24 @@ class DesktopRemoteService(
                     RemoteAttachmentRules(images = it.bool("images") == true, files = it.bool("files") == true)
                 },
                 approval = parseApprovalMode(data["approval"] as? JsonObject),
+                agentControls = data.bool("agentControls") == true,
+                plan = data.bool("plan") == true,
+                canBranch = data.bool("canBranch") == true,
             )
         }
 
         fun parseApprovalMode(data: JsonObject?): RemoteApprovalMode? {
             data ?: return null
             val mode = data.string("mode")?.takeIf { it in listOf("approval", "auto", "full") } ?: return null
+            val perConversation = data.string("scope") == "conversation"
             return RemoteApprovalMode(
                 mode = mode,
-                visible = data.bool("visible") == true,
+                // 只作用于当前对话时电脑报的是不显示，留给认不出 scope 的旧版。
+                visible = perConversation || data.bool("visible") == true,
                 autoSelectable = data.bool("autoSelectable") == true,
                 reviewModel = data.string("reviewModel"),
                 reviewMissing = data.string("reviewMissing"),
+                perConversation = perConversation,
             )
         }
 
@@ -601,14 +609,18 @@ class DesktopRemoteService(
                     preview = persona.string("preview").orEmpty(),
                 )
             },
-            projects = (data["projects"] as? JsonArray).orEmpty().mapNotNull { item ->
+            projects = parseProjects(data),
+        )
+
+        fun parseProjects(data: JsonObject, source: String? = null): List<RemoteProject> =
+            (data["projects"] as? JsonArray).orEmpty().mapNotNull { item ->
                 val project = item as? JsonObject ?: return@mapNotNull null
                 RemoteProject(
                     id = project.string("id") ?: return@mapNotNull null,
                     name = project.string("name").orEmpty(),
+                    source = source,
                 )
-            },
-        )
+            }
 
         fun parseApproval(data: JsonObject): RemoteApproval? = RemoteApproval(
             requestId = data.string("requestId") ?: return null,
@@ -623,7 +635,34 @@ class DesktopRemoteService(
             capabilities = (data["capabilities"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull },
             options = (data["options"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull },
             createdAtMs = data.long("createdAtMs") ?: 0,
+            changes = parseFileChanges(data["changes"]),
+            sessionGrant = data.string("sessionGrant"),
+            clipped = data.bool("clipped") == true,
+            acceptsNote = data.bool("note") == true,
         )
+
+        fun parseFileChanges(data: JsonElement?): List<FileChange> =
+            (data as? JsonArray).orEmpty().mapNotNull { item ->
+                val change = item as? JsonObject ?: return@mapNotNull null
+                FileChange(
+                    path = change.string("path") ?: return@mapNotNull null,
+                    movedTo = change.string("movedTo"),
+                    kind = change.string("kind") ?: "update",
+                    added = change.int("added") ?: 0,
+                    removed = change.int("removed") ?: 0,
+                    diff = change.string("diff"),
+                )
+            }
+
+        fun parseAgentSessions(data: JsonObject): List<RemoteAgentSession> =
+            (data["sessions"] as? JsonArray).orEmpty().mapNotNull { item ->
+                val session = item as? JsonObject ?: return@mapNotNull null
+                RemoteAgentSession(
+                    id = session.string("id") ?: return@mapNotNull null,
+                    title = session.string("title").orEmpty(),
+                    updatedAtMs = session.long("updatedAtMs") ?: 0,
+                )
+            }
     }
 }
 

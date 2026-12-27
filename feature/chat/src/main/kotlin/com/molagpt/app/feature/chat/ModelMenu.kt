@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -409,8 +411,15 @@ fun remoteInitialIndex(
     groups: List<RemoteModelGroup>,
     isSelected: (RemoteModelGroup, RemoteModelChoice) -> Boolean,
 ): Int {
+    val (agents, providers) = groups.partition { it.isAgent }
     var index = 0
-    groups.forEach { group ->
+    if (agents.isNotEmpty()) {
+        index += 1
+        val i = agents.indexOfFirst { agent -> agent.models.any { isSelected(agent, it) } }
+        if (i >= 0) return initialIndexFor(index + i)
+        index += agents.size
+    }
+    providers.forEach { group ->
         index += 1
         val i = group.models.indexOfFirst { isSelected(group, it) }
         if (i >= 0) return initialIndexFor(index + i)
@@ -419,7 +428,7 @@ fun remoteInitialIndex(
     return 0
 }
 
-/** 电脑上的 Work / BYOK 模型，按服务商分组。 */
+/** 电脑上的外部 Agent 与 Work / BYOK 模型。Agent 单独一组排在最前，每个只占一行；模型按服务商分组。 */
 fun LazyListScope.remoteModelItems(
     groups: List<RemoteModelGroup>,
     isSelected: (RemoteModelGroup, RemoteModelChoice) -> Boolean,
@@ -427,13 +436,31 @@ fun LazyListScope.remoteModelItems(
     onPick: (RemoteModelGroup, RemoteModelChoice) -> Unit,
 ) {
     val hasSelected = groups.any { group -> group.models.any { isSelected(group, it) } }
-    groups.forEach { group ->
-        item {
-            ModelPickerSectionHeader(if (group.family == "work") "Work" else "BYOK · ${group.provider}")
+    val (agents, providers) = groups.partition { it.isAgent }
+    if (agents.isNotEmpty()) {
+        item { ModelPickerSectionHeader("Agent") }
+        items(agents) { agent ->
+            val current = agent.models.firstOrNull { isSelected(agent, it) }
+            AgentPickerRow(
+                name = agent.provider,
+                selected = current != null,
+                enabled = enabled,
+                onClick = { (current ?: agent.models.firstOrNull())?.let { onPick(agent, it) } },
+            )
         }
+    }
+    if (providers.isNotEmpty()) item { ModelPickerSectionHeader("MolaGPT") }
+    providers.forEach { group ->
         items(group.models) { model ->
             ModelPickerRow(
                 label = model.label,
+                trailing = {
+                    if (group.family != "work") Text(
+                        group.provider, style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 100.dp),
+                    )
+                },
                 selected = isSelected(group, model),
                 enabled = enabled,
                 reserveCheckSlot = hasSelected,
@@ -443,7 +470,43 @@ fun LazyListScope.remoteModelItems(
     }
 }
 
-/** 点开一台电脑后的一页：返回行，然后是它的 Work / BYOK 模型。盖在首页上，自身不让触摸漏下去。 */
+/** 外部 Agent 的一行：带图标底块，比模型行高，与模型区分开。它内部的模型在输入区选。 */
+@Composable
+private fun AgentPickerRow(name: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val alpha = if (enabled) 1f else 0.38f
+    Row(
+        modifier = Modifier
+            .pickerItem()
+            .then(if (selected) Modifier.background(cs.primary.copy(alpha = 0.12f)) else Modifier)
+            .selectable(selected = selected, enabled = enabled, onClick = onClick)
+            .heightIn(min = 50.dp)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(cs.primary.copy(alpha = 0.10f * alpha)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (com.molagpt.app.core.render.remoteAgentIcon(name) != null)
+                com.molagpt.app.core.render.RemoteAgentIcon(name, Modifier.size(23.dp))
+            else Icon(Icons.Filled.Terminal, contentDescription = null, tint = cs.primary.copy(alpha = alpha), modifier = Modifier.size(18.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Text(
+            name,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) cs.primary else cs.onSurface.copy(alpha = alpha),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (selected) Icon(Icons.Filled.Check, contentDescription = null, tint = cs.primary, modifier = Modifier.size(16.dp))
+    }
+}
+
+/** 点开一台电脑后的一页：返回行，然后是它的 Agent 与 Work / BYOK 模型。盖在首页上，自身不让触摸漏下去。 */
 @Composable
 fun DesktopModelMenuPage(
     target: DesktopRunTarget,
@@ -467,7 +530,7 @@ fun DesktopModelMenuPage(
                 when {
                     state == null || state.loading -> item { ModelPickerMessage("正在读取电脑上的模型…") }
                     state.error != null -> item { ModelPickerMessage("${state.error} · 点此重试", onRetry) }
-                    groups.isEmpty() -> item { ModelPickerMessage("电脑上没有可用的 Work / BYOK 模型") }
+                    groups.isEmpty() -> item { ModelPickerMessage("电脑上没有可用的模型或 Agent") }
                     else -> remoteModelItems(groups, selected, enabled = true, onPick = onPick)
                 }
             }

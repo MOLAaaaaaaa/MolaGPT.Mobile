@@ -4,8 +4,6 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
-import com.molagpt.app.AgentNotificationController
-import com.molagpt.app.AgentNotificationMonitor
 import com.molagpt.app.DesktopNotificationMonitor
 import com.molagpt.app.NotificationController
 import com.molagpt.app.StreamForegroundService
@@ -22,7 +20,6 @@ import com.molagpt.app.core.model.WebSearchProvider
 import com.molagpt.app.core.model.webSearchApiKeyKey
 import com.molagpt.app.core.network.AltchaSolver
 import com.molagpt.app.core.network.AccountStatusCache
-import com.molagpt.app.core.network.AgentControlService
 import com.molagpt.app.core.network.DesktopRemoteService
 import com.molagpt.app.core.network.RemotePair
 import com.molagpt.app.core.network.RemotePairStore
@@ -510,24 +507,6 @@ class AppContainer(
     )
 
     /**
-     * Agent 控制 relay 客户端——手机遥控桌面 Claude Code / Codex 会话。复用登录**长 JWT**
-     * （免 ALTCHA/短 token），连 `agent_*.php` 中继。详见 :core:network AgentControlService。
-     */
-    val agentControlService = AgentControlService(
-        http = http,
-        dispatchers = dispatchers,
-        jwtProvider = { credentialStore.jwt },
-        deviceIdProvider = { agentDeviceId },
-        deviceNameProvider = { agentDeviceName },
-        pendingDirectory = {
-            credentialStore.username?.let { user ->
-                val key = java.security.MessageDigest.getInstance("SHA-256").digest(user.toByteArray()).joinToString("") { "%02x".format(it) }
-                java.io.File(appContext.noBackupFilesDir, "agent-pending/$key")
-            }
-        },
-    )
-
-    /**
      * 手机远控电脑上的 MolaGPT 对话（Work / BYOK）。与每台电脑的配对密钥按账号加密存在
      * CredentialStore；最后看到的电脑列表和对话快照存在 noBackupFilesDir，供打开时先显示、电脑离线时查看。
      */
@@ -733,14 +712,8 @@ class AppContainer(
     /** 当前可见会话 id（ChatHost 维护），用于完成通知抑制。 */
     val foregroundSessionId = MutableStateFlow<String?>(null)
 
-    /** 当前可见的远程 Agent 会话 id，用于 Agent 通知抑制。 */
-    val foregroundAgentSessionId = MutableStateFlow<String?>(null)
-
     /** 通知/深链请求打开的会话；ChatHost 消费后清空。 */
     val pendingOpenSessionId = MutableStateFlow<String?>(null)
-
-    /** Agent 通知请求打开的远程会话；AgentControl 路由消费后清空。 */
-    val pendingOpenAgentSessionId = MutableStateFlow<String?>(null)
 
     /** 正在等用户回答提问的官方会话。 */
     val awaitingSessions: Flow<Set<String>> = molaGptChatService.questions
@@ -758,21 +731,6 @@ class AppContainer(
         foregroundSessionId = { foregroundSessionId.value },
         foregroundImageTaskId = { foregroundImageTaskId.value },
         awaitingSessions = awaitingSessions,
-    )
-
-    private val agentNotificationController = AgentNotificationController(
-        context = appContext,
-        appForeground = { appForeground.value },
-        foregroundAgentSessionId = { foregroundAgentSessionId.value },
-    )
-
-    internal val agentNotificationMonitor = AgentNotificationMonitor(
-        service = agentControlService,
-        controller = agentNotificationController,
-        scope = applicationScope,
-        notifyEnabled = { currentSettings.completionNotify },
-        isAuthenticated = { !credentialStore.jwt.isNullOrBlank() },
-        appForeground = { appForeground.value },
     )
 
     /** 当前可见的电脑对话（machineId/conversationId），用于提醒抑制。 */
@@ -799,7 +757,6 @@ class AppContainer(
     fun setAppForeground(value: Boolean) {
         val wasBackground = !appForeground.value
         appForeground.value = value
-        agentNotificationMonitor.onAppForegroundChanged()
         // 回到前台时看一眼记忆整理该不该跑。这是「距上次超过间隔」那条阈值的检查点，
         // 覆盖「聊两句就放下手机」——那种会话永远攒不够回合数，只靠回合阈值会永远学不到。
         // Android 的 Doze / WorkManager 约束下做不到可靠的后台定时，何况用的是用户自己的 key，
@@ -817,17 +774,9 @@ class AppContainer(
         if (expected.canSync) applicationScope.launch { syncEngine.syncIfStale(expected) }
     }
 
-    fun setForegroundAgentSession(sessionId: String?) {
-        foregroundAgentSessionId.value = sessionId
-    }
-
     /** 通知点击/深链：请求 UI 打开指定会话。 */
     fun requestOpenConversation(sessionId: String?) {
         if (!sessionId.isNullOrBlank()) pendingOpenSessionId.value = sessionId
-    }
-
-    fun requestOpenAgentSession(sessionId: String?) {
-        if (!sessionId.isNullOrBlank()) pendingOpenAgentSessionId.value = sessionId
     }
 
     init {

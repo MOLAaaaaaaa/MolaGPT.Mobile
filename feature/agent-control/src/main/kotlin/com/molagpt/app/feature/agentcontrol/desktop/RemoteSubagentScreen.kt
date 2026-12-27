@@ -55,6 +55,7 @@ import com.molagpt.app.core.render.MolaScaffold
 import com.molagpt.app.core.render.MolaBottomEdge
 import com.molagpt.app.core.render.MolaTopBar
 import com.molagpt.app.feature.chat.FragmentRenderer
+import com.molagpt.app.feature.chat.ToolCallRow
 import com.molagpt.app.feature.chat.topBarOverlap
 
 @Composable
@@ -62,7 +63,7 @@ internal fun RemoteAgentRow(agent: RemoteAgent, now: Long, onClick: () -> Unit) 
     com.molagpt.app.core.render.SubagentTaskRow(
         title = agent.label, status = RemoteTasks.statusText(agent.status), running = agent.isRunning,
         failed = agent.status == "failed", subtitle = agentSubtitle(agent, now),
-        action = agent.currentAction, failure = agent.failure, onClick = onClick,
+        action = agent.currentAction.takeIf { agent.isRunning }, failure = agent.failure, onClick = onClick,
     )
 }
 
@@ -121,7 +122,7 @@ internal fun RemoteAgentDetailScreen(
                 title = {
                     Column {
                         Text(
-                            agent?.label ?: "子 Agent",
+                            agent?.label ?: "子代理",
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -173,6 +174,15 @@ internal fun RemoteAgentDetailScreen(
                     }
                 }
             }
+            if (!page.loading && page.activities.isEmpty()) {
+                item(key = "empty") {
+                    Text(
+                        if (running) "等待子代理回复…" else "暂无回复",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             itemsIndexed(page.activities, key = { _, activity -> activity.id }) { index, activity ->
                 AgentActivityItem(activity, streaming = live && running && index == page.activities.lastIndex, ownerStatus = agent?.status)
             }
@@ -219,7 +229,7 @@ private fun AgentActivityItem(activity: RemoteAgentActivity, streaming: Boolean,
             } else {
                 tool
             }
-            FragmentRenderer(fragment = shown)
+            ToolCallRow(shown)
         }
     }
 }

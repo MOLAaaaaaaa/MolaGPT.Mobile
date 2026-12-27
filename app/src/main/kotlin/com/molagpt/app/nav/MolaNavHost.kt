@@ -58,8 +58,6 @@ import com.molagpt.app.core.render.rememberPageTransitions
 import com.molagpt.app.core.storage.AppSettings
 import com.molagpt.app.core.storage.HistoryIdentity
 import com.molagpt.app.core.storage.SessionRepository
-import com.molagpt.app.feature.agentcontrol.AgentControlScreen
-import com.molagpt.app.feature.agentcontrol.AgentControlViewModel
 import com.molagpt.app.feature.agentcontrol.desktop.DesktopsScreen
 import com.molagpt.app.feature.agentcontrol.desktop.DesktopsViewModel
 import com.molagpt.app.feature.agentcontrol.desktop.RemoteConversationScreen
@@ -116,7 +114,6 @@ import kotlinx.coroutines.flow.map
 private object Routes {
     const val LOGIN = "login"
     const val REAUTHENTICATE = "login/reauthenticate"
-    const val AGENT_LOGIN = "login/agent-control"
     const val CHAT = "chat"
     const val SETTINGS = "settings"
     const val MOLA_ACCOUNT = "mola_account"
@@ -127,7 +124,6 @@ private object Routes {
     const val IMAGE_GALLERY = "image_gallery"
     const val IMAGE_BASE64 = "image_base64"
     const val SLIDES_LIBRARY = "slides_library"
-    const val AGENT_CONTROL = "agent_control"
     const val DESKTOPS = "desktops"
     const val BYOK_PROVIDERS = "byok_providers"
     const val IMAGE_PROVIDERS = "image_providers"
@@ -174,14 +170,7 @@ fun MolaNavHost(
         runCatching { uriHandler.openUri(CommunityUrls.MobileGitHubUrl) }
         Unit
     }
-    val openAgentControl = {
-        val target = if (container.authService.isLoggedIn) Routes.AGENT_CONTROL else Routes.AGENT_LOGIN
-        if (navController.currentDestination?.route != target) {
-            navController.navigate(target) { launchSingleTop = true }
-        }
-    }
-    // 「电脑」页：手机控制电脑上的 MolaGPT 对话；外部 Agent（Claude Code / Codex）从它进入。
-    var loginTarget by remember { mutableStateOf(Routes.AGENT_CONTROL) }
+    // 「电脑」页：手机控制电脑上的 MolaGPT 对话。
     val openDesktops = {
         // 「电脑」页不再要求登录：未登录时显示无账号配对入口与已配对电脑。
         if (navController.currentDestination?.route != Routes.DESKTOPS) {
@@ -219,12 +208,6 @@ fun MolaNavHost(
         val machineId = key.substringBefore('/')
         if (container.authService.isLoggedIn || machineId in container.anonRemoteService.pairedDeviceIds()) {
             openDesktopConversation(machineId, key.substringAfter('/'), "")
-        }
-    }
-    val pendingAgentOpen by container.pendingOpenAgentSessionId.collectAsStateWithLifecycle()
-    LaunchedEffect(pendingAgentOpen) {
-        if (!pendingAgentOpen.isNullOrBlank()) {
-            openAgentControl()
         }
     }
     // 通知、主侧边栏、画廊要打开某个画图任务：确保工作台在最上面，任务由工作台自己接走。
@@ -292,38 +275,6 @@ fun MolaNavHost(
                 onBack = { navController.popBackStack() },
                 modifier = Modifier.fillMaxSize(),
                 requireFreshLogin = true,
-            )
-        }
-
-        page(Routes.AGENT_LOGIN) {
-            val vm: AuthViewModel = viewModel(factory = ViewModelFactories.auth(container))
-            // A notification target must survive a successful login so the Agent
-            // route can select it, but backing out as a guest explicitly abandons it.
-            DisposableEffect(Unit) {
-                onDispose {
-                    if (!container.authService.isLoggedIn) {
-                        container.pendingOpenAgentSessionId.value = null
-                    }
-                }
-            }
-            LoginScreen(
-                viewModel = vm,
-                onLoggedIn = {
-                    navController.navigate(loginTarget) {
-                        popUpTo(Routes.AGENT_LOGIN) { inclusive = true }
-                        launchSingleTop = true
-                    }
-                    loginTarget = Routes.AGENT_CONTROL
-                },
-                onBack = {
-                    container.pendingOpenAgentSessionId.value = null
-                    if (!navController.popBackStack()) {
-                        navController.navigate(Routes.CHAT) {
-                            popUpTo(Routes.AGENT_LOGIN) { inclusive = true }
-                        }
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
             )
         }
 
@@ -660,51 +611,9 @@ fun MolaNavHost(
                         val name = vm.state.value.desktops.firstOrNull { it.info.machineId == machineId }?.info?.machineName.orEmpty()
                         openDesktopConversation(machineId, conversationId, name)
                     },
-                    onOpenExternalAgents = openAgentControl,
                     onExit = {
                         if (navController.currentDestination?.route == Routes.DESKTOPS && !navController.popBackStack()) {
                             navController.navigate(Routes.CHAT) { launchSingleTop = true }
-                        }
-                    },
-                )
-            }
-        }
-
-        page(Routes.AGENT_CONTROL) {
-            val account by container.authService.account.collectAsStateWithLifecycle()
-            if (!account.loggedIn) {
-                // Route-level guard covers future/direct entry paths in addition to
-                // the current chat, settings and notification entry points.
-                LaunchedEffect(Unit) {
-                    navController.navigate(Routes.AGENT_LOGIN) {
-                        popUpTo(Routes.AGENT_CONTROL) { inclusive = true }
-                        launchSingleTop = true
-                    }
-                }
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background,
-                ) {}
-            } else {
-                val vm: AgentControlViewModel = viewModel(factory = ViewModelFactories.agentControl(container))
-                val sessions by vm.sessions.collectAsStateWithLifecycle()
-                val targetSessionId by container.pendingOpenAgentSessionId.collectAsStateWithLifecycle()
-                LaunchedEffect(targetSessionId, sessions) {
-                    val target = targetSessionId?.let { id -> sessions.firstOrNull { it.conversationId == id } }
-                    if (target != null) {
-                        vm.select(target)
-                        container.pendingOpenAgentSessionId.value = null
-                    }
-                }
-                AgentControlScreen(
-                    vm = vm,
-                    enterToSend = settings.enterToSend,
-                    onVisibleSessionChanged = container::setForegroundAgentSession,
-                    onExit = {
-                        if (navController.currentDestination?.route == Routes.AGENT_CONTROL) {
-                            if (!navController.popBackStack()) {
-                                navController.navigate(Routes.CHAT) { launchSingleTop = true }
-                            }
                         }
                     },
                 )
@@ -1561,6 +1470,9 @@ private fun ChatHost(
                             modelId = modelId,
                             draftKey = Ids.newSessionId(),
                         )
+                    },
+                    onOpenConversation = { id ->
+                        desktopTarget = DesktopChatTarget(shownDesktop.machineId, id, shownDesktop.machineName)
                     },
                     onOpenSettings = onOpenSettings,
                     drawerOpen = drawerOpen,

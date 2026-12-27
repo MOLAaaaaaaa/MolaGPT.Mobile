@@ -1,5 +1,6 @@
 package com.molagpt.app.feature.agentcontrol.desktop
 
+import android.os.SystemClock
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,7 +30,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
+import com.molagpt.app.feature.chat.SubagentSummary
 import com.molagpt.app.core.render.StatusModel
 import com.molagpt.app.core.render.StatusPill
 import com.molagpt.app.core.render.molaGlass
@@ -52,10 +53,10 @@ import kotlinx.coroutines.delay
 /** 与 ViewModel 的单调时钟相同，离线或无运行任务时不计时。 */
 @Composable
 internal fun rememberNow(running: Boolean): Long {
-    var now by remember { mutableLongStateOf(System.nanoTime() / 1_000_000) }
+    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(running) {
         while (running) {
-            now = System.nanoTime() / 1_000_000
+            now = SystemClock.elapsedRealtime()
             delay(1_000)
         }
     }
@@ -70,6 +71,8 @@ internal fun RemoteTasksPanel(
     enabled: Boolean,
     onOpenAgent: (String) -> Unit,
     onStop: (String) -> Unit,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
 ) {
     val pythonTasks = tasks.filter { it.kind == "python" }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -113,7 +116,6 @@ internal fun RemoteTasksPanel(
             }
         }
         if (agents.isNotEmpty()) {
-            var expanded by remember { mutableStateOf(false) }
             val gap = with(LocalDensity.current) { 6.dp.roundToPx() }
             val position = remember(gap) {
                 object : PopupPositionProvider {
@@ -135,14 +137,14 @@ internal fun RemoteTasksPanel(
             ) {
                 Box {
                     StatusPill(
-                        model = StatusModel("${agents.size} 个子 Agent", progress = agents.any { it.isRunning }),
+                        model = StatusModel("${agents.size} 个子代理", progress = agents.any { it.isRunning }),
                         icon = Icons.Outlined.SmartToy,
-                        onClick = { expanded = !expanded },
+                        onClick = { onExpandedChange(!expanded) },
                     )
                     if (expanded) {
                         Popup(
                             popupPositionProvider = position,
-                            onDismissRequest = { expanded = false },
+                            onDismissRequest = { onExpandedChange(false) },
                             properties = PopupProperties(focusable = true),
                         ) {
                             Surface(
@@ -156,7 +158,7 @@ internal fun RemoteTasksPanel(
                                     agents.forEach { agent ->
                                         Box(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
                                             RemoteAgentRow(agent, now) {
-                                                expanded = false
+                                                onExpandedChange(false)
                                                 onOpenAgent(agent.id)
                                             }
                                         }
@@ -169,4 +171,22 @@ internal fun RemoteTasksPanel(
             }
         }
     }
+}
+
+@Composable
+internal fun RemoteDispatchSummary(
+    group: List<RemoteAgent>, live: Boolean, onOpenAgent: (String) -> Unit, onOpenList: () -> Unit,
+) {
+    val single = group.singleOrNull()
+    val now = rememberNow(live && single?.isRunning == true)
+    val elapsed = single?.elapsedMs?.let {
+        RemoteTasks.formatElapsed(if (single.isRunning) it + (now - single.receivedAtMs) else it)
+    }
+    SubagentSummary(
+        title = single?.label?.takeIf { it.isNotBlank() } ?: "${group.size} 个子代理",
+        state = if (single != null) listOfNotNull(RemoteTasks.statusText(single.status), elapsed).joinToString(" · ")
+            else group.groupingBy { RemoteTasks.statusText(it.status) }.eachCount().entries
+                .joinToString(" · ") { "${it.value} 个${it.key}" },
+        running = group.any { it.isRunning }, failed = group.any { it.status == "failed" },
+    ) { if (single != null) onOpenAgent(single.id) else onOpenList() }
 }

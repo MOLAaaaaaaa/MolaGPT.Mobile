@@ -78,6 +78,10 @@ sealed interface MessageFragment {
         val statusLabel: String? = null,
         val agentId: String? = null,
         val serverTool: ServerToolInfo? = null,
+        /** 修改文件的工具改了什么。 */
+        val changes: List<FileChange> = emptyList(),
+        /** [resultPreview] 是命令之类的原样输出，不按 Markdown 解析。 */
+        val plainResult: Boolean = false,
     ) : MessageFragment
 
     /** 文件卡片（上传/生成的文件）。 */
@@ -125,6 +129,18 @@ sealed interface MessageFragment {
         }
     }
 }
+
+/** 一个文件的改动。[diff] 是统一格式的差异，没有随消息发来时为 null。 */
+@Serializable
+data class FileChange(
+    val path: String,
+    val movedTo: String? = null,
+    /** `add`、`update` 或 `delete`。 */
+    val kind: String = "update",
+    val added: Int = 0,
+    val removed: Int = 0,
+    val diff: String? = null,
+)
 
 enum class ToolStatus { RUNNING, SUCCESS, FAILED, CANCELLED }
 

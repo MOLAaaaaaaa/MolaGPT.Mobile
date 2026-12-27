@@ -1,5 +1,6 @@
 package com.molagpt.app.core.render.visual
 
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -110,7 +111,7 @@ object VisualExport {
         shareFile(context, target, mime, chooserTitle)
     }
 
-    internal fun moveToUniqueSharedFile(context: Context, tempFile: File, fileName: String): File =
+    fun moveToUniqueSharedFile(context: Context, tempFile: File, fileName: String): File =
         moveToUniqueSharedFile(context.cacheDir, tempFile, fileName)
 
     internal fun moveToUniqueSharedFile(cacheDir: File, tempFile: File, fileName: String): File {
@@ -140,8 +141,23 @@ object VisualExport {
         return File(dir, name)
     }
 
-    private fun shareFile(context: Context, file: File, mime: String, title: String) {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    /** 用系统里能打开它的应用打开 cache/shared/ 中的文件；没有这样的应用时改为分享。 */
+    fun openFile(context: Context, file: File, mime: String) {
+        val view = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(sharedUri(context, file), mime)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            context.startActivity(view)
+        } catch (_: ActivityNotFoundException) {
+            shareFile(context, file, mime)
+        }
+    }
+
+    private fun sharedUri(context: Context, file: File) =
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+
+    fun shareFile(context: Context, file: File, mime: String, title: String = "分享文件") {
+        val uri = sharedUri(context, file)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = mime
             putExtra(Intent.EXTRA_STREAM, uri)

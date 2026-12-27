@@ -50,14 +50,14 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-private const val MACHINE = "machine_1"
-private const val CONVERSATION = "chat_demo1"
+internal const val MACHINE = "machine_1"
+internal const val CONVERSATION = "chat_demo1"
 private const val REQUEST = "ask_demo_01"
 private const val BASE_NOW = 1_800_000_000_000L
 
-private data class WireRequest(val machineId: String, val op: String, val args: JsonObject)
+internal data class WireRequest(val machineId: String, val op: String, val args: JsonObject)
 
-private class FakeRemoteChannel : RemoteDesktopChannel {
+internal class FakeRemoteChannel : RemoteDesktopChannel {
     val linkFlow = MutableStateFlow(DesktopLinkState.Connected)
     val onlineFlow = MutableStateFlow(setOf(MACHINE))
     override val link: StateFlow<DesktopLinkState> = linkFlow
@@ -84,7 +84,8 @@ private class FakeRemoteChannel : RemoteDesktopChannel {
     override fun requestQuietly(machineId: String, op: String, args: JsonObject) {
         quietRequests += WireRequest(machineId, op, args)
     }
-    override suspend fun modelGroups(machineId: String): List<RemoteModelGroup> = emptyList()
+    var groups: List<RemoteModelGroup> = emptyList()
+    override suspend fun modelGroups(machineId: String): List<RemoteModelGroup> = groups
     override fun cachedModelGroups(machineId: String): List<RemoteModelGroup>? = null
     var reconnectNowCount = 0
     override fun reconnectNow() { reconnectNowCount++ }
@@ -99,13 +100,15 @@ private object NoAttachments : RemoteAttachmentStorage {
     override fun stage(uri: Uri): RemoteAttachmentFiles.Staged? = null
     override fun delete(file: File?) {}
     override fun sweepStale() {}
+    override fun newDownload(): File = File.createTempFile("download", ".part")
+    override fun keepDownload(part: File, name: String): File = File(part.parentFile, "${part.name}-$name").also(part::renameTo)
 }
 
-private class TestOwner : ViewModelStoreOwner {
+internal class TestOwner : ViewModelStoreOwner {
     override val viewModelStore = ViewModelStore()
 }
 
-private class Harness(
+internal class Harness(
     val channel: FakeRemoteChannel,
     val vm: RemoteConversationViewModel,
     val drafts: RemoteQuestionDraftStore,
@@ -116,7 +119,7 @@ private fun jq(text: String): JsonObject = Json.parseToJsonElement(text).jsonObj
 
 private fun sampleAnswerJson(): JsonObject = jq(SAMPLE_B_JSON)
 
-private fun createHarness(
+internal fun createHarness(
     scheduler: TestCoroutineScheduler,
     dispatcher: CoroutineDispatcher,
     drafts: RemoteQuestionDraftStore = RemoteQuestionDraftStore(),

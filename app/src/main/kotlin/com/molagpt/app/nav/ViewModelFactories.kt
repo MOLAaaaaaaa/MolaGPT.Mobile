@@ -11,7 +11,6 @@ import com.molagpt.app.core.network.toAccountStatus
 import com.molagpt.app.core.storage.AppSettings
 import com.molagpt.app.di.AppContainer
 import com.molagpt.app.feature.auth.AuthViewModel
-import com.molagpt.app.feature.agentcontrol.AgentControlViewModel
 import com.molagpt.app.feature.agentcontrol.desktop.DesktopsViewModel
 import com.molagpt.app.feature.agentcontrol.desktop.RemoteAttachmentFiles
 import com.molagpt.app.feature.agentcontrol.desktop.RemoteConversationViewModel
@@ -36,15 +35,6 @@ object ViewModelFactories {
             container.sessionRepository,
             container.personaRepository,
             onSessionMutated = container.syncEngine::schedulePush,
-        )
-    }
-
-    fun agentControl(container: AppContainer) = factory {
-        AgentControlViewModel(
-            service = container.agentControlService,
-            onTurnSubmitted = container.agentNotificationMonitor::watch,
-            loadDismissedFailures = { container.settingsStore.seenAgentCommandFailureKeys() },
-            saveDismissedFailure = { container.settingsStore.addSeenAgentCommandFailureKey(it) },
         )
     }
 
