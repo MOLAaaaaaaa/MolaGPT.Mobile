@@ -26,7 +26,36 @@ data class DesktopConversation(
     val pendingQuestionId: String? = null,
     /** 所属项目；不属于任何项目或旧版电脑为 null。 */
     val projectName: String? = null,
+    val parentId: String? = null,
+    val dispatchAlert: String? = null,
 )
+
+/** 输入按最近活动排序。父子组占用最新一条的位置，搜索或分页不含父项时子项独立展示。 */
+fun <T> List<T>.desktopFamilies(id: (T) -> String, parent: (T) -> String?): List<List<T>> {
+    val roots = filter { parent(it) == null }.associateBy(id)
+    return groupBy { parent(it)?.takeIf(roots::containsKey) ?: id(it) }.map { (key, rows) ->
+        val root = roots[key]
+        if (root == null || rows.size == 1) rows else listOf(root) + rows.filter { it !== root }
+    }
+}
+
+fun List<DesktopConversation>.childSummary(alert: String? = null): String {
+    if (isEmpty()) return ""
+    val waiting = count { it.pendingApprovals > 0 || it.pendingQuestions > 0 }
+    val running = count { it.busy }
+    return when {
+        waiting > 0 -> "$waiting 待处理"
+        alert != null -> alert
+        running > 0 -> "$running 运行中"
+        else -> size.toString()
+    }
+}
+
+fun desktopThreadTitle(title: String, parentId: String?, nested: Boolean): String = when {
+    nested -> title
+    parentId != null -> "子任务 · $title"
+    else -> title
+}
 
 /** 手机对电脑交互式问答提案的 v1 能力声明字段。 */
 const val DESKTOP_USER_QUESTIONS_V1 = "userQuestionsV1"
@@ -120,6 +149,8 @@ data class RemoteApproval(
     val clipped: Boolean = false,
     /** 拒绝时可以附说明，对方据此继续。 */
     val acceptsNote: Boolean = false,
+    val sourceConversationId: String? = null,
+    val sourceTitle: String? = null,
 ) {
     val isPython: Boolean get() = kind == "python"
     val isAgent: Boolean get() = kind.startsWith("agent_")
@@ -201,6 +232,8 @@ data class RemoteApprovalMode(
     val reviewMissing: String?,
     /** 只作用于当前对话；为 false 时作用于电脑上的所有对话。 */
     val perConversation: Boolean = false,
+    val fullSelectable: Boolean = true,
+    val limited: Boolean = false,
 ) {
     val label: String get() = when (mode) {
         "auto" -> "自动审批"

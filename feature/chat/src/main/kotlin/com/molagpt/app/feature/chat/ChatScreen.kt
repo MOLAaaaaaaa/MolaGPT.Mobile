@@ -26,7 +26,6 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -54,6 +53,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.systemGestures
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
@@ -81,10 +81,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.outlined.SmartToy
 import com.molagpt.app.core.render.InlineBadge
-import com.molagpt.app.core.render.StatusModel
-import com.molagpt.app.core.render.StatusPill
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -119,7 +116,6 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
@@ -156,6 +152,16 @@ import kotlin.math.abs
  * （`MediaStore.getPickImagesMaxLimit()`），取两者较小值生效，这里只是别让用户一次塞太多。
  */
 private const val MAX_IMAGES_PER_PICK = 9
+
+@Composable
+fun BoxScope.ComposerBottomEdge() {
+    val navBottom = with(LocalDensity.current) { WindowInsets.navigationBars.getBottom(this).toDp() }
+    MolaBottomEdge(
+        Modifier.align(Alignment.BottomCenter)
+            .windowInsetsPadding(WindowInsets.ime.exclude(WindowInsets.navigationBars))
+            .fillMaxWidth().height(navBottom + 108.dp),
+    )
+}
 
 /**
  * 聊天页（单 Activity 内的主屏）。顶栏：菜单(打开会话抽屉) + 模型选择下拉；
@@ -628,16 +634,7 @@ fun ChatScreen(
     ImagePreviewHost(modifier = modifier.fillMaxSize()) {
         CompositionLocalProvider(LocalVisualHost provides visualHost, LocalSubagentLinks provides subagentLinks, LocalServerToolActions provides toolActions) {
             Box(modifier = Modifier.fillMaxSize().onGloballyPositioned { chatCoordinates = it }) {
-                val hold = voice.recording?.takeIf { it.holding }
-                val holdTransition = updateTransition(hold, label = "voiceHold")
-                val holdFade = holdTransition.animateFloat(
-                    transitionSpec = { MolaMotion.effects() },
-                    label = "voiceHoldFade",
-                ) { if (it == null) 0f else 1f }
-                val holdMotion = holdTransition.animateFloat(
-                    transitionSpec = { MolaMotion.spatialSettle() },
-                    label = "voiceHoldMotion",
-                ) { if (it == null) 0f else 1f }
+                val hold = rememberVoiceHold(voice)
                 // 语音/文字切换期间冻结列表底距，避免每帧高度变化反复脏掉整屏 hazeSource。
                 var voiceModeSwitching by remember { mutableStateOf(false) }
                 var lastVoiceMode by remember { mutableStateOf(voice.voiceMode) }
@@ -656,12 +653,10 @@ fun ChatScreen(
                 }
                 val navBottomDp = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
                 val settledBottomDp = if (settledBottomPx > 0) with(density) { settledBottomPx.toDp() } else navBottomDp + 156.dp
-                // 松手立即处理录音，退场期间仅保留上一轮的画面。
-                val overlayRun = hold ?: holdTransition.currentState
                 MolaScaffold(
                     modifier = Modifier.fillMaxSize()
                         .then(drawerSwipeModifier).then(
-                            if (hold != null || visualOverlayVisible || reader.visible || slidesId != null) Modifier.clearAndSetSemantics { } else Modifier,
+                            if (hold.active || visualOverlayVisible || reader.visible || slidesId != null) Modifier.clearAndSetSemantics { } else Modifier,
                         ),
                     contentWindowInsets = WindowInsets.systemBars.only(
                         WindowInsetsSides.Top + WindowInsetsSides.Horizontal,
@@ -759,17 +754,11 @@ fun ChatScreen(
                   .onGloballyPositioned { reader.chromeBottom = it.positionInRoot().y }
                   .graphicsLayer {
                       val a = reader.chromeAlpha()
-                      alpha = a * (1f - holdFade.value)
+                      alpha = a * (1f - hold.fade.value)
                       translationY = (1f - a) * 24.dp.toPx()
                   },
           ) {
-            MolaBottomEdge(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .windowInsetsPadding(WindowInsets.ime.exclude(WindowInsets.navigationBars))
-                    .fillMaxWidth()
-                    .height(navBottomDp + 108.dp),
-            )
+            ComposerBottomEdge()
             // 底栏内边距 = ime 与 navigationBars 的**并集**（取较大者），再用 windowInsetsPadding 一次性消费：
             //  - 无键盘：等于导航栏高度，输入框浮在导航栏上方；
             //  - 键盘弹出：ime 已含底部系统栏区域，union 取 ime，逐帧跟随键盘动画，零额外动画层。
@@ -858,15 +847,9 @@ fun ChatScreen(
                     )
                 }
                 if (serverAgents.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        StatusPill(
-                            model = StatusModel("${serverAgents.size} 个子代理", progress = serverAgents.any { it.running }),
-                            icon = Icons.Outlined.SmartToy,
-                            onClick = { subagentBatch = null; subagentPanelOpen = true },
-                        )
+                    SubagentPill("${serverAgents.size} 个子代理", serverAgents.any { it.running }) {
+                        subagentBatch = null
+                        subagentPanelOpen = true
                     }
                 }
                 val runId = state.activeRunId
@@ -1119,15 +1102,7 @@ fun ChatScreen(
                     )
                 }
 
-                if (overlayRun != null) {
-                    val top = chatCoordinates?.positionInWindow()?.y ?: 0f
-                    VoiceHoldOverlay(
-                        run = overlayRun,
-                        downY = overlayRun.downWindowY - top,
-                        fade = { holdFade.value },
-                        motion = { holdMotion.value },
-                    )
-                }
+                hold.Overlay()
 
                 // ── 网页运行 / 组件全屏 overlay ──
                 // 与图片预览同一层：盖住顶栏和输入框。空 pointerInput 阻挡触摸穿透，

@@ -444,7 +444,8 @@ fun LazyListScope.remoteModelItems(
             AgentPickerRow(
                 name = agent.provider,
                 selected = current != null,
-                enabled = enabled,
+                locked = agent.models.isEmpty(),
+                enabled = enabled && agent.models.isNotEmpty(),
                 onClick = { (current ?: agent.models.firstOrNull())?.let { onPick(agent, it) } },
             )
         }
@@ -472,7 +473,7 @@ fun LazyListScope.remoteModelItems(
 
 /** 外部 Agent 的一行：带图标底块，比模型行高，与模型区分开。它内部的模型在输入区选。 */
 @Composable
-private fun AgentPickerRow(name: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+private fun AgentPickerRow(name: String, selected: Boolean, locked: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val alpha = if (enabled) 1f else 0.38f
     Row(
@@ -502,6 +503,7 @@ private fun AgentPickerRow(name: String, selected: Boolean, enabled: Boolean, on
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+        if (locked) Text("需在电脑端授权", style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant)
         if (selected) Icon(Icons.Filled.Check, contentDescription = null, tint = cs.primary, modifier = Modifier.size(16.dp))
     }
 }

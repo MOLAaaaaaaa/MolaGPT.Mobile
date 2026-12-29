@@ -21,7 +21,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoStories
+import androidx.compose.material.icons.filled.Computer
+import com.molagpt.app.core.render.RemoteAgentIcon
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
@@ -67,20 +68,19 @@ data class PromoCard(
 )
 
 object BuiltInPromos {
-    /** 本期：角色卡与世界书上线说明。 */
-    val RoleplayCardsV1 = PromoCard(
-        id = "roleplay-cards-v1",
-        icon = Icons.Filled.AutoStories,
+    /** 当前版本只展示本期功能介绍。 */
+    val RemoteAgentsV1 = PromoCard(
+        id = "remote-agents-v1",
+        icon = Icons.Filled.Computer,
         badge = "NEW",
-        kicker = "角色扮演",
-        title = "现已支持角色卡与世界书",
-        body = "导入 SillyTavern 角色卡，用世界书还原完整人设与背景设定。",
+        kicker = "远程控制",
+        title = "在手机上管理编程任务",
+        body = "连接电脑后，你可以在手机上继续 Codex 和 Claude\u00a0Code 的对话。",
         highlights = listOf(
-            "支持 PNG、JSON、charX 角色卡，覆盖 V1 至 V3 规范",
-            "会话列表直接显示当前使用的角色",
+            "查看任务进度、回复提问、处理审批请求",
+            "任务在电脑上运行，需在电脑端为每个 Agent 单独授权",
         ),
-        primaryLabel = "立刻体验",
-        footerNote = " ",
+        primaryLabel = "查看电脑",
     )
 
     /** 里程碑（累计完成 5 轮对话）：GitHub Star 引导。 */
@@ -115,7 +115,7 @@ object BuiltInPromos {
         minCompletedTurns = 15,
     )
 
-    val all = listOf(RoleplayCardsV1, GitHubStarV1, AfdianSupportV1)
+    val all = listOf(RemoteAgentsV1, GitHubStarV1, AfdianSupportV1)
 }
 
 /** Promo 卡底部弹窗：X / 手势 / 点遮罩关闭都算已读，由调用方落库。 */
@@ -180,13 +180,18 @@ fun PromoCardSheet(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size(72.dp)
+                        .size(width = if (card == BuiltInPromos.RemoteAgentsV1) 132.dp else 72.dp, height = 72.dp)
                         .clip(CircleShape)
                         .background(
                             Color.White.copy(alpha = 0.65f),
                         ),
                 ) {
-                    Icon(
+                    if (card == BuiltInPromos.RemoteAgentsV1) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                            RemoteAgentIcon("Codex", Modifier.size(38.dp))
+                            RemoteAgentIcon("Claude Code", Modifier.size(38.dp))
+                        }
+                    } else Icon(
                         card.icon,
                         contentDescription = null,
                         tint = cs.primary,

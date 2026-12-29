@@ -30,7 +30,7 @@ private const val Tag = "StartupNotices"
 fun StartupNoticesHost(
     versionName: String,
     settingsStore: SettingsStore,
-    onOpenPersonaManagement: () -> Unit = {},
+    onOpenDesktops: () -> Unit = {},
     onOpenSupport: () -> Unit = {},
 ) {
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
@@ -114,7 +114,7 @@ fun StartupNoticesHost(
                 scope.launch { settingsStore.addSeenPromoId(currentPromo.id) }
                 pendingPromos = pendingPromos.drop(1)
                 when (currentPromo.id) {
-                    BuiltInPromos.RoleplayCardsV1.id -> onOpenPersonaManagement()
+                    BuiltInPromos.RemoteAgentsV1.id -> onOpenDesktops()
                     BuiltInPromos.GitHubStarV1.id ->
                         runCatching { uriHandler.openUri(CommunityUrls.MobileGitHubUrl) }
                     BuiltInPromos.AfdianSupportV1.id -> onOpenSupport()

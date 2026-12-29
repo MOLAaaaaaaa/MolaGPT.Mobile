@@ -83,6 +83,7 @@ internal fun RemoteApprovalModeControl(
                 )
                 choices.forEach { (mode, title, description) ->
                     val selectable = enabled && !changing && (mode != "auto" || approval.autoSelectable || approval.mode == "auto")
+                        && (mode != "full" || approval.fullSelectable)
                     Row(
                         Modifier.fillMaxWidth().selectable(
                             selected = mode == approval.mode,

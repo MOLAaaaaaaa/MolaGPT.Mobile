@@ -2,6 +2,7 @@ package com.molagpt.app.feature.agentcontrol.desktop
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -54,10 +55,9 @@ import com.molagpt.app.core.render.PlainOutputView
 @Composable
 internal fun AgentApprovalCard(
     approval: RemoteApproval,
-    /** 排在后面的审批数。 */
-    waiting: Int,
     enabled: Boolean,
     modeControl: (@Composable () -> Unit)? = null,
+    onOpenConversation: (String) -> Unit,
     onStop: () -> Unit,
     onDecide: (decision: String, note: String?) -> Unit,
     modifier: Modifier = Modifier,
@@ -72,9 +72,20 @@ internal fun AgentApprovalCard(
         modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).heightIn(max = 480.dp),
     ) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+            approval.sourceConversationId?.let { source ->
+                Text(
+                    approval.sourceTitle ?: "子任务",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = cs.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable { onOpenConversation(source) }.padding(vertical = 4.dp),
+                )
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (approval.changes.size > 1) "修改 ${approval.changes.size} 个文件" else approval.displayName,
+                    if (approval.changes.size > 1) "修改 ${approval.changes.size} 个文件" else
+                        approval.sourceTitle?.let { approval.displayName.removePrefix("$it · ") } ?: approval.displayName,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -82,10 +93,6 @@ internal fun AgentApprovalCard(
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
-                if (waiting > 0) {
-                    Text("+$waiting", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
-                    Spacer(Modifier.width(4.dp))
-                }
                 if (modeControl != null) androidx.compose.runtime.key(approval.requestId) { modeControl() }
                 else Pill("待审批", agentPalette().amber, agentPalette().amberSoft)
                 IconButton(onClick = onStop, enabled = enabled, modifier = Modifier.semantics { contentDescription = "停止生成" }) {
@@ -108,7 +115,7 @@ internal fun AgentApprovalCard(
                     onSend = { onDecide(RemoteApprovalDecision.DENY, note) },
                 )
             } else if (approval.isPlan) {
-                PlanActions(enabled, onEdit = { noteOpen = true }, onDecide = { onDecide(it, null) })
+                PlanActions(enabled, RemoteApprovalDecision.PLAN_AUTO in approval.options, onEdit = { noteOpen = true }, onDecide = { onDecide(it, null) })
             } else {
                 OperationActions(approval, enabled, onExplain = { noteOpen = true }, onDecide = { onDecide(it, null) })
             }
@@ -173,7 +180,7 @@ private fun OperationActions(approval: RemoteApproval, enabled: Boolean, onExpla
 }
 
 @Composable
-private fun PlanActions(enabled: Boolean, onEdit: () -> Unit, onDecide: (String) -> Unit) {
+private fun PlanActions(enabled: Boolean, allowAuto: Boolean, onEdit: () -> Unit, onDecide: (String) -> Unit) {
     Button(
         onClick = { onDecide(RemoteApprovalDecision.PLAN) },
         enabled = enabled,
@@ -184,7 +191,7 @@ private fun PlanActions(enabled: Boolean, onEdit: () -> Unit, onDecide: (String)
         OutlinedButton(onClick = onEdit, enabled = enabled, contentPadding = ActionPadding, modifier = Modifier.weight(1f)) {
             Text("继续修改", maxLines = 1)
         }
-        OutlinedButton(
+        if (allowAuto) OutlinedButton(
             onClick = { onDecide(RemoteApprovalDecision.PLAN_AUTO) },
             enabled = enabled,
             contentPadding = ActionPadding,

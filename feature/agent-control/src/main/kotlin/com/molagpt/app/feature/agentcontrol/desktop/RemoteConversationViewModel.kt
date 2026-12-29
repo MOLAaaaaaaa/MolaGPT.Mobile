@@ -81,6 +81,8 @@ data class RemoteConversationUiState(
     val modelLabel: String? = null,
     /** 对话所属项目；草稿选中的项目在 [draft] 里。 */
     val projectName: String? = null,
+    val parentId: String? = null,
+    val projectId: String? = null,
     /** 与电脑实时同步中：快照已打开、连接在线。 */
     val live: Boolean = false,
     /** 电脑当前在线（实时连接看到它）。 */
@@ -130,6 +132,13 @@ data class RemoteConversationUiState(
     val tasksSupported: Boolean = false,
     val runningTasks: List<RemoteRunningTask> = emptyList(),
     val agents: List<RemoteAgent> = emptyList(),
+    val dispatchRefs: Map<String, RemoteAgent> = emptyMap(),
+    val dispatchHistory: Boolean = false,
+    val attentionCount: Int? = null,
+    val dispatchFilter: String = "active",
+    val dispatchRows: List<RemoteAgent> = emptyList(),
+    val dispatchNext: Long? = null,
+    val dispatchLoading: Boolean = false,
     val agentPage: RemoteAgentPage? = null,
     /** 正在从电脑下载的文件，按 id 给出进度。 */
     val downloads: Map<String, Float> = emptyMap(),
@@ -140,6 +149,15 @@ data class RemoteConversationUiState(
 /** 从电脑下载到本机的一份文件。 */
 data class RemoteFile(val file: File, val name: String)
 
+data class AgentThread(
+    val id: String, val title: String, val updatedAtMs: Long, val projectId: String?,
+    val terminal: Boolean = false,
+    val parentId: String? = null,
+    val childState: String? = null,
+    val providerLabel: String? = null,
+    val childProviders: List<String?> = emptyList(),
+)
+
 /** 草稿可选的角色与项目，来自电脑。 */
 data class RemoteDraftUi(
     val personas: List<RemotePersona>,
@@ -149,6 +167,9 @@ data class RemoteDraftUi(
     /** 外部 Agent：所选项目里在终端开始、可以接续的会话。 */
     val sessions: List<RemoteAgentSession> = emptyList(),
     val loadingSessions: Boolean = false,
+    val loadingProjects: Boolean = false,
+    val history: List<AgentThread>? = null,
+    val terminalHistory: List<AgentThread> = emptyList(),
 )
 
 data class RemoteAgentPage(
@@ -190,15 +211,18 @@ class RemoteConversationViewModel(
     private var draftPersonas: List<RemotePersona> = emptyList()
     private var draftProjectId: String? = null
     private var draftProjects: List<RemoteProject> = emptyList()
+    private var agentHistory: List<AgentThread>? = null
     /** 所选外部 Agent 自己记录、电脑尚未添加的项目。 */
     private var agentProjects: List<RemoteProject> = emptyList()
     private var agentProjectsFor: String? = null
     private var agentProjectsJob: Job? = null
+    private var loadingProjects = false
     /** 选过的项目；当前模型不提供项目时不生效，换回来仍在。 */
     private val draftProject: RemoteProject? get() = (draftProjects + agentProjects).firstOrNull { it.id == draftProjectId }
     private var draftJob: Job? = null
     private var loadingSessions = false
     private var draftSessions: List<RemoteAgentSession> = emptyList()
+    private var terminalHistory: List<AgentThread> = emptyList()
     private var sessionsJob: Job? = null
     /** [draftSessions] 属于哪个 Agent 的哪个项目。 */
     private var sessionsFor: Pair<String, String>? = null
@@ -280,21 +304,24 @@ class RemoteConversationViewModel(
     /** 本进程本会话中已经处理过的请求 ID；乱序响应和迟到推送不能复活旧卡片。 */
     private val endedQuestionIds = LinkedHashSet<String>()
 
-    private val _state = MutableStateFlow(RemoteConversationUiState())
+    private val _state = MutableStateFlow(RemoteConversationUiState(
+        draft = if (drafting) RemoteDraftUi(emptyList(), null) else null,
+    ))
     val state: StateFlow<RemoteConversationUiState> = _state.asStateFlow()
 
     init {
         service.acquire()
         viewModelScope.launch(dispatchers.io) { files.sweepStale() }
-        viewModelScope.launch {
-            if (!drafting) {
-                val snapshot = withContext(dispatchers.io) { cache.load(machineId, conversationId) }
-                if (snapshot != null && raw.isEmpty() && !opened) {
-                    conversation = snapshot.conversation
-                    raw += snapshot.messages.mapNotNull { it as? JsonObject }
-                    publish { it.copy(cachedAtMs = snapshot.savedAtMs) }
-                }
+        // 缓存与电脑快照并行读取。收到过快照后，即使断线或对话为空，也不再回填旧数据。
+        if (!drafting) viewModelScope.launch {
+            val snapshot = withContext(dispatchers.io) { cache.load(machineId, conversationId) }
+            if (snapshot != null && seq < 0 && raw.isEmpty() && settingsOf(snapshot.conversation)?.isAgent != true) {
+                conversation = snapshot.conversation
+                raw += snapshot.messages.mapNotNull { it as? JsonObject }
+                publish { it.copy(cachedAtMs = snapshot.savedAtMs) }
             }
+        }
+        viewModelScope.launch {
             combine(service.link, service.onlineMachines) { link, online -> link to (machineId in online) }
                 .distinctUntilChanged()
                 .collect { (link, online) ->
@@ -342,6 +369,28 @@ class RemoteConversationViewModel(
         opened = false
         val lost = error.code in setOf("timeout", "disconnected", "send_failed")
         retryOpen = lost || error.code == "offline"
+        if (error.code == "agent_disabled") {
+            clearPendingQuestion()
+            saveJob?.cancel()
+            agentProjectsJob?.cancel()
+            sessionsJob?.cancel()
+            conversation = JsonObject(emptyMap())
+            raw.clear()
+            mapped.clear()
+            reveals.clear()
+            pendingSettings = null
+            draftSettings = null
+            draftProjectId = null
+            draftSessions = emptyList()
+            agentHistory = null
+            terminalHistory = emptyList()
+            agentProjects = emptyList()
+            agentProjectsFor = null
+            sessionsFor = null
+            loadingSessions = false
+            loadingProjects = false
+            _state.value = RemoteConversationUiState(linkUp = true, desktopOnline = true, connecting = false)
+        }
         if (error.code in setOf("unpaired", "not_found", "auth")) {
             clearPendingQuestion()
             updateConversationPendingQuestions(0)
@@ -419,6 +468,9 @@ class RemoteConversationViewModel(
                 val approvals = (data["approvals"] as? JsonArray).orEmpty()
                     .mapNotNull { (it as? JsonObject)?.let(DesktopRemoteService::parseApproval) }
                 val tasks = data["tasks"] as? JsonObject
+                val version = tasks?.long("dispatchVersion")
+                val refreshPage = quiet && (version == null || version != dispatchVersion)
+                dispatchVersion = version
                 val receivedAt = monotonicMs()
                 applyQuestionSnapshot(DesktopUserQuestions.parseOpen(data, conversationId), receivedAt)
                 publish {
@@ -438,10 +490,14 @@ class RemoteConversationViewModel(
                         tasksSupported = tasks != null,
                         runningTasks = RemoteTasks.parseRunning(tasks, receivedAt),
                         agents = RemoteTasks.parseAgents(tasks, receivedAt),
+                        attentionCount = tasks?.long("attentionCount")?.toInt(),
+                        dispatchHistory = tasks?.bool("dispatchHistory") == true,
+                        dispatchRefs = (if (keepOlder) it.dispatchRefs else emptyMap()) + references(data),
                         agentPage = it.agentPage.takeIf { tasks != null },
                     )
                 }
                 quietOpening = false
+                if (refreshPage) refreshDispatchPage()
                 val pending = openingPushes.toList()
                 openingPushes.clear()
                 for (push in pending) {
@@ -471,6 +527,7 @@ class RemoteConversationViewModel(
         draftJob = viewModelScope.launch {
             try {
                 val data = service.request(machineId, "new_defaults", buildJsonObject {
+                    put("agentHistory", true)
                     providerId?.let { put("providerId", it) }
                     modelId?.let { put("modelId", it) }
                     personaId?.let { put("personaId", it) }
@@ -490,10 +547,18 @@ class RemoteConversationViewModel(
                 draftPersonas = defaults.personas
                 draftPersonaId = defaults.personaId
                 draftProjects = defaults.projects
+                agentHistory = (data["agentHistory"] as? JsonArray)?.mapNotNull { item ->
+                    val row = item as? JsonObject ?: return@mapNotNull null
+                    AgentThread(
+                        row.string("id") ?: return@mapNotNull null,
+                        row.string("title").orEmpty(), row.long("updatedAtMs") ?: 0L, row.string("projectId"),
+                        parentId = row.string("parentId")?.takeIf { it.isNotBlank() },
+                        childState = row.string("childState"),
+                    )
+                }
+                loadAgentProjects(defaults.settings)
                 opened = true
                 publish { it.copy(live = true, opening = false, retrying = false, desktopOnline = true, unpaired = false, notice = null) }
-                loadAgentProjects(defaults.settings)
-                loadSessions()
             } catch (error: DesktopRemoteException) {
                 onOpenFailed(error)
             }
@@ -506,24 +571,24 @@ class RemoteConversationViewModel(
         agentProjectsFor = agent
         agentProjectsJob?.cancel()
         agentProjects = emptyList()
-        publish { it }
+        loadingProjects = agent != null
         if (agent == null) return
         agentProjectsJob = viewModelScope.launch {
             try {
                 val data = service.request(machineId, "agent_projects", buildJsonObject { put("providerId", agent) })
                 agentProjects = DesktopRemoteService.parseProjects(data, source = settings.provider)
-                publish { it }
-                loadSessions()
             } catch (_: DesktopRemoteException) {
                 // 只是补充的选项：取不到时仍可选电脑上已有的项目，或不使用项目。
                 agentProjectsFor = null
             }
+            loadingProjects = false
+            publish { it }
         }
     }
 
     /** 所选外部 Agent 在所选项目里的终端会话。 */
-    private fun loadSessions() {
-        val wanted = draftSettings?.takeIf { it.isAgent }?.let { agent -> draftProject?.let { agent.providerId to it.id } }
+    fun loadSessions(folderId: String?) {
+        val wanted = draftSettings?.takeIf { it.isAgent }?.let { agent -> folderId?.let { agent.providerId to it } }
         if (wanted == sessionsFor) return
         sessionsFor = wanted
         sessionsJob?.cancel()
@@ -539,6 +604,9 @@ class RemoteConversationViewModel(
                 })
                 loadingSessions = false
                 draftSessions = DesktopRemoteService.parseAgentSessions(data)
+                terminalHistory = terminalHistory.filterNot { it.projectId == projectId } + draftSessions.map {
+                    AgentThread(it.id, it.title, it.updatedAtMs, projectId, terminal = true)
+                }
                 publish { it }
             } catch (error: DesktopRemoteException) {
                 loadingSessions = false
@@ -549,16 +617,16 @@ class RemoteConversationViewModel(
     }
 
     /** 把终端会话接成电脑上的一个对话，成功后由 [onOpened] 打开它。 */
-    fun continueSession(sessionId: String, onOpened: (conversationId: String) -> Unit) {
+    fun continueSession(sessionId: String, projectId: String? = sessionsFor?.second, onOpened: (conversationId: String) -> Unit) {
         val agent = draftSettings?.takeIf { it.isAgent } ?: return
-        val project = draftProject ?: return
+        if (projectId == null || terminalHistory.none { it.id == sessionId && it.projectId == projectId }) return
         if (_state.value.sending) return
         publish { it.copy(sending = true) }
         viewModelScope.launch {
             try {
                 val data = service.request(machineId, "agent_continue", buildJsonObject {
                     put("providerId", agent.providerId)
-                    put("projectId", project.id)
+                    put("projectId", projectId)
                     put("sessionId", sessionId)
                 })
                 onOpened(data.string("conversationId") ?: throw DesktopRemoteException("bad_reply", "电脑未响应"))
@@ -582,7 +650,7 @@ class RemoteConversationViewModel(
     fun selectProject(projectId: String?) {
         draftProjectId = projectId
         publish { it }
-        loadSessions()
+        loadSessions(projectId)
     }
 
     private fun onPush(push: DesktopPush) {
@@ -639,10 +707,16 @@ class RemoteConversationViewModel(
             }
             "tasks" -> {
                 val receivedAt = monotonicMs()
+                val version = push.data.long("dispatchVersion")
                 _state.value = _state.value.copy(
                     runningTasks = RemoteTasks.parseRunning(push.data, receivedAt),
                     agents = RemoteTasks.parseAgents(push.data, receivedAt),
+                    dispatchRefs = _state.value.dispatchRefs + _state.value.agents.filter { it.conversationId != null }.associateBy { it.id },
+                    attentionCount = push.data.long("attentionCount")?.toInt(),
+                    dispatchHistory = push.data.bool("dispatchHistory") == true,
                 )
+                if (version == null || version != dispatchVersion) refreshDispatchPage()
+                dispatchVersion = version
                 return
             }
             "agent" -> {
@@ -963,7 +1037,7 @@ class RemoteConversationViewModel(
     // ---- 操作 ---------------------------------------------------------------
 
     /** 发出一条消息和已上传的附件；失败时把原文交给 [onFailed] 放回输入框，附件留在待发送区。 */
-    fun send(text: String, followUp: Boolean = false, onFailed: (String) -> Unit) {
+    fun send(text: String, followUp: Boolean = false, reportOnly: Boolean = false, onFailed: (String) -> Unit) {
         if (_state.value.pendingQuestion != null) {
             // 命令层独立拦截 UI 快捷键等入口；不让原文被 Composer 当成功清掉，也不创建乐观气泡。
             publish { it.copy(notice = QUESTION_SEND_BLOCKED) }
@@ -975,7 +1049,7 @@ class RemoteConversationViewModel(
         }
         if (!_state.value.live || _state.value.sending || _state.value.approvals.any { it.isAgent }) return
         val trimmed = text.trim()
-        val attached = outgoing.toList()
+        val attached = if (reportOnly) emptyList() else outgoing.toList()
         if (attached.any { it.status != UploadStatus.UPLOADED }) return
         if (trimmed.isEmpty() && attached.isEmpty()) return
         val creating = drafting
@@ -1350,7 +1424,97 @@ class RemoteConversationViewModel(
     private fun tooLarge(item: Outgoing) =
         "${item.name} 超过 ${RemoteAttachmentFiles.MAX_BYTES / 1024 / 1024} MB，无法从手机发送"
 
+    fun stopApproval(approval: RemoteApproval) = launchQuietly("stop", buildJsonObject {
+        put("conversationId", approval.sourceConversationId ?: approval.conversationId)
+        put("requestId", approval.requestId)
+    })
+
     fun stop() = launchQuietly("stop", buildJsonObject { put("conversationId", conversationId) })
+
+    private fun references(data: JsonObject): Map<String, RemoteAgent> =
+        RemoteTasks.parseAgents(buildJsonObject { put("agents", data["dispatches"] ?: JsonArray(emptyList())) },
+            monotonicMs()).associateBy { it.id }
+
+    private var dispatchRequest = 0
+    private var dispatchVersion: Long? = null
+    private var dispatchPages = 0
+
+    private fun refreshDispatchPage() {
+        val filter = _state.value.dispatchFilter
+        if (filter != "active") loadDispatchPage(filter, refresh = true)
+    }
+
+    fun dispatchPage(filter: String, more: Boolean = false) {
+        loadDispatchPage(filter, more)
+    }
+
+    private fun loadDispatchPage(filter: String, more: Boolean = false, refresh: Boolean = false) {
+        val before = if (more) _state.value.dispatchNext ?: return else null
+        val request = ++dispatchRequest
+        // A push during "load more" must also refresh the page being requested.
+        val previousPages = dispatchPages
+        dispatchPages = when {
+            more -> previousPages + 1
+            refresh -> previousPages.coerceAtLeast(1)
+            else -> 1
+        }
+        _state.value = _state.value.copy(dispatchFilter = filter, dispatchLoading = filter != "active",
+            dispatchRows = if (more || refresh) _state.value.dispatchRows else emptyList(), dispatchNext = null)
+        if (filter == "active") return
+        viewModelScope.launch {
+            try {
+                var cursor = before
+                val rows = mutableListOf<RemoteAgent>()
+                if (more) rows.addAll(_state.value.dispatchRows)
+                var loaded = if (more) previousPages else 0
+                do {
+                    val data = service.request(machineId, "dispatch", buildJsonObject {
+                        put("conversationId", conversationId)
+                        put("filter", filter)
+                        cursor?.let { put("before", it) }
+                    })
+                    if (request != dispatchRequest) return@launch
+                    rows.addAll(RemoteTasks.parseAgents(data, monotonicMs()))
+                    cursor = data.long("next")
+                    loaded++
+                } while (loaded < dispatchPages && cursor != null)
+                dispatchPages = loaded
+                _state.value = _state.value.copy(dispatchRows = rows.distinctBy { it.id },
+                    dispatchNext = cursor, dispatchLoading = false)
+            } catch (error: DesktopRemoteException) {
+                if (request != dispatchRequest) return@launch
+                dispatchPages = if (more) previousPages else 1
+                publish { it.copy(dispatchLoading = false, notice = error.message,
+                    dispatchRows = if (refresh) emptyList() else it.dispatchRows, dispatchNext = before) }
+            }
+        }
+    }
+
+    fun dispatchAction(action: String, task: String) {
+        if (!_state.value.live) return
+        if (action == "stop") return stopTask(task)
+        if (action == "continue") {
+            val state = _state.value
+            if (state.busy || state.sending || state.pendingQuestion != null || state.approvals.isNotEmpty()) {
+                publish { it.copy(notice = "请先等待主对话空闲") }
+                return
+            }
+            send("继续回报", reportOnly = true) {}
+            return
+        }
+        viewModelScope.launch {
+            try {
+                service.request(machineId, "dispatch", buildJsonObject {
+                    put("conversationId", conversationId)
+                    put("taskId", task)
+                    put("action", action)
+                })
+                if (action == "resume" || action == "retry") dispatchPage("active") else refreshDispatchPage()
+            } catch (error: DesktopRemoteException) {
+                publish { it.copy(notice = error.message) }
+            }
+        }
+    }
 
     fun stopTask(taskId: String) {
         if (!_state.value.live) return
@@ -1508,7 +1672,8 @@ class RemoteConversationViewModel(
                 val older = (data["messages"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
                     .filter { item -> raw.none { it.string("id") == item.string("id") } }
                 raw.addAll(0, older)
-                publish { it.copy(loadingOlder = false, hasOlder = data.bool("hasOlder") == true) }
+                publish { it.copy(loadingOlder = false, hasOlder = data.bool("hasOlder") == true,
+                    dispatchRefs = it.dispatchRefs + references(data)) }
             } catch (error: DesktopRemoteException) {
                 publish { it.copy(loadingOlder = false, notice = error.message) }
             }
@@ -1548,12 +1713,13 @@ class RemoteConversationViewModel(
     fun loadModels() {
         if (_state.value.loadingModels || !opened) return
         // 取过就先显示上次的结果，后台刷新；只有第一次才显示「正在获取」。
-        val cached = service.cachedModelGroups(machineId)
-        publish { it.copy(loadingModels = cached == null, modelGroups = cached?.let(::selectable) ?: it.modelGroups) }
+        val cached = service.cachedModelGroups(machineId)?.filterNot { it.isAgent }
+            ?.let(::selectable)?.takeIf { it.isNotEmpty() }
+        publish { it.copy(loadingModels = cached == null, modelGroups = cached.orEmpty()) }
         viewModelScope.launch {
             try {
                 val groups = service.modelGroups(machineId)
-                publish { it.copy(loadingModels = false, modelGroups = selectable(groups)) }
+                publish { it.copy(loadingModels = false, modelGroups = if (opened) selectable(groups) else emptyList()) }
             } catch (error: DesktopRemoteException) {
                 publish { it.copy(loadingModels = false, notice = error.message.takeIf { cached == null }) }
             }
@@ -1570,6 +1736,12 @@ class RemoteConversationViewModel(
     fun selectModel(group: RemoteModelGroup, model: RemoteModelChoice) {
         if (drafting) {
             val previous = draftSettings
+            if (previous?.providerId != group.providerId) {
+                agentHistory = null
+                terminalHistory = emptyList()
+                draftProjectId = null
+                loadSessions(null)
+            }
             draftSettings = previous?.copy(
                 // 审批模式随 Agent 而定，换了就等电脑给出新的。
                 approval = previous.approval.takeIf { previous.providerId == group.providerId || (!group.isAgent && !previous.isAgent) },
@@ -1682,7 +1854,8 @@ class RemoteConversationViewModel(
             try {
                 val data = service.request(machineId, "approval_mode", buildJsonObject {
                     put("mode", mode)
-                    if (current.perConversation) put("conversationId", conversationId)
+                    if (current.perConversation || current.limited) put("conversationId", conversationId)
+                    if (current.limited) put("limited", true)
                 })
                 val approvalJson = data["approval"] as? JsonObject
                     ?: throw DesktopRemoteException("bad_reply", "电脑未返回审批模式")
@@ -1800,11 +1973,16 @@ class RemoteConversationViewModel(
         val readOnly = conversation.string("readOnly")
         _state.value = update(_state.value).copy(
             conversationId = conversationId,
-            draft = if (drafting) RemoteDraftUi(draftPersonas, draftPersonaId, draftProjects + agentProjects, draftProject, draftSessions, loadingSessions) else null,
+            draft = if (drafting) RemoteDraftUi(
+                draftPersonas, draftPersonaId, draftProjects + agentProjects, draftProject,
+                draftSessions, loadingSessions, loadingProjects, agentHistory, terminalHistory,
+            ) else null,
             configuring = configuring > 0,
             title = conversation.string("title") ?: _state.value.title,
             modelLabel = settings?.speaker ?: conversation.string("modelLabel") ?: _state.value.modelLabel,
+            projectId = conversation.string("projectId"),
             projectName = conversation.string("projectName")?.takeIf { it.isNotBlank() },
+            parentId = conversation.string("parentId")?.takeIf { it.isNotBlank() },
             settings = settings.takeIf { readOnly == null },
             busy = conversation.bool("busy") == true || messages.any { it.isStreaming && it.role == Role.ASSISTANT },
             readOnly = readOnly,
@@ -1829,6 +2007,7 @@ class RemoteConversationViewModel(
             delay(1500)
             val messages = JsonArray(raw.toList())
             cache.save(machineId, conversationId, cachedConversation(), messages)
+            saveJob = null
         }
     }
 
@@ -1842,7 +2021,7 @@ class RemoteConversationViewModel(
         }
         questionTicker?.cancel()
         if (opened && !drafting) service.requestQuietly(machineId, "close", buildJsonObject { put("conversationId", conversationId) })
-        if (!drafting && raw.isNotEmpty()) cache.save(machineId, conversationId, cachedConversation(), JsonArray(raw.toList()))
+        if (saveJob != null && !drafting && raw.isNotEmpty()) cache.save(machineId, conversationId, cachedConversation(), JsonArray(raw.toList()))
         service.release()
     }
 }

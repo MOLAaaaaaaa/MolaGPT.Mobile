@@ -77,7 +77,7 @@ class VoiceStandby(private val scope: CoroutineScope, val client: VoiceClient) {
 
 @Composable
 fun rememberVoiceInput(
-    chat: ChatViewModel,
+    chat: VoiceInputHost,
     pool: VoiceStandby,
     credentials: CredentialStore,
     store: SettingsStore,
@@ -175,7 +175,7 @@ internal class Recording(val target: VoiceTarget, val handsFree: Boolean, sendOn
 class VoiceInputController internal constructor(
     private val context: Context,
     private val scope: CoroutineScope,
-    private val chat: ChatViewModel,
+    private val chat: VoiceInputHost,
     private val pool: VoiceStandby,
     private val credentials: CredentialStore,
     private val store: SettingsStore,
@@ -204,7 +204,7 @@ class VoiceInputController internal constructor(
         if (prefs.voiceRoute == VoiceRoute.CUSTOM || !prefs.voiceOfficialConsent ||
             account.status.value?.voice?.available != true) return null
         val session = credentials.sessionTokens() ?: return null
-        if (chat.voiceTarget()?.generation != session.generation) return null
+        if (chat.voiceTarget(session.generation) == null) return null
         return pool.acquire(this, session.generation, session.accessToken).also { standby = it }
     }
 
@@ -253,6 +253,17 @@ class VoiceInputController internal constructor(
         notice = null
     }
 
+    fun openVoiceInput() {
+        if (ready()) enterVoiceMode() else openSetup()
+    }
+
+    fun resetInput() {
+        cancel()
+        clearNotice()
+        setupOpen = false
+        voiceMode = false
+    }
+
     internal fun enterVoiceMode() {
         clearNotice()
         setupOpen = false
@@ -298,14 +309,15 @@ class VoiceInputController internal constructor(
         }
     }
 
-    internal fun start(handsFree: Boolean, appendEdit: (String) -> Unit): Recording? {
+    internal fun start(handsFree: Boolean, empty: Boolean, appendEdit: (String) -> Unit): Recording? {
         if (recording != null) return null
         if (connectivity != null && connectivity.activeNetwork == null) {
             notify("网络不可用")
             return null
         }
         val prefs = settings.value ?: return null
-        val target = chat.voiceTarget() ?: return null
+        val snapshot = chat.voiceTarget(credentials.historyIdentity.value.generation) ?: return null
+        val target = if (empty) snapshot else snapshot.copy(plain = false)
         val access = if (prefs.voiceRoute == VoiceRoute.CUSTOM) {
             VoiceAccess.Custom(credentials.loadSecret(VOICE_API_KEY) ?: return null)
         } else {
@@ -385,8 +397,9 @@ class VoiceInputController internal constructor(
 
     private fun commit(run: Recording, result: String, auto: Boolean, appendEdit: (String) -> Unit) {
         recording = null
-        chat.commitVoiceTranscript(run.target, result, auto, appendEdit)
-        if (!chat.isSubmitting) voiceMode = false
+        if (credentials.historyIdentity.value.generation != run.target.generation ||
+            !chat.commitVoiceTranscript(run.target, result, auto, appendEdit)
+        ) voiceMode = false
     }
 
     internal fun finish(run: Recording) {

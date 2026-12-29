@@ -15,4 +15,6 @@ internal fun parseDesktopConversation(data: JsonObject): DesktopConversation? = 
     pendingQuestionId = data.optString("pendingQuestionId")?.takeIf { it.isNotBlank() },
     pendingQuestions = data.optLong("pendingQuestions")?.toInt()?.coerceAtLeast(0) ?: 0,
     projectName = data.optString("projectName")?.takeIf { it.isNotBlank() },
+    dispatchAlert = data.optString("dispatchAlert")?.takeIf { it.isNotBlank() },
+    parentId = data.optString("parentId")?.takeIf { it.isNotBlank() },
 )

@@ -19,6 +19,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -131,6 +132,7 @@ internal class VoiceStarter(
 internal fun rememberVoiceStarter(
     voice: VoiceInputController,
     enabled: Boolean,
+    empty: Boolean,
     appendEdit: (String) -> Unit,
 ): VoiceStarter {
     val activity = LocalActivity.current
@@ -169,7 +171,7 @@ internal fun rememberVoiceStarter(
                 return@begin null
             }
             focus.clearFocus()
-            voice.start(handsFree, appendEdit)?.also { view.voiceHaptic(VoiceHaptic.START) }
+            voice.start(handsFree, empty, appendEdit)?.also { view.voiceHaptic(VoiceHaptic.START) }
         },
         grant = {
             if (activity?.shouldShowRequestPermissionRationale(permission) == true) {
@@ -388,8 +390,34 @@ internal fun VoiceTopRow(voice: VoiceInputController, run: Recording, appendEdit
     }
 }
 
+class VoiceHold internal constructor(
+    val active: Boolean,
+    val fade: State<Float>,
+    private val motion: State<Float>,
+    private val run: Recording?,
+) {
+    @Composable
+    fun Overlay() {
+        val current = run ?: return
+        var top by remember { mutableFloatStateOf(0f) }
+        Box(Modifier.fillMaxSize().onGloballyPositioned { top = it.positionInWindow().y }) {
+            VoiceHoldOverlay(current, current.downWindowY - top, { fade.value }, { motion.value })
+        }
+    }
+}
+
 @Composable
-internal fun VoiceHoldOverlay(
+fun rememberVoiceHold(voice: VoiceInputController): VoiceHold {
+    val hold = voice.recording?.takeIf { it.holding }
+    val transition = updateTransition(hold, label = "voiceHold")
+    val fade = transition.animateFloat({ MolaMotion.effects() }, label = "voiceHoldFade") { if (it == null) 0f else 1f }
+    val motion = transition.animateFloat({ MolaMotion.spatialSettle() }, label = "voiceHoldMotion") { if (it == null) 0f else 1f }
+    // 松手立即处理录音，退场期间仅保留上一轮的画面。
+    return VoiceHold(hold != null, fade, motion, hold ?: transition.currentState)
+}
+
+@Composable
+private fun VoiceHoldOverlay(
     run: Recording,
     downY: Float,
     fade: () -> Float,

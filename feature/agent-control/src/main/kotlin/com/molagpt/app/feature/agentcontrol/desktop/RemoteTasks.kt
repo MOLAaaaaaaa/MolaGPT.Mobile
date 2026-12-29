@@ -4,6 +4,7 @@ import com.molagpt.app.core.model.MessageFragment
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
@@ -34,7 +35,34 @@ data class RemoteAgent(
     val receivedAtMs: Long,
     val currentAction: String?,
     val failure: String?,
+    val conversationId: String? = null,
+    val waitReason: String? = null,
+    val workspace: String? = null,
+    val report: String? = null,
+    val reportText: String? = null,
+    val reportMode: String? = null,
+    val canStop: Boolean = false,
+    val canRetry: Boolean = false,
+    val canResume: Boolean = false,
+    val canArchive: Boolean = false,
+    val archived: Boolean = false,
+    val stalled: Boolean = false,
 ) {
+    // 调度任务的 label 以引擎名开头，普通子代理保留原始标题。
+    val engine = label.substringBefore(" · ", "").takeIf {
+        conversationId != null && it in listOf("Codex", "Claude Code", "MolaGPT")
+    }
+    val title get() = if (engine != null) label.substringAfter(" · ").ifBlank { label } else label
+    val stateText get() = when {
+        stalled -> "暂无进展"
+        waitReason == "approval" -> "待审批"
+        waitReason == "question" -> "待回答"
+        else -> RemoteTasks.statusText(status)
+    }
+    val reportAlert get() = report == "blocked" || report == "deferred"
+    val needsAttention get() = !archived && (reportAlert || stalled || status in listOf("failed", "unknown", "interrupted", "waiting"))
+    val active get() = status in listOf("running", "waiting", "queued")
+        || report in listOf("blocked", "pending", "sending", "deferred")
     val isRunning: Boolean get() = status == "running"
 }
 
@@ -75,6 +103,18 @@ object RemoteTasks {
                 receivedAtMs = receivedAtMs,
                 currentAction = item.string("currentAction"),
                 failure = item.string("failure"),
+                conversationId = item.string("conversationId"),
+                waitReason = item.string("waitReason"),
+                workspace = item.string("workspace"),
+                report = item.string("report"),
+                reportText = if (item.string("report") == "deferred") "回报已暂缓" else item.string("reportText")?.takeIf { it.isNotBlank() },
+                reportMode = item.string("reportMode"),
+                canStop = (item["canStop"] as? JsonPrimitive)?.booleanOrNull == true,
+                canRetry = (item["canRetry"] as? JsonPrimitive)?.booleanOrNull == true,
+                canResume = (item["canResume"] as? JsonPrimitive)?.booleanOrNull == true,
+                canArchive = (item["canArchive"] as? JsonPrimitive)?.booleanOrNull == true,
+                archived = (item["archived"] as? JsonPrimitive)?.booleanOrNull == true,
+                stalled = (item["stalled"] as? JsonPrimitive)?.booleanOrNull == true,
             )
         }
 
@@ -114,6 +154,9 @@ object RemoteTasks {
 
     fun statusText(status: String): String = when (status) {
         "running" -> "运行中"
+        "queued" -> "排队中"
+        "waiting" -> "等待用户"
+        "unknown" -> "状态未知"
         "history" -> "历史记录"
         "completed" -> "已完成"
         "failed" -> "失败"

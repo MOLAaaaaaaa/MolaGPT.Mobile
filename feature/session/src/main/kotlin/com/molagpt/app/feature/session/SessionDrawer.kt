@@ -42,7 +42,6 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.AddComment
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Checklist
-import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Slideshow
 import androidx.compose.material3.AlertDialog
@@ -83,6 +82,8 @@ import com.molagpt.app.core.model.Conversation
 import com.molagpt.app.core.model.ConversationFilter
 import com.molagpt.app.core.model.ProviderKind
 import com.molagpt.app.core.model.isImageTask
+import com.molagpt.app.core.render.DesktopThreadToggle
+import com.molagpt.app.core.render.RemoteConversationLogos
 import com.molagpt.app.core.render.ImeDismissBackHandler
 import com.molagpt.app.core.render.MolaSearchField
 import com.molagpt.app.core.render.SegmentedTabs
@@ -134,6 +135,17 @@ fun SessionDrawer(
     val showDesktopLogin = desktopLoginRequired && sessionFilter == ConversationFilter.DESKTOP_WORK
 
     var selecting by remember { mutableStateOf(false) }
+    val families = remember(currentDesktopKey) { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
+    @Composable
+    fun DesktopItem(item: SessionListItem.Desktop) {
+        val key = "${item.row.machineId}/${item.row.conversation.id}"
+        val searchingRows = appliedQuery.isNotBlank()
+        val open = families[key] ?: (currentDesktopKey != null && currentDesktopKey in item.childKeys)
+        if (item.parentKey != null && !searchingRows &&
+            !(families[item.parentKey] ?: (currentDesktopKey != null && currentDesktopKey in item.childKeys))) return
+        DesktopSessionRow(item, currentDesktopKey == key, !selecting && !desktopPairingInProgress,
+            open, searchingRows, { families[key] = !open }) { onOpenDesktopConversation(item.row) }
+    }
     var selectedIds by remember { mutableStateOf(emptySet<String>()) }
     // 进入多选时取一次全量可见 id：既是「共 N」的分母，也是「全选」的选中集。
     // items.itemCount 含分组标题，不能当会话总数用。
@@ -277,12 +289,7 @@ fun SessionDrawer(
                     ) { item ->
                         when (item) {
                             is SessionListItem.Header -> GroupLabel(item.label)
-                            is SessionListItem.Desktop -> DesktopSessionRow(
-                                item = item,
-                                selected = currentDesktopKey == "${item.row.machineId}/${item.row.conversation.id}",
-                                enabled = !selecting && !desktopPairingInProgress,
-                                onClick = { onOpenDesktopConversation(item.row) },
-                            )
+                            is SessionListItem.Desktop -> DesktopItem(item)
                             is SessionListItem.Row -> Unit
                         }
                     }
@@ -295,12 +302,7 @@ fun SessionDrawer(
                         when (val item = items[index]) {
                             null -> SessionRowPlaceholder()
                             is SessionListItem.Header -> GroupLabel(item.label)
-                            is SessionListItem.Desktop -> DesktopSessionRow(
-                                item = item,
-                                selected = currentDesktopKey == "${item.row.machineId}/${item.row.conversation.id}",
-                                enabled = !selecting && !desktopPairingInProgress,
-                                onClick = { onOpenDesktopConversation(item.row) },
-                            )
+                            is SessionListItem.Desktop -> DesktopItem(item)
                             is SessionListItem.Row -> {
                                 val sessionId = item.conversation.sessionId
                                 SessionRow(
@@ -591,6 +593,9 @@ private fun DesktopSessionRow(
     item: SessionListItem.Desktop,
     selected: Boolean,
     enabled: Boolean,
+    expanded: Boolean,
+    searching: Boolean,
+    onExpand: () -> Unit,
     onClick: () -> Unit,
 ) {
     val row = item.row
@@ -604,22 +609,17 @@ private fun DesktopSessionRow(
             .clip(RoundedCornerShape(12.dp))
             .background(if (selected) colors.primary.copy(alpha = 0.12f) else Color.Transparent)
             .clickable(enabled = enabled && available && !row.pairing, onClick = onClick)
+            .padding(start = if (item.parentKey != null && !searching) 22.dp else 0.dp)
             .padding(start = 10.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (com.molagpt.app.core.render.remoteAgentIcon(conversation.providerLabel) != null) {
-            com.molagpt.app.core.render.RemoteAgentIcon(conversation.providerLabel, Modifier.size(18.dp))
-            Spacer(Modifier.width(10.dp))
-        } else SourceIcon(
-            icon = Icons.Outlined.DesktopWindows,
-            tint = if (row.online) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.5f),
+        RemoteConversationLogos(
+            conversation.providerLabel, if (expanded || searching) emptyList() else item.childProviders,
+            Modifier.padding(end = 8.dp),
         )
-        Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Column(Modifier.weight(1f)) {
             Text(
-                text = conversation.title,
+                text = if (searching && conversation.parentId != null) "子任务 · ${conversation.title}" else item.title,
                 style = MaterialTheme.typography.bodyMedium,
                 color = when {
                     selected -> colors.primary
@@ -629,19 +629,12 @@ private fun DesktopSessionRow(
                 fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
             )
-            conversation.projectName?.let { project ->
-                Text(
-                    text = "· $project",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .padding(start = 6.dp)
-                        .widthIn(max = 88.dp),
-                )
+            val detail = listOfNotNull(item.time.takeIf { item.childSummary.isNotEmpty() && !searching },
+                item.detail, conversation.projectName).joinToString(" · ")
+            if (detail.isNotBlank()) {
+                Text(detail, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         when {
@@ -655,8 +648,9 @@ private fun DesktopSessionRow(
                     .semantics { contentDescription = if (row.pairing) "正在配对" else "正在生成" },
             )
         }
-        item.detail?.let { RowDetail(it) }
-        RowTime(item.time)
+        if (item.childSummary.isNotEmpty() && !searching) {
+            DesktopThreadToggle(expanded, item.childKeys.size, item.childSummary, onExpand)
+        } else RowTime(item.time)
     }
 }
 

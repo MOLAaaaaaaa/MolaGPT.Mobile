@@ -22,30 +22,40 @@ fun SubagentTaskRow(
     subtitle: String,
     action: String?,
     failure: String?,
+    trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
-    Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-            .background(cs.surfaceVariant.copy(alpha = 0.42f)).clickable(onClick = onClick).padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(cs.surfaceVariant.copy(alpha = 0.42f)),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (running) {
-                CircularProgressIndicator(strokeWidth = 1.5.dp, modifier = Modifier.size(12.dp))
-                Spacer(Modifier.width(8.dp))
+        Row(
+            Modifier.weight(1f).clickable(onClick = onClick)
+                .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = if (trailing == null) 14.dp else 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (running) {
+                        CircularProgressIndicator(strokeWidth = 1.5.dp, modifier = Modifier.size(12.dp))
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                }
+                Text(subtitle, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                action?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                failure?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = cs.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
             }
-            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-            Text(status, style = MaterialTheme.typography.labelMedium, color = if (failed) cs.error else cs.onSurfaceVariant)
+            Text(status, style = MaterialTheme.typography.labelLarge, color = if (failed) cs.error else cs.onSurfaceVariant)
         }
-        Text(subtitle, style = MaterialTheme.typography.labelSmall, color = cs.onSurfaceVariant,
-            maxLines = 1, overflow = TextOverflow.Ellipsis)
-        action?.takeIf { it.isNotBlank() }?.let {
-            Text(it, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        failure?.takeIf { it.isNotBlank() }?.let {
-            Text(it, style = MaterialTheme.typography.bodySmall, color = cs.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
+        trailing?.invoke()
     }
 }

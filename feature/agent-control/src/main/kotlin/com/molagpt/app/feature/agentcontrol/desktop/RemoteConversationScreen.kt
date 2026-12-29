@@ -44,9 +44,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
@@ -54,10 +56,12 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -99,18 +103,25 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.molagpt.app.core.model.AttachmentMime
 import com.molagpt.app.core.model.EnabledTools
+import com.molagpt.app.core.model.DesktopConversation
 import com.molagpt.app.core.model.RemoteApproval
+import com.molagpt.app.core.render.remoteAgentIcon
 import com.molagpt.app.core.model.RemoteApprovalDecision
 import com.molagpt.app.core.model.RemoteAttachmentRules
 import com.molagpt.app.core.render.ImeDismissBackHandler
-import com.molagpt.app.core.render.MolaBottomEdge
+import com.molagpt.app.feature.chat.ComposerBottomEdge
 import com.molagpt.app.core.render.MolaMotion
 import com.molagpt.app.core.render.MolaScaffold
 import com.molagpt.app.core.render.MolaTopBar
+import com.molagpt.app.core.render.molaGlass
 import com.molagpt.app.core.render.StatusModel
 import com.molagpt.app.core.render.StatusPill
 import com.molagpt.app.feature.chat.Composer
 import com.molagpt.app.feature.chat.ComposerDraft
+import com.molagpt.app.feature.chat.VoiceInputController
+import com.molagpt.app.feature.chat.VoiceInputHost
+import com.molagpt.app.feature.chat.VoiceTarget
+import com.molagpt.app.feature.chat.rememberVoiceHold
 import com.molagpt.app.core.model.Persona
 import com.molagpt.app.feature.chat.ModelPickerMessage
 import com.molagpt.app.feature.chat.ModelPickerPanel
@@ -126,6 +137,7 @@ import com.molagpt.app.feature.chat.SubagentLinks
 import com.molagpt.app.feature.chat.topBarOverlap
 import com.molagpt.app.feature.file.CameraCapture
 import com.molagpt.app.feature.file.ImagePreviewHost
+import com.molagpt.app.feature.file.LocalImagePreviewUrl
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -142,12 +154,18 @@ private const val SUBSCRIPTION_RENEW_INTERVAL_MS = 30_000L
 @Composable
 fun RemoteConversationScreen(
     vm: RemoteConversationViewModel,
+    voiceInput: @Composable (VoiceInputHost) -> VoiceInputController,
+    draftAgentName: String?,
+    directory: List<DesktopConversation>,
+    browserState: androidx.compose.runtime.saveable.SaveableStateHolder,
+    browserKey: String,
+    initialProject: String?,
     machineName: String,
     enterToSend: Boolean,
     onVisible: (Boolean) -> Unit,
     onOpenDrawer: () -> Unit,
     /** 在同一台电脑上起草新对话，沿用当前模型。 */
-    onNewConversation: (providerId: String?, modelId: String?) -> Unit,
+    onNewConversation: (providerId: String?, modelId: String?, projectId: String?) -> Unit,
     /** 打开同一台电脑上的另一个对话：接续终端会话后跳到它。 */
     onOpenConversation: (conversationId: String) -> Unit,
     onOpenSettings: () -> Unit,
@@ -178,8 +196,42 @@ fun RemoteConversationScreen(
     fun restore(text: String) { restoreDraft = ComposerDraft(text, System.nanoTime()) }
     fun sendInput(text: String, queue: Boolean) {
         restoreDraft = null
-        vm.send(text, queue, ::restore)
+        vm.send(text, queue, onFailed = ::restore)
     }
+    val voiceHost = remember(vm, state.conversationId) {
+        object : VoiceInputHost {
+            override fun voiceTarget(generation: Long): VoiceTarget {
+                val current = vm.state.value
+                val model = current.settings
+                return VoiceTarget(
+                    session = current.conversationId, generation = generation, editRevision = null,
+                    draftRevision = restoreDraft?.revision ?: 0L, model = model?.modelId,
+                    provider = model?.providerId, kind = null,
+                    projectId = current.draft?.project?.id ?: current.projectId,
+                    personaId = current.draft?.personaId,
+                    plain = current.live && model != null && !current.busy && !current.sending &&
+                        !current.opening && !current.configuring && !current.settingApprovalMode &&
+                        current.pendingQuestion == null && current.approvals.isEmpty() &&
+                        current.pendingAttachments.isEmpty() && current.changingInput == null,
+                )
+            }
+
+            override fun commitVoiceTranscript(
+                start: VoiceTarget, text: String, auto: Boolean, append: (String) -> Unit,
+            ): Boolean {
+                val current = voiceTarget(start.generation)
+                if (!start.sameDraft(current) || text.isBlank()) return false
+                if (auto && start.canAutoSend(current)) {
+                    sendInput(text, false)
+                    return vm.state.value.sending
+                }
+                append(text)
+                return false
+            }
+        }
+    }
+    val voice = voiceInput(voiceHost)
+    val hold = rememberVoiceHold(voice)
     var tasksExpanded by remember(state.conversationId) { mutableStateOf(false) }
     val agentOpen = state.agentPage != null
     val pageProgress = remember { Animatable(if (agentOpen) 1f else 0f) }
@@ -197,20 +249,79 @@ fun RemoteConversationScreen(
         if (!agentOpen) retainedAgentPage = null
     }
     val settings = state.settings
+    // 仅预显名称和图标，审批与模型参数仍以新草稿为准。
+    val preview = directory.firstOrNull { it.id == state.conversationId }
+    val history = preview?.takeIf { state.draft == null && !state.live && state.cachedAtMs == null }
+    val agentName = settings?.takeIf { it.isAgent }?.provider
+        ?: history?.providerLabel?.takeIf { remoteAgentIcon(it) != null }
+        ?: draftAgentName?.takeIf { state.draft != null && settings == null }
+    val agentDraft = state.draft != null && agentName != null && state.messages.isEmpty()
+    // null 浏览项目，空字符串明确表示无项目。恢复草稿时必须等电脑确认目录。
+    var destination by rememberSaveable(agentName) {
+        mutableStateOf(initialProject?.takeIf { agentName == draftAgentName })
+    }
+    val browsing = agentDraft && destination == null
+    val writing = agentDraft && destination != null
+    val readyDirectory = state.live && !state.opening && state.draft?.loadingProjects == false
+    val awaitingProject = writing && destination != state.draft?.project?.id.orEmpty()
+    fun writeIn(id: String?) {
+        voice.resetInput()
+        vm.selectProject(id)
+        destination = id.orEmpty()
+    }
+    LaunchedEffect(awaitingProject, readyDirectory, destination) {
+        val id = destination?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
+        if (awaitingProject && readyDirectory) {
+            if (state.draft?.projects?.any { it.id == id } == true) vm.selectProject(id)
+            else destination = null
+        }
+    }
+    var discardAttachments by remember { mutableStateOf(false) }
+    fun leaveDraft() {
+        voice.resetInput()
+        if (state.pendingAttachments.isNotEmpty()) discardAttachments = true
+        else {
+            destination = null
+            vm.selectProject(null)
+        }
+    }
+    if (discardAttachments) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { discardAttachments = false },
+            title = { Text("移除草稿附件？") },
+            text = { Text("返回项目列表后，重新发送需要再次添加附件。") },
+            confirmButton = { TextButton(onClick = {
+                state.pendingAttachments.forEach { vm.removeAttachment(it.id) }
+                discardAttachments = false
+                destination = null
+                vm.selectProject(null)
+            }) { Text("移除并返回") } },
+            dismissButton = { TextButton(onClick = { discardAttachments = false }) { Text("取消") } },
+        )
+    }
     val homeModelMenu = draftModelMenu?.takeIf { state.messages.isEmpty() }
     // 对话开始后不能换 Agent，它内部的模型在输入区选。
     val canPickModel = homeModelMenu != null || (settings != null && !settings.isAgent)
-    val agentApproval = state.approvals.firstOrNull { it.isAgent }
-    val hasTasks = state.tasksSupported && (state.agents.isNotEmpty() || state.runningTasks.isNotEmpty())
+    val approvals = state.approvals.filter { it.isAgent }
+    var selectedApproval by remember(state.conversationId) { mutableStateOf<String?>(null) }
+    val agentApproval = approvals.firstOrNull { it.requestId == selectedApproval } ?: approvals.firstOrNull()
+    var inspected by remember(state.conversationId) { mutableStateOf<String?>(null) }
+    val openTask: (String) -> Unit = { id ->
+        val conversation = (state.agents.firstOrNull { it.id == id } ?: state.dispatchRows.firstOrNull { it.id == id }
+            ?: state.dispatchRefs[id])?.conversationId
+        if (conversation != null) onOpenConversation(conversation) else vm.openAgent(id)
+    }
+    val hasTasks = state.tasksSupported && (state.dispatchHistory || state.agents.isNotEmpty() || state.runningTasks.isNotEmpty())
     val controlsReady = state.live && !state.sending && !state.opening && !state.configuring && !state.settingApprovalMode
     val modeControl: (@Composable () -> Unit)? = settings?.approval
-        ?.takeIf { settings.isAgent && it.visible && it.perConversation }
+        ?.takeIf { it.visible && (!settings.isAgent || it.perConversation) }
         ?.let { approval ->
             @Composable {
                 RemoteApprovalModeControl(
                     approval = approval, machineName = machineName, changing = state.settingApprovalMode,
-                    pendingOperations = state.approvals.any { it.isAgent && !it.isPlan },
-                    enabled = state.live && !state.opening && !state.sending && state.answeringApproval == null,
+                    pendingOperations = settings.isAgent && state.approvals.any { it.isAgent && !it.isPlan },
+                    enabled = state.live && (!settings.isAgent ||
+                        (!state.opening && !state.sending && state.answeringApproval == null)),
                     onSelect = vm::setApprovalMode,
                 )
             }
@@ -225,8 +336,11 @@ fun RemoteConversationScreen(
     val backContext = LocalContext.current
     // 与聊天页一致：已有消息的对话按返回开启新对话。须先于子 Agent 页和收键盘的处理注册。
     BackHandler(enabled = !drawerOpen && !agentOpen && state.draft == null && state.messages.isNotEmpty()) {
-        Toast.makeText(backContext, "已开启新对话", Toast.LENGTH_SHORT).show()
-        onNewConversation(settings?.providerId, settings?.modelId)
+        if (agentName == null) Toast.makeText(backContext, "已开启新对话", Toast.LENGTH_SHORT).show()
+        onNewConversation(settings?.providerId, settings?.modelId, null)
+    }
+    BackHandler(enabled = !drawerOpen && writing) {
+        if (!state.sending) leaveDraft()
     }
     PredictiveBackHandler(enabled = agentOpen && !drawerOpen) { progress ->
         val start = pageProgress.value
@@ -274,6 +388,12 @@ fun RemoteConversationScreen(
 
     val shownAgentPage = state.agentPage ?: retainedAgentPage
     ImagePreviewHost(modifier.fillMaxSize().clipToBounds()) {
+        val voiceBlocked = drawerOpen || shownAgentPage != null || state.openedFile != null ||
+            LocalImagePreviewUrl.current?.current != null || modelMenuOpen || personaSheetOpen || tasksExpanded ||
+            state.pendingQuestion != null || agentApproval != null || state.readOnly != null || awaitingProject
+        LaunchedEffect(voice, voiceBlocked, state.busy) {
+            if (voiceBlocked || state.busy) voice.resetInput()
+        }
         // 聊天页保持原实例；每帧只移动图层，不重新创建正文和输入区。
         MolaScaffold(
             modifier = Modifier.fillMaxSize()
@@ -281,116 +401,159 @@ fun RemoteConversationScreen(
                     translationX = -size.width * 0.25f * pageProgress.value
                     alpha = if (pageProgress.value == 1f) 0f else 1f
                 }
-                .then(if (shownAgentPage != null) Modifier.clearAndSetSemantics {} else Modifier),
+                .then(if (shownAgentPage != null || hold.active) Modifier.clearAndSetSemantics {} else Modifier),
             contentWindowInsets = WindowInsets.systemBars.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
             topBar = {
-                MolaTopBar(
-                    overlap = { listState.topBarOverlap(overlapPx) },
-                    title = {
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = state.title.ifBlank { "新对话" },
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                state.projectName?.let { project ->
+                val parentId = state.parentId ?: history?.parentId
+                val projectName = state.projectName ?: history?.projectName
+                Column {
+                    MolaTopBar(
+                        overlap = { listState.topBarOverlap(overlapPx) },
+                        title = {
+                            Column {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        text = "· $project",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        text = state.title.ifBlank {
+                                            history?.title?.takeIf { it.isNotBlank() }
+                                                ?: when {
+                                                    browsing -> machineName
+                                                    state.draft != null -> "新对话"
+                                                    else -> "电脑对话"
+                                                }
+                                        },
+                                        style = MaterialTheme.typography.titleMedium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier
-                                            .padding(start = 6.dp)
-                                            .widthIn(max = 96.dp),
+                                        modifier = Modifier.weight(1f, fill = false),
                                     )
-                                }
-                            }
-                            // 副标题「阵营徽章 模型名 ▾」即模型选择器入口，与聊天页一致。
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    // 新对话里电脑离线也能打开：可以退回手机上的模型。
-                                    .clickable(enabled = canPickModel && (homeModelMenu != null || state.live)) {
-                                        modelMenuOpen = true
-                                        if (homeModelMenu == null) vm.loadModels()
-                                    }
-                                    .padding(end = 4.dp),
-                            ) {
-                                // 徽章前缀电脑图标：这是在电脑上运行的对话。
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
-                                        .padding(start = 3.dp, end = 4.dp, top = 1.dp, bottom = 1.dp)
-                                        .semantics(mergeDescendants = true) { contentDescription = "在 $machineName 上运行" },
-                                ) {
-                                    if (settings?.isAgent == true) com.molagpt.app.core.render.RemoteAgentIcon(settings.provider, Modifier.size(15.dp))
-                                    else Icon(
-                                        Icons.Outlined.DesktopWindows,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(12.dp),
-                                    )
-                                    settings?.familyLabel?.let { family ->
-                                        Spacer(Modifier.width(3.dp))
+                                    if (parentId == null) projectName?.let { project ->
                                         Text(
-                                            text = family,
+                                            text = "· $project",
                                             style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.primary,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .padding(start = 6.dp)
+                                                .widthIn(max = 96.dp),
                                         )
                                     }
                                 }
-                                Spacer(Modifier.width(5.dp))
-                                Text(
-                                    text = state.modelLabel ?: machineName,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                if (canPickModel) {
-                                    Icon(
-                                        Icons.Filled.ArrowDropDown,
-                                        contentDescription = "切换模型",
-                                        tint = MaterialTheme.colorScheme.primary,
+                                // 副标题「阵营徽章 模型名 ▾」即模型选择器入口，与聊天页一致。
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        // 新对话里电脑离线也能打开：可以退回手机上的模型。
+                                        .clickable(enabled = canPickModel && (homeModelMenu != null || state.live)) {
+                                            modelMenuOpen = true
+                                            if (homeModelMenu == null) vm.loadModels()
+                                        }
+                                        .padding(end = 4.dp),
+                                ) {
+                                    // 徽章前缀电脑图标：这是在电脑上运行的对话。
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
+                                            .padding(start = 3.dp, end = 4.dp, top = 1.dp, bottom = 1.dp)
+                                            .semantics(mergeDescendants = true) { contentDescription = "在 $machineName 上运行" },
+                                    ) {
+                                        if (agentName != null) com.molagpt.app.core.render.RemoteAgentIcon(agentName, Modifier.size(15.dp))
+                                        else Icon(
+                                            Icons.Outlined.DesktopWindows,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                        (settings?.familyLabel ?: agentName?.let { "Agent" })?.let { family ->
+                                            Spacer(Modifier.width(3.dp))
+                                            Text(
+                                                text = family,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = state.modelLabel ?: agentName ?: history?.modelLabel ?: machineName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
                                     )
+                                    if (canPickModel) {
+                                        Icon(
+                                            Icons.Filled.ArrowDropDown,
+                                            contentDescription = "切换模型",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
                                 }
                             }
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = onOpenDrawer) {
-                            Icon(Icons.AutoMirrored.Filled.List, contentDescription = "会话列表")
-                        }
-                    },
-                    actions = {
-                        if (state.draft == null && state.messages.isNotEmpty()) {
-                            IconButton(onClick = { onNewConversation(settings?.providerId, settings?.modelId) }) {
-                                Icon(Icons.Filled.Add, contentDescription = "新对话")
+                        },
+                        navigationIcon = {
+                            if (writing) IconButton(onClick = ::leaveDraft, enabled = !state.sending) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回项目列表")
+                            } else IconButton(onClick = onOpenDrawer) {
+                                Icon(Icons.AutoMirrored.Filled.List, contentDescription = "会话列表")
+                            }
+                        },
+                        actions = {
+                            if (state.draft == null && state.messages.isNotEmpty()) {
+                                IconButton(onClick = {
+                                    val project = if (settings?.isAgent == true) state.projectId ?: "".takeIf { state.projectName == null } else null
+                                    onNewConversation(settings?.providerId, settings?.modelId, project)
+                                }) {
+                                    Icon(Icons.Filled.Add, contentDescription = "新对话")
+                                }
+                            }
+                            IconButton(onClick = onOpenSettings) {
+                                Icon(Icons.Filled.Settings, contentDescription = "设置")
+                            }
+                        },
+                    )
+                    if (parentId != null) {
+                        val parentTitle = directory.firstOrNull { it.id == parentId }?.title
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                Modifier.weight(1f, fill = false)
+                                    .molaGlass(CircleShape, elevation = 2.dp)
+                                    .clickable { onOpenConversation(parentId) }
+                                    .heightIn(min = 40.dp).padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回主对话", Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.primary)
+                                Text(parentTitle?.takeIf { it.isNotBlank() } ?: "返回主对话",
+                                    style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (!projectName.isNullOrBlank()) {
+                                Spacer(Modifier.width(8.dp))
+                                Text(projectName, Modifier.widthIn(max = 112.dp)
+                                    .molaGlass(CircleShape, elevation = 2.dp)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                        IconButton(onClick = onOpenSettings) {
-                            Icon(Icons.Filled.Settings, contentDescription = "设置")
-                        }
-                    },
-                )
+                    }
+                }
             },
             bottomBar = {
-                Box {
-                    if (hasTasks || state.pendingInputs.isNotEmpty()) {
-                        Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.surface))
-                    } else {
-                        MolaBottomEdge(Modifier.matchParentSize())
-                    }
+                Box(Modifier.graphicsLayer { alpha = 1f - hold.fade.value }) {
+                    ComposerBottomEdge()
                     // 底栏内边距取 ime 与导航栏的并集，与聊天页相同。
                     Column(
                         modifier = Modifier
@@ -403,18 +566,47 @@ fun RemoteConversationScreen(
                         }
                         if (hasTasks) {
                             RemoteTasksPanel(
-                                tasks = state.runningTasks,
                                 expanded = tasksExpanded,
-                                onExpandedChange = { tasksExpanded = it },
-                                agents = state.agents,
-                                enabled = state.live,
-                                onOpenAgent = vm::openAgent,
+                                onExpandedChange = { tasksExpanded = it; if (!it) inspected = null },
+                                inspected = inspected,
+                                onInspect = { inspected = it?.id },
+                                onApproval = { selectedApproval = it },
+                                state = state,
+                                onPage = vm::dispatchPage,
+                                onAction = vm::dispatchAction,
+                                onOpenAgent = openTask,
                                 onStop = vm::stopTask,
                             )
                         }
                         val readOnly = state.readOnly
                         val question = state.pendingQuestion
-                        if (question != null && readOnly == null) {
+                        if (browsing) {
+                            Surface(
+                                onClick = { writeIn(null) }, enabled = controlsReady,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                                shape = RoundedCornerShape(26.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            ) {
+                                Row(Modifier.heightIn(min = 52.dp).padding(horizontal = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Filled.Add, null, tint = MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("向 $agentName 提问", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("无项目", style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    IconButton(
+                                        enabled = controlsReady,
+                                        onClick = {
+                                            writeIn(null)
+                                            voice.openVoiceInput()
+                                        },
+                                    ) {
+                                        Icon(Icons.Outlined.Mic, "无项目语音输入", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                        } else if (question != null && readOnly == null) {
                             RemoteUserQuestionCard(
                                 ui = question,
                                 agentName = settings?.takeIf { it.isAgent }?.provider ?: "MolaGPT",
@@ -429,14 +621,25 @@ fun RemoteConversationScreen(
                                 onSubmit = vm::submitAnswers,
                             )
                         } else if (agentApproval != null && readOnly == null) {
-                            AgentApprovalCard(
-                                approval = agentApproval,
-                                waiting = state.approvals.count { it.isAgent } - 1,
-                                modeControl = modeControl,
-                                enabled = state.live && !state.settingApprovalMode && state.answeringApproval != agentApproval.requestId,
-                                onStop = vm::stop,
-                                onDecide = { decision, note -> vm.approve(agentApproval.requestId, decision, note) },
-                            )
+                            if (approvals.size > 1) {
+                                val at = approvals.indexOf(agentApproval)
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(onClick = { selectedApproval = approvals[(at + approvals.size - 1) % approvals.size].requestId }) { Text("上一项") }
+                                    Text("${at + 1} / ${approvals.size}")
+                                    TextButton(onClick = { selectedApproval = approvals[(at + 1) % approvals.size].requestId }) { Text("下一项") }
+                                }
+                            }
+                            val approvalState = rememberSaveableStateHolder()
+                            approvalState.SaveableStateProvider(agentApproval.requestId) {
+                                AgentApprovalCard(
+                                    approval = agentApproval,
+                                    modeControl = if (agentApproval.sourceConversationId == null) modeControl else null,
+                                    onOpenConversation = onOpenConversation,
+                                    enabled = state.live && !state.settingApprovalMode && state.answeringApproval != agentApproval.requestId,
+                                    onStop = { vm.stopApproval(agentApproval) },
+                                    onDecide = { decision, note -> vm.approve(agentApproval.requestId, decision, note) },
+                                )
+                            }
                         } else if (readOnly != null) {
                             Text(
                                 readOnly,
@@ -453,11 +656,16 @@ fun RemoteConversationScreen(
                                     onChange = { id, promote -> vm.changeInput(id, promote, ::restore) },
                                 )
                             }
-                            composerState.SaveableStateProvider("composer") {
+                            composerState.SaveableStateProvider(if (writing) "$agentName/$destination" else "composer") {
                                 val rules = settings?.attachments
+                                DisposableEffect(voice, settings?.providerId, state.draft?.project?.id) {
+                                    onDispose { voice.resetInput() }
+                                }
                                 Composer(
+                                    voice = voice,
                                     glass = true,
-                                    enabled = state.live,
+                                    enabled = state.live && !awaitingProject && !(writing && state.opening),
+                                    focusOnOpen = writing,
                                     isStreaming = state.busy,
                                     enterToSend = enterToSend,
                                     enabledTools = EnabledTools(network = settings?.networkOn == true),
@@ -515,15 +723,6 @@ fun RemoteConversationScreen(
                                                 onSelect = vm::selectModel,
                                             )
                                         }
-                                        settings?.approval?.takeIf { it.visible && !settings.isAgent }?.let { approval ->
-                                            RemoteApprovalModeControl(
-                                                approval = approval,
-                                                machineName = machineName,
-                                                enabled = state.live,
-                                                changing = state.settingApprovalMode,
-                                                onSelect = vm::setApprovalMode,
-                                            )
-                                        }
                                         if (settings?.agentControls == true) {
                                             com.molagpt.app.core.render.ToolChip("计划", settings.plan, controlsReady && !state.busy,
                                                 { vm.setPlan(!settings.plan) })
@@ -550,25 +749,49 @@ fun RemoteConversationScreen(
             },
         ) { inner ->
             val draft = state.draft
-            if (draft != null && settings?.isAgent == true && state.messages.isEmpty()) {
-                AgentStart(
-                    settings = settings,
-                    draft = draft,
-                    machineName = machineName,
-                    enabled = controlsReady,
-                    onPickProject = vm::selectProject,
-                    onPickSession = { vm.continueSession(it, onOpenConversation) },
-                    contentPadding = PaddingValues(
-                        start = 12.dp,
-                        end = 12.dp,
-                        top = inner.calculateTopPadding(),
-                        bottom = inner.calculateBottomPadding() + 16.dp,
-                    ),
-                    listState = listState,
-                )
+            if (state.messages.isEmpty() && (state.connecting || state.opening) &&
+                (draft == null || (settings == null && agentName == null))
+            ) {
+                Box(Modifier.fillMaxSize().padding(inner), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.semantics { contentDescription = "正在加载对话" })
+                }
+                return@MolaScaffold
+            }
+            if (draft == null && state.live && state.messages.isEmpty() && !state.hasOlder) {
+                Box(Modifier.fillMaxSize().padding(inner), contentAlignment = Alignment.Center) {
+                    Text("暂无消息", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                return@MolaScaffold
+            }
+            if (draft != null && agentName != null && state.messages.isEmpty()) {
+                val loading = settings == null || draft.loadingProjects || state.opening
+                if (awaitingProject || (loading && !writing)) {
+                    Box(Modifier.fillMaxSize().padding(inner), contentAlignment = Alignment.Center) {
+                        if (state.connecting || state.opening || draft.loadingProjects) CircularProgressIndicator()
+                    }
+                } else {
+                    val key = "$browserKey/$agentName/" + if (writing) "draft/$destination" else "projects"
+                    browserState.SaveableStateProvider(key) {
+                        AgentStart(
+                            agentName = agentName,
+                            draft = draft,
+                            directory = directory,
+                            writing = writing,
+                            enabled = controlsReady,
+                            onNew = ::writeIn,
+                            onOpen = onOpenConversation,
+                            onLoadSessions = vm::loadSessions,
+                            onContinue = { vm.continueSession(it.id, it.projectId, onOpenConversation) },
+                            drawerOpen = drawerOpen,
+                            contentPadding = inner,
+                            listState = rememberLazyListState(),
+                        )
+                    }
+                }
                 return@MolaScaffold
             }
             if (draft != null && state.messages.isEmpty()) {
+                if (settings == null) return@MolaScaffold
                 // 只用来显示：提示词留在电脑上，这里放的是电脑给的预览；顺序沿用电脑的排列。
                 val personas = remember(draft.personas) {
                     draft.personas.mapIndexed { index, it ->
@@ -597,11 +820,23 @@ fun RemoteConversationScreen(
                 }
                 return@MolaScaffold
             }
-            val subagentLinks = remember(state.conversationId, state.tasksSupported, state.agents, state.live, vm) {
-                val agents = state.agents.associateBy { it.id }
+            val subagentLinks = remember(state.conversationId, state.tasksSupported, state.agents, state.dispatchRefs, state.approvals, state.live, vm, onOpenConversation) {
+                val agents = state.dispatchRefs + state.agents.associateBy { it.id }
                 if (state.tasksSupported) SubagentLinks(agents.keys, inlineRow = { ids ->
-                    RemoteDispatchSummary(ids.mapNotNull(agents::get), state.live, vm::openAgent) { tasksExpanded = true }
-                }, open = vm::openAgent) else null
+                    val items = ids.mapNotNull(agents::get)
+                    val delegated = items.filter { it.conversationId != null }
+                    if (delegated.isNotEmpty()) {
+                        DispatchOverview(delegated) { task ->
+                            val approval = state.approvals.firstOrNull { it.isAgent && it.sourceConversationId == task.conversationId }
+                            if (task.status == "waiting" && task.waitReason == "question" && task.conversationId != null)
+                                onOpenConversation(task.conversationId)
+                            else if (approval != null) selectedApproval = approval.requestId
+                            else { inspected = task.id; tasksExpanded = true }
+                        }
+                    }
+                    val internal = items.filter { it.conversationId == null }
+                    if (internal.isNotEmpty()) RemoteDispatchSummary(internal, state.live, openTask) { tasksExpanded = true }
+                }, open = openTask) else null
             }
             val fileActions = remember(state.downloads) { FileCardActions(state.downloads, vm::openFile) }
             CompositionLocalProvider(LocalSubagentLinks provides subagentLinks, LocalFileCardActions provides fileActions) {
@@ -676,6 +911,7 @@ fun RemoteConversationScreen(
                 )
             }
         }
+        hold.Overlay()
         RemoteFilePreview(state.openedFile, backEnabled = !drawerOpen, onClose = vm::closeFile)
     }
 }
@@ -745,7 +981,7 @@ private fun StatusLine(state: RemoteConversationUiState, onRetry: () -> Unit, on
     }
     val model = when {
         state.unpaired -> StatusModel("配对已失效，请重新配对", error = true)
-        state.notice != null -> StatusModel(state.notice, error = true, action = "关闭")
+        state.notice != null -> StatusModel(state.notice, error = true, action = if (state.live) "关闭" else "重试")
         waiting && (slow || state.retrying) -> StatusModel("正在连接电脑…", progress = true)
         waiting || state.live -> null
         else -> {
@@ -769,7 +1005,7 @@ private fun StatusLine(state: RemoteConversationUiState, onRetry: () -> Unit, on
             ) {
                 StatusPill(
                     model = current,
-                    onAction = if (current.error) onDismiss else onRetry,
+                    onAction = if (current.error && state.live) onDismiss else onRetry,
                 )
             }
         }

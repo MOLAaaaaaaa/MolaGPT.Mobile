@@ -48,8 +48,9 @@ object DesktopMessageMapper {
         val truncated = message.long("truncated")
 
         if (role == Role.USER) {
-            val notice = message.string("kind") == "task_notification"
-            val text = if (notice) taskNotice(content) else content
+            val task = message.string("kind") == "task_notification"
+            val notice = task || message.string("kind") == "agent_message"
+            val text = if (task) taskNotice(content, message.string("taskTitle")) else content
             return ChatMessage(
                 messageId = id,
                 sessionId = conversationId,
@@ -62,7 +63,10 @@ object DesktopMessageMapper {
                     else listOf(MessageFragment.Text("$id:t0", text)),
                 rawText = text,
                 attachments = attachments(id, meta),
-                metadata = buildMap { if (truncated != null) put(TRUNCATED_KEY, truncated.toString()) },
+                metadata = buildMap {
+                    if (truncated != null) put(TRUNCATED_KEY, truncated.toString())
+                    if (task && "<task-id>dispatch-" in content) put("dispatch_report", "1")
+                },
             )
         }
 
@@ -340,19 +344,23 @@ object DesktopMessageMapper {
 
     private val noticeBlock = Regex("<task-notification>(.*?)</task-notification>", RegexOption.DOT_MATCHES_ALL)
 
-    internal fun taskNotice(content: String): String {
-        val lines = noticeBlock.findAll(content).map { block ->
+    internal fun taskNotice(content: String, title: String? = null): String {
+        val blocks = noticeBlock.findAll(content).toList()
+        if (blocks.size > 1 && blocks.all { "<task-id>dispatch-" in it.value }) return "${blocks.size} 项结果已回报"
+        val lines = blocks.map { block ->
             fun tag(name: String): String? = Regex("<$name>(.*?)</$name>", RegexOption.DOT_MATCHES_ALL)
                 .find(block.groupValues[1])?.groupValues?.get(1)?.trim()
-            val label = tag("label")?.takeIf { it.isNotBlank() } ?: "后台任务"
+            val label = tag("label")?.takeIf { it.isNotBlank() }?.let { "后台任务「$it」" }
+                ?: title?.takeIf { blocks.size == 1 }?.let { "子任务「$it」" } ?: "子任务"
             val status = when (tag("status")) {
                 "completed" -> "已完成"
                 "failed" -> "失败"
-                "cancelled" -> "已停止"
+                "cancelled", "stopped" -> "已停止"
                 "interrupted" -> "已中断"
+                "unknown" -> "状态未知"
                 else -> "已结束"
             }
-            listOfNotNull("后台任务「$label」$status", tag("elapsed")).joinToString(" · ")
+            listOfNotNull("$label$status", tag("elapsed")).joinToString(" · ")
         }.toList()
         return lines.joinToString("\n").ifEmpty { "（后台任务完成，已通知 Agent）" }
     }

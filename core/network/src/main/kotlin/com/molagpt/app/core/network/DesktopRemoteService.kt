@@ -578,6 +578,8 @@ class DesktopRemoteService(
                 reviewModel = data.string("reviewModel"),
                 reviewMissing = data.string("reviewMissing"),
                 perConversation = perConversation,
+                fullSelectable = data.bool("fullSelectable") != false,
+                limited = data.bool("limited") == true,
             )
         }
 
@@ -596,6 +598,9 @@ class DesktopRemoteService(
                         )
                     },
                 ).takeIf { it.models.isNotEmpty() }
+            } + (data["disabledAgents"] as? JsonArray).orEmpty().mapNotNull { item ->
+                val name = (item as? JsonPrimitive)?.content ?: return@mapNotNull null
+                RemoteModelGroup("disabled:$name", name, "agent", emptyList())
             }
 
         fun parseDraftDefaults(data: JsonObject): RemoteDraftDefaults? = RemoteDraftDefaults(
@@ -639,6 +644,8 @@ class DesktopRemoteService(
             sessionGrant = data.string("sessionGrant"),
             clipped = data.bool("clipped") == true,
             acceptsNote = data.bool("note") == true,
+            sourceConversationId = data.string("sourceConversationId")?.takeIf { it.isNotBlank() },
+            sourceTitle = data.string("sourceTitle"),
         )
 
         fun parseFileChanges(data: JsonElement?): List<FileChange> =

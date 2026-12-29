@@ -3,6 +3,9 @@ package com.molagpt.app.feature.session
 import androidx.compose.runtime.Immutable
 import com.molagpt.app.core.model.Conversation
 import com.molagpt.app.core.model.DesktopConversation
+import com.molagpt.app.core.model.desktopFamilies
+import com.molagpt.app.core.model.childSummary
+import com.molagpt.app.core.model.desktopThreadTitle
 import com.molagpt.app.core.model.Persona
 import com.molagpt.app.core.storage.SessionHit
 import java.text.SimpleDateFormat
@@ -40,6 +43,12 @@ sealed interface SessionListItem {
     /** 电脑 Work 会话，按更新时间与本地会话交错排列。 */
     data class Desktop(
         val row: DesktopSidebarConversation,
+        val title: String,
+        val groupTime: Long,
+        val parentKey: String? = null,
+        val childSummary: String = "",
+        val childKeys: List<String> = emptyList(),
+        val childProviders: List<String?> = emptyList(),
         val time: String,
         override val groupLabel: String,
         /** 来源标签里的次要信息：离线状态，以及多台电脑时的电脑名。 */
@@ -116,12 +125,31 @@ internal class SessionListGrouping(
         )
     }
 
-    fun desktopRow(row: DesktopSidebarConversation, showMachine: Boolean): SessionListItem.Desktop {
+    fun desktopRows(rows: List<Pair<DesktopSidebarConversation, Boolean>>): List<SessionListItem.Desktop> =
+        rows.desktopFamilies(
+            { (row) -> "${row.machineId}/${row.conversation.id}" },
+            { (row) -> row.conversation.parentId?.let { "${row.machineId}/$it" } },
+        ).flatMap { family ->
+            val groupTime = family.maxOf { it.first.conversation.updatedAtMs }
+            val children = family.drop(1).map { it.first.conversation }
+            family.mapIndexed { index, (row, showMachine) ->
+                val item = desktopRow(row, showMachine, groupTime, index > 0)
+                if (index == 0) item.copy(childSummary = children.childSummary(row.conversation.dispatchAlert),
+                    childProviders = children.map { it.providerLabel },
+                    childKeys = children.map { "${row.machineId}/${it.id}" })
+                else item.copy(parentKey = "${row.machineId}/${row.conversation.parentId}",
+                    childKeys = children.map { "${row.machineId}/${it.id}" })
+            }
+        }
+
+    private fun desktopRow(row: DesktopSidebarConversation, showMachine: Boolean, groupTime: Long, nested: Boolean): SessionListItem.Desktop {
         val at = row.conversation.updatedAtMs
         return SessionListItem.Desktop(
             row = row,
+            title = desktopThreadTitle(row.conversation.title, row.conversation.parentId, nested),
+            groupTime = groupTime,
             time = if (at > 0) timeLabel(at, startToday, startWeek, timeFormat, dateFormat) else "",
-            groupLabel = groupOf(at),
+            groupLabel = groupOf(groupTime),
             detail = listOfNotNull(
                 "离线".takeIf { !row.online },
                 row.machineName.takeIf { showMachine },

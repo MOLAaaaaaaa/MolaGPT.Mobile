@@ -1,6 +1,7 @@
 package com.molagpt.app.feature.agentcontrol.desktop
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -47,9 +48,13 @@ internal fun RemoteProjectControl(
     compact: Boolean = true,
 ) {
     var showSheet by remember { mutableStateOf(false) }
-    if (!compact && selected != null) {
-        TextButton(onClick = { showSheet = true }, enabled = enabled) {
-            Text(selected.name, modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall)
+    if (!compact) {
+        TextButton(
+            onClick = { showSheet = true },
+            enabled = enabled,
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        ) {
+            Text(selected?.name ?: "无项目", modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall)
             Icon(Icons.Filled.ArrowDropDown, contentDescription = "切换项目")
         }
     } else ToolChip(

@@ -274,6 +274,7 @@ internal fun MessageList(
             }
     }
 
+    var unreadReport by remember(messages.firstOrNull()?.sessionId) { mutableStateOf(false) }
     var lastSeenMessageId by remember { mutableStateOf<String?>(null) }
     val lastMessage = messages.lastOrNull()
     // 切换版本 / 编辑分支时的视口锚定：记录切换栏当前屏幕纵坐标，新分支排版完成后把切换栏滚回原位，
@@ -335,7 +336,15 @@ internal fun MessageList(
             pendingAnchor = null
         }
         if (lastMessage.messageId != lastSeenMessageId) {
+            val previous = lastSeenMessageId
             lastSeenMessageId = lastMessage.messageId
+            if (!autoFollow && previous != null) {
+                val start = messages.indexOfLast { it.messageId == previous }
+                if (start >= 0 && messages.subList(start + 1, messages.size).any { it.metadata["dispatch_report"] == "1" })
+                    unreadReport = true
+                if (unreadReport && lastMessage.role != Role.USER) return@LaunchedEffect
+            }
+            unreadReport = false
             autoFollow = true
             pinnedTurn = -1
             listState.scrollToBottom()
@@ -668,8 +677,10 @@ internal fun MessageList(
                 ),
             )
         }
+        LaunchedEffect(autoFollow) { if (autoFollow) unreadReport = false }
         JumpToBottomButton(
-            visible = showJumpToBottom,
+            visible = showJumpToBottom || unreadReport,
+            report = unreadReport,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = bottomOverlayPadding + 16.dp),
             onClick = {
                 // 点一下 = 明确表达「我要看最新的」，所以顺手把跟随打开：
@@ -687,6 +698,7 @@ internal fun MessageList(
 @Composable
 private fun JumpToBottomButton(
     visible: Boolean,
+    report: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -704,7 +716,9 @@ private fun JumpToBottomButton(
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
             shadowElevation = 4.dp,
         ) {
-            Icon(
+            if (report) androidx.compose.material3.Text("↓  新回报", Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                style = MaterialTheme.typography.labelMedium)
+            else Icon(
                 imageVector = Icons.Filled.KeyboardArrowDown,
                 contentDescription = "回到最新消息",
                 modifier = Modifier.padding(6.dp).size(22.dp),
@@ -1117,7 +1131,12 @@ internal fun List<ChatMessage>.toMessageRows(
                 while (fragmentIndex < bodyFragments.size) {
                     val next = bodyFragments[fragmentIndex] as? MessageFragment.ToolCall ?: break
                     if (!next.isDispatch()) break
-                    if (placed.add(next.agentId!!)) tools += next
+                    if (next.agentId!!.startsWith("dispatch-")) {
+                        if (next.agentId !in placed) {
+                            bodyFragments.filterIsInstance<MessageFragment.ToolCall>()
+                                .filterTo(tools) { it.isDispatch() && it.agentId!!.startsWith("dispatch-") && placed.add(it.agentId!!) }
+                        }
+                    } else if (placed.add(next.agentId!!)) tools += next
                     fragmentIndex++
                     if (next.name == "server_subagents") break
                 }
@@ -1367,7 +1386,10 @@ private fun MessageFragment.ToolCall.isWebSearchTool(): Boolean =
     name == "search_web" || name == "web_search"
 
 private fun MessageFragment.ToolCall.isDispatch() =
-    agentId != null && (name == "agent_task" || name == "spawn_agent" || name == "server_subagents")
+    agentId != null && when (name) {
+        "agent_task", "spawn_agent", "server_subagents", "delegate_task", "send_message" -> true
+        else -> false
+    }
 
 internal data class CollectedProcessTimeline(
     val firstFragmentId: String,

@@ -194,6 +194,7 @@ fun Composer(
     quote: String? = null,
     onClearQuote: () -> Unit = {},
     voice: VoiceInputController? = null,
+    focusOnOpen: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     var localText by rememberSaveable { mutableStateOf("") }
@@ -204,15 +205,21 @@ fun Composer(
     var attachMenuOpen by remember { mutableStateOf(false) }
     val isEditing = editingMessage != null
     val inputFocus = remember { FocusRequester() }
+    if (focusOnOpen && enabled) LaunchedEffect(Unit) {
+        if (voice?.voiceMode != true && voice?.setupOpen != true) inputFocus.requestFocus()
+    }
     val focus = LocalFocusManager.current
     val voiceMode = voice?.voiceMode == true
     // 长按时原输入栏随浮层淡出，保留布局和正在接收手势的节点。
     val run = voice?.recording?.takeUnless { it.holding }
     val recording = voice?.recording != null
     var focusAfterVoice by remember { mutableStateOf(false) }
-    val appendEdit: (String) -> Unit = { editedText = mergeVoiceText(editedText, it) }
+    val appendTranscript: (String) -> Unit = {
+        if (isEditing) editedText = mergeVoiceText(editedText, it)
+        else localText = mergeVoiceText(localText, it)
+    }
     val voiceEnabled = enabled && sendEnabled && !isStreaming
-    val starter = if (voice != null) rememberVoiceStarter(voice, voiceEnabled, appendEdit) else null
+    val starter = if (voice != null) rememberVoiceStarter(voice, voiceEnabled, localText.isBlank(), appendTranscript) else null
     val regions = remember { VoiceRegions() }
     LaunchedEffect(voiceMode) {
         if (!voiceMode && focusAfterVoice) {
@@ -228,7 +235,9 @@ fun Composer(
     val text = if (isEditing) editedText else normalText
     // 自动提交可能在建会话或保存消息时失败，恢复显示保留下来的转写。
     LaunchedEffect(sendEnabled, text.isNotEmpty()) {
-        if (sendEnabled && text.isNotEmpty() && voice?.recording == null) voice?.voiceMode = false
+        if ((draftText != null || restoreDraft != null) && sendEnabled && text.isNotEmpty() && voice?.recording == null) {
+            voice?.voiceMode = false
+        }
     }
     var restoredRevision by rememberSaveable { mutableStateOf<Long?>(null) }
     LaunchedEffect(restoreDraft?.revision) {
@@ -342,7 +351,7 @@ fun Composer(
             animationSpec = MolaMotion.standard(MolaMotion.Short),
             label = "composerTopRow",
         ) { current ->
-            if (current != null && voice != null) VoiceTopRow(voice, current, appendEdit)
+            if (current != null && voice != null) VoiceTopRow(voice, current, appendTranscript)
             else if (showTools) Row(
                 modifier = Modifier
                     .fillMaxSize()
@@ -529,9 +538,11 @@ fun Composer(
                         )
                     }
                 }
-                beforeSend?.invoke()
+                if (!voiceMode) beforeSend?.invoke()
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (voice != null) {
+                    // 插队和停止同时出现时，为右侧的审批与发送操作留出空间。
+                    val showMic = voice != null && (beforeSend == null || !canGuide)
+                    if (voice != null && showMic) {
                         RoundIconButton(
                             icon = if (voiceMode) Icons.Outlined.Keyboard else Icons.Outlined.Mic,
                             contentDescription = if (voiceMode) "切换到文字输入" else "语音输入",
@@ -545,14 +556,10 @@ fun Composer(
                                         focusAfterVoice = true
                                         voice.voiceMode = false
                                     }
-                                    voice.ready() -> {
-                                        focus.clearFocus()
-                                        voice.enterVoiceMode()
-                                    }
                                     voice.setupOpen -> voice.setupOpen = false
                                     else -> {
                                         focus.clearFocus()
-                                        voice.openSetup()
+                                        voice.openVoiceInput()
                                     }
                                 }
                             },
@@ -565,7 +572,7 @@ fun Composer(
                         exit = fadeOut(MolaMotion.effects()) + shrinkHorizontally(MolaMotion.spatialSettle(), shrinkTowards = Alignment.Start),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (voice != null) Spacer(Modifier.width(6.dp))
+                            if (showMic) Spacer(Modifier.width(6.dp))
                             if (canGuide) {
                                 RoundIconButton(
                                     icon = Icons.Filled.Stop, contentDescription = "停止生成",

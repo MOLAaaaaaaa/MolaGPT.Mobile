@@ -152,7 +152,7 @@ class ChatViewModel(
     private val slidesSummaryStore: SlidesSummaryStore = SlidesSummaryStore(),
     private val savedState: SavedStateHandle = SavedStateHandle(),
     private val onReconcileSession: (suspend (String) -> Unit)? = null,
-) : ViewModel() {
+) : ViewModel(), VoiceInputHost {
     suspend fun runToolCardAction(tool: MessageFragment.ToolCall): MessageFragment.ToolCall {
         val info = requireNotNull(tool.serverTool)
         val undoId = info.undoId ?: return serverToolApi.retry(requireNotNull(info.retryTicket))
@@ -594,8 +594,8 @@ class ChatViewModel(
         savedState["draftText"] = text
     }
 
-    internal fun voiceTarget(): VoiceTarget? {
-        if (sessionRepository.identity.value != openingIdentity) return null
+    override fun voiceTarget(generation: Long): VoiceTarget? {
+        if (generation != openingIdentity.generation || sessionRepository.identity.value != openingIdentity) return null
         val visible = modelsFlow.value.filter { it.providerKind == _conversationProviderKind.value && it.supportsChat }
         val model = selectedModelFor(_selectedModel.value, _conversationProviderId.value, visible)
         return VoiceTarget(
@@ -607,17 +607,18 @@ class ChatViewModel(
     }
 
     /** 在主线程一次性校验并写入，不等 Compose 重组。发送失败或受阻时保留已经写入的草稿。 */
-    internal fun commitVoiceTranscript(start: VoiceTarget, text: String, auto: Boolean, appendEdit: (String) -> Unit) {
-        val current = voiceTarget() ?: return
-        if (!start.sameDraft(current) || text.isBlank()) return
+    override fun commitVoiceTranscript(start: VoiceTarget, text: String, auto: Boolean, append: (String) -> Unit): Boolean {
+        val current = voiceTarget(start.generation) ?: return false
+        if (!start.sameDraft(current) || text.isBlank()) return false
         if (current.editRevision != null) {
-            appendEdit(text)
-            return
+            append(text)
+            return false
         }
         val submit = auto && start.canAutoSend(current) && !historyBlocked() && !historyConflict &&
             !_manualCompacting.value && !isSubmitting && !backgroundStreams.isStreaming(sessionId)
         saveDraftText(mergeVoiceText(draft.text.value, text))
         if (submit) send(draft.text.value)
+        return isSubmitting
     }
     private val conversationFlow = sessionRepository.observe(sessionId)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)

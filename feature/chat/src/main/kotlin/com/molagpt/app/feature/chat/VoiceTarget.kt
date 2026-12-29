@@ -2,18 +2,28 @@ package com.molagpt.app.feature.chat
 
 import com.molagpt.app.core.model.ProviderKind
 
-internal data class VoiceTarget(
+interface VoiceInputHost {
+    fun voiceTarget(generation: Long): VoiceTarget?
+
+    /** 返回是否已开始发送，未发送时切回文字输入。 */
+    fun commitVoiceTranscript(start: VoiceTarget, text: String, auto: Boolean, append: (String) -> Unit): Boolean
+}
+
+data class VoiceTarget(
     val session: String,
     val generation: Long,
     val editRevision: Long?,
     val draftRevision: Long,
     val model: String?,
     val provider: String?,
-    val kind: ProviderKind,
+    val kind: ProviderKind?,
     val plain: Boolean,
+    val projectId: String? = null,
+    val personaId: String? = null,
 ) {
     fun sameDraft(other: VoiceTarget) =
-        session == other.session && generation == other.generation && editRevision == other.editRevision
+        session == other.session && generation == other.generation && editRevision == other.editRevision &&
+            projectId == other.projectId
 
     fun canAutoSend(other: VoiceTarget) = plain && editRevision == null && this == other
 }

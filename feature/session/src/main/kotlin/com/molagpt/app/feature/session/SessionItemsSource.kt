@@ -80,14 +80,14 @@ class SessionItemsSource internal constructor(
                     val local = sessionRepository.pagedSessions(query, filter).cachedIn(this)
                     combine(local, desktopFlow) { paging, desktop ->
                         val grouping = SessionListGrouping(keyPrefix = keyPrefix)
-                        val remote = desktop.map { (row, showMachine) -> grouping.desktopRow(row, showMachine) }
+                        val remote = grouping.desktopRows(desktop)
                         paging
                             .map { hit -> grouping.row(hit) }
                             .insertSeparators<SessionListItem.Row, Any> { before, after ->
                                 if (before == null && after == null) return@insertSeparators null
                                 val upper = before?.let(::sortKey) ?: Long.MAX_VALUE
                                 val lower = after?.let(::sortKey) ?: Long.MIN_VALUE
-                                remote.filter { it.row.conversation.updatedAtMs.let { at -> at > lower && at <= upper } }
+                                remote.filter { it.groupTime > lower && it.groupTime <= upper }
                                     .takeIf { it.isNotEmpty() }
                                     ?.let(::DesktopRun)
                             }
@@ -115,7 +115,7 @@ class SessionItemsSource internal constructor(
             .distinctUntilChanged()
             .map { desktop ->
                 val grouping = SessionListGrouping()
-                val rows = desktop.map { (row, showMachine) -> grouping.desktopRow(row, showMachine) }
+                val rows = grouping.desktopRows(desktop)
                 buildList {
                     rows.forEachIndexed { index, row ->
                         grouping.headerBetween(rows.getOrNull(index - 1), row)?.let(::add)

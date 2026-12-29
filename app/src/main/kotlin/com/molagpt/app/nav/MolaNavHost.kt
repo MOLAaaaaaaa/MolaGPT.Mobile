@@ -69,6 +69,9 @@ import com.molagpt.app.feature.chat.SlidesLibraryScreen
 import com.molagpt.app.core.model.ProviderModel
 import com.molagpt.app.feature.chat.ModelMenuContent
 import com.molagpt.app.feature.chat.ChatViewModel
+import com.molagpt.app.feature.chat.VoiceInputController
+import com.molagpt.app.feature.chat.VoiceInputHost
+import com.molagpt.app.feature.chat.rememberVoiceInput
 import com.molagpt.app.feature.chat.DesktopModelsState
 import com.molagpt.app.feature.chat.DesktopRunTarget
 import com.molagpt.app.feature.imagegen.Base64ToolScreen
@@ -1016,11 +1019,7 @@ fun MolaNavHost(
     StartupNoticesHost(
         versionName = com.molagpt.app.BuildConfig.VERSION_NAME,
         settingsStore = container.settingsStore,
-        onOpenPersonaManagement = {
-            if (navController.currentDestination?.route != Routes.PERSONA_MANAGEMENT) {
-                navController.navigate(Routes.PERSONA_MANAGEMENT) { launchSingleTop = true }
-            }
-        },
+        onOpenDesktops = openDesktops,
         onOpenSupport = openSupport,
     )
     }
@@ -1074,6 +1073,7 @@ private fun ChatHost(
     var slidesCreateRequest by remember { mutableIntStateOf(0) }
     val drawerProgress = remember { Animatable(0f) }
     // 主页正在显示的电脑对话；null 即显示本地会话 currentSessionId。
+    val projectBrowsers = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     var desktopTarget by rememberSaveable(stateSaver = DesktopChatTargetSaver) { mutableStateOf<DesktopChatTarget?>(null) }
     // 电脑对话的 ViewModel 放在它自己的存储里：切走就清掉，断开实时连接；跳到设置等二级页再回来时保留。
     val remoteChatHost: RemoteChatHost = viewModel { RemoteChatHost() }
@@ -1320,7 +1320,7 @@ private fun ChatHost(
         val anon = machineId in anonService.pairedDeviceIds()
         val service: RemoteDesktopChannel = if (anon) anonService else container.desktopRemoteService
         // 取过就先显示上次的模型，后台刷新；只有第一次才显示读取中。
-        val cached = service.cachedModelGroups(machineId)
+        val cached = service.cachedModelGroups(machineId)?.filterNot { it.isAgent }?.takeIf { it.isNotEmpty() }
         desktopModels = DesktopModelsState(machineId, loading = cached == null, groups = cached.orEmpty())
         desktopModelsJob = scope.launch {
             desktopModels = try {
@@ -1430,6 +1430,12 @@ private fun ChatHost(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
+        val voiceInput: @Composable (VoiceInputHost) -> VoiceInputController = { host ->
+            rememberVoiceInput(
+                host, container.voiceStandby, container.credentialStore, container.settingsStore,
+                container.settingsFlow, container.accountStatusCache, onOpenVoiceInput, onOpenSupport, onOpenLogin,
+            )
+        }
         // 内容：电脑对话或本地聊天页，同在主页上，共用侧边栏。
         val selectedSessionId = currentSessionId
         val shownDesktop = desktopTarget
@@ -1456,6 +1462,14 @@ private fun ChatHost(
                 )
                 RemoteConversationScreen(
                     vm = remoteVm,
+                    voiceInput = voiceInput,
+                    draftAgentName = shownDesktop.draftAgentName,
+                    directory = remember(desktopSidebarSessions, shownDesktop.machineId) {
+                        desktopSidebarSessions.filter { it.machineId == shownDesktop.machineId }.map { it.conversation }
+                    },
+                    browserState = projectBrowsers,
+                    browserKey = "$historyScope/${shownDesktop.machineId}",
+                    initialProject = shownDesktop.initialProject,
                     machineName = shownDesktop.machineName.ifBlank { "电脑" },
                     enterToSend = settings.enterToSend,
                     onVisible = { visible ->
@@ -1463,8 +1477,10 @@ private fun ChatHost(
                             if (visible) "${shownDesktop.machineId}/${remoteVm.state.value.conversationId}" else null
                     },
                     onOpenDrawer = { drawerOpen = true },
-                    onNewConversation = { providerId, modelId ->
+                    onNewConversation = { providerId, modelId, projectId ->
                         desktopTarget = shownDesktop.copy(
+                            initialProject = projectId,
+                            draftAgentName = remoteVm.state.value.settings?.takeIf { it.isAgent }?.provider,
                             conversationId = null,
                             providerId = providerId,
                             modelId = modelId,
@@ -1545,10 +1561,7 @@ private fun ChatHost(
                 ChatScreen(
                     viewModel = chatVm,
                     questionService = container.molaGptChatService,
-                    voice = com.molagpt.app.feature.chat.rememberVoiceInput(
-                        chatVm, container.voiceStandby, container.credentialStore, container.settingsStore,
-                        container.settingsFlow, container.accountStatusCache, onOpenVoiceInput, onOpenSupport, onOpenLogin,
-                    ),
+                    voice = voiceInput(chatVm),
                     securityStatus = accountStatus?.securityStatus,
                     onOpenAccountSecurity = {
                         scope.launch { openAccountSecurity(container, securityContext, onAuthExpired) }
@@ -1717,6 +1730,8 @@ internal data class DesktopChatTarget(
     val providerId: String? = null,
     val modelId: String? = null,
     val draftKey: String = "",
+    val draftAgentName: String? = null,
+    val initialProject: String? = null,
 ) {
     val key: String get() = if (draftKey.isNotEmpty()) "$machineId/draft:$draftKey" else "$machineId/$conversationId"
 }
@@ -1724,7 +1739,10 @@ internal data class DesktopChatTarget(
 private val DesktopChatTargetSaver = Saver<DesktopChatTarget?, ArrayList<String>>(
     save = { target ->
         target?.let {
-            arrayListOf(it.machineId, it.conversationId.orEmpty(), it.machineName, it.providerId.orEmpty(), it.modelId.orEmpty(), it.draftKey)
+            arrayListOf(
+                it.machineId, it.conversationId.orEmpty(), it.machineName, it.providerId.orEmpty(),
+                it.modelId.orEmpty(), it.draftKey, it.draftAgentName.orEmpty(),
+            ).apply { it.initialProject?.let { id -> add(id) } }
         }
     },
     restore = { saved ->
@@ -1735,6 +1753,8 @@ private val DesktopChatTargetSaver = Saver<DesktopChatTarget?, ArrayList<String>
             providerId = saved[3].ifEmpty { null },
             modelId = saved[4].ifEmpty { null },
             draftKey = saved[5],
+            draftAgentName = saved.getOrNull(6)?.ifEmpty { null },
+            initialProject = saved.getOrNull(7),
         )
     },
 )

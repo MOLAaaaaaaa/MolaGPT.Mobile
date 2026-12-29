@@ -59,17 +59,22 @@ import com.molagpt.app.feature.chat.ToolCallRow
 import com.molagpt.app.feature.chat.topBarOverlap
 
 @Composable
-internal fun RemoteAgentRow(agent: RemoteAgent, now: Long, onClick: () -> Unit) {
+internal fun RemoteAgentRow(agent: RemoteAgent, now: Long, trailing: @Composable () -> Unit, onClick: () -> Unit) {
     com.molagpt.app.core.render.SubagentTaskRow(
-        title = agent.label, status = RemoteTasks.statusText(agent.status), running = agent.isRunning,
+        title = agent.title, status = agent.stateText, running = agent.isRunning,
         failed = agent.status == "failed", subtitle = agentSubtitle(agent, now),
-        action = agent.currentAction.takeIf { agent.isRunning }, failure = agent.failure, onClick = onClick,
+        action = agent.currentAction.takeIf { agent.isRunning }, failure = agent.failure, trailing = trailing, onClick = onClick,
     )
 }
 
 private fun agentSubtitle(agent: RemoteAgent, now: Long): String {
     val elapsed = agent.elapsedMs?.let { RemoteTasks.formatElapsed(if (agent.isRunning) it + (now - agent.receivedAtMs) else it) }
-    return listOfNotNull(agent.model.takeIf { it.isNotBlank() }, elapsed).joinToString(" · ")
+    return listOfNotNull(agent.engine, agent.reportText, agent.reportMode, when (agent.workspace) {
+        "shared" -> "共享目录"
+        "worktree" -> "独立工作树"
+        "separate" -> "独立目录"
+        else -> null
+    }, agent.model.takeIf { it.isNotBlank() && it != "default" }, elapsed).joinToString(" · ")
 }
 
 /**
@@ -122,7 +127,7 @@ internal fun RemoteAgentDetailScreen(
                 title = {
                     Column {
                         Text(
-                            agent?.label ?: "子代理",
+                            agent?.title ?: "子代理",
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,

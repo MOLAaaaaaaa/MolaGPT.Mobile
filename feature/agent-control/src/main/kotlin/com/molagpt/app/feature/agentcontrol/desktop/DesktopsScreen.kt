@@ -70,6 +70,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.molagpt.app.core.model.DesktopConversation
+import com.molagpt.app.core.model.desktopFamilies
+import com.molagpt.app.core.model.childSummary
+import com.molagpt.app.core.model.desktopThreadTitle
+import com.molagpt.app.core.render.DesktopThreadToggle
+import com.molagpt.app.core.render.RemoteConversationLogos
 import com.molagpt.app.core.render.MolaScaffold
 import com.molagpt.app.core.render.MolaTopBar
 import kotlinx.coroutines.CompletableDeferred
@@ -417,19 +422,29 @@ private fun ConversationGroup(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column {
-            conversations.forEachIndexed { index, conversation ->
+            val expanded = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
+            val families = remember(conversations) { conversations.desktopFamilies({ it.id }, { it.parentId }) }
+            val groups = families.associateBy { it.first().id }
+            val rows = families.flatMap { family -> if (expanded[family.first().id] == true) family else family.take(1) }
+            rows.forEachIndexed { index, conversation ->
+                val nested = conversation.id !in groups
+                val title = desktopThreadTitle(conversation.title, conversation.parentId, nested)
+                val children = groups[conversation.id].orEmpty().drop(1)
                 if (index > 0) HorizontalDivider(Modifier.padding(start = 14.dp), color = cs.outline.copy(alpha = 0.35f))
                 Row(
                     Modifier
                         .fillMaxWidth()
+                        .padding(start = if (nested) 24.dp else 0.dp)
                         .clickable(enabled = enabled) { onOpen(conversation) }
                         .padding(horizontal = 14.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    com.molagpt.app.core.render.RemoteAgentIcon(conversation.providerLabel, Modifier.padding(end = 10.dp).size(20.dp))
+                    val open = expanded[conversation.id] == true
+                    RemoteConversationLogos(conversation.providerLabel,
+                        if (open) emptyList() else children.map { it.providerLabel }, Modifier.padding(end = 10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            conversation.title,
+                            title,
                             style = MaterialTheme.typography.bodyMedium,
                             color = if (online) cs.onSurface else cs.onSurfaceVariant,
                             maxLines = 1,
@@ -443,14 +458,21 @@ private fun ConversationGroup(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (online && conversation.pendingApprovals > 0) {
-                            Pill("待审批", p.amber, p.amberSoft)
+                    Column(horizontalAlignment = Alignment.End) {
+                        if (children.isNotEmpty()) {
+                            DesktopThreadToggle(open, children.size, children.childSummary(conversation.dispatchAlert)) {
+                                expanded[conversation.id] = !open
+                            }
                         }
-                        if (online && conversation.pendingQuestions > 0) {
-                            Pill("待回答", p.amber, p.amberSoft)
-                        } else if (online && conversation.busy && conversation.pendingApprovals == 0) {
-                            Pill("生成中", p.blue, p.blueSoft)
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (online && conversation.pendingApprovals > 0) {
+                                Pill("待审批", p.amber, p.amberSoft)
+                            }
+                            if (online && conversation.pendingQuestions > 0) {
+                                Pill("待回答", p.amber, p.amberSoft)
+                            } else if (online && conversation.busy && conversation.pendingApprovals == 0) {
+                                Pill("生成中", p.blue, p.blueSoft)
+                            }
                         }
                     }
                 }
