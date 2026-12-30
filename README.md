@@ -148,3 +148,7 @@ Release 构建启用 R8.
 - 使用的开源组件及许可证见应用内「关于 MolaGPT」。
 
 欢迎通过 Issue 或 Pull Request 反馈问题和参与改进。
+
+## 许可证
+
+MolaGPT Mobile 以 GNU General Public License v3.0 发布，详见 [LICENSE](LICENSE)。
