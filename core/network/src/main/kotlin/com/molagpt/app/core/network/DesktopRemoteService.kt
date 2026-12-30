@@ -563,6 +563,8 @@ class DesktopRemoteService(
                 agentControls = data.bool("agentControls") == true,
                 plan = data.bool("plan") == true,
                 canBranch = data.bool("canBranch") == true,
+                planAvailable = data.bool("planAvailable") != false,
+                canRetry = data.bool("canRetry") != false,
             )
         }
 
@@ -578,6 +580,8 @@ class DesktopRemoteService(
                 reviewModel = data.string("reviewModel"),
                 reviewMissing = data.string("reviewMissing"),
                 perConversation = perConversation,
+                manualHint = data.string("manualHint"),
+                fullHint = data.string("fullHint"),
                 fullSelectable = data.bool("fullSelectable") != false,
                 limited = data.bool("limited") == true,
             )

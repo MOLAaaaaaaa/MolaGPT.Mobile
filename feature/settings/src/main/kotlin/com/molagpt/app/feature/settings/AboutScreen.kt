@@ -412,7 +412,9 @@ private val Dependencies = listOf(
     DependencyNotice("AndroidSVG", "SVG 图标解析与渲染", "Apache-2.0"),
     DependencyNotice("QuickJS", "演示文稿排版引擎运行环境", "MIT"),
     DependencyNotice("QuickJS Wrapper", "QuickJS 的 Android 接口", "Apache-2.0"),
-    DependencyNotice("Lobe Icons", "模型服务图标", "MIT"),
+    DependencyNotice("MathJax", "演示文稿数学公式渲染", "Apache-2.0"),
+    DependencyNotice("Haze", "导航栏毛玻璃模糊效果", "Apache-2.0"),
+    DependencyNotice("Lobe Icons", "模型服务与 Agent 图标", "MIT"),
     DependencyNotice("Telephoto", "图片缩放与手势预览", "Apache-2.0"),
     DependencyNotice("commonmark", "Markdown 解析与富文本渲染", "BSD-2-Clause"),
     DependencyNotice("JLaTeXMath", "数学公式原生 Canvas 渲染", "GPL-2.0"),
@@ -437,6 +439,8 @@ Apache License 2.0
   - Coil
   - AndroidSVG
   - QuickJS Wrapper (wang.harlon.quickjs)
+  - MathJax
+  - Haze
   - Telephoto
 
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use
@@ -453,9 +457,11 @@ MIT License
 ================================================================
 适用组件：
   - QuickJS
+  - Lobe Icons
 
 Copyright (c) 2017-2024 Fabrice Bellard
 Copyright (c) 2017-2024 Charlie Gordon
+Copyright (c) 2023 LobeHub
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
 this software and associated documentation files (the "Software"), to deal in

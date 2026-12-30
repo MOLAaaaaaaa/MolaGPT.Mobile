@@ -1071,7 +1071,7 @@ class RemoteConversationViewModel(
                 if (settings.thinkingToggle) put("thinking", settings.thinkingOn)
                 settings.effort?.let { put("effort", it) }
                 settings.approval?.takeIf { it.perConversation }?.let { put("approvalMode", it.mode) }
-                if (settings.agentControls) put("plan", settings.plan)
+                if (settings.agentControls && settings.planAvailable) put("plan", settings.plan)
             }
         })
         val fingerprint = "$op:$args"
@@ -1712,10 +1712,12 @@ class RemoteConversationViewModel(
 
     fun loadModels() {
         if (_state.value.loadingModels || !opened) return
-        // 取过就先显示上次的结果，后台刷新；只有第一次才显示「正在获取」。
-        val cached = service.cachedModelGroups(machineId)?.filterNot { it.isAgent }
+        // 只复用当前 Agent 的模型缓存，其他 Agent 的授权状态等电脑刷新。
+        val agentId = currentSettings()?.takeIf { it.isAgent }?.providerId
+        val cached = service.cachedModelGroups(machineId)
+            ?.filter { !it.isAgent || it.providerId == agentId }
             ?.let(::selectable)?.takeIf { it.isNotEmpty() }
-        publish { it.copy(loadingModels = cached == null, modelGroups = cached.orEmpty()) }
+        publish { it.copy(loadingModels = true, modelGroups = cached.orEmpty()) }
         viewModelScope.launch {
             try {
                 val groups = service.modelGroups(machineId)

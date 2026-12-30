@@ -29,6 +29,8 @@ import androidx.compose.ui.res.painterResource
 fun remoteAgentIcon(name: String?): Int? = when (name?.substringBefore(" · ")) {
     "Codex" -> R.drawable.agent_codex
     "Claude Code" -> R.drawable.agent_claude
+    "DeepSeek Harness" -> R.drawable.agent_deepseek
+    "Antigravity" -> R.drawable.agent_antigravity
     else -> null
 }
 

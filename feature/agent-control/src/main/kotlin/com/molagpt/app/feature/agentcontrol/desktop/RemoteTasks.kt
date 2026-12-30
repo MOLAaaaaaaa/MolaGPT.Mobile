@@ -50,7 +50,7 @@ data class RemoteAgent(
 ) {
     // 调度任务的 label 以引擎名开头，普通子代理保留原始标题。
     val engine = label.substringBefore(" · ", "").takeIf {
-        conversationId != null && it in listOf("Codex", "Claude Code", "MolaGPT")
+        conversationId != null && it in listOf("Codex", "Claude Code", "DeepSeek Harness", "Antigravity", "MolaGPT")
     }
     val title get() = if (engine != null) label.substringAfter(" · ").ifBlank { label } else label
     val stateText get() = when {

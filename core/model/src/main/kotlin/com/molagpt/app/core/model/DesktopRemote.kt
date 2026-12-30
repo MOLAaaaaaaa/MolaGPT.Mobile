@@ -192,6 +192,8 @@ data class RemoteSettings(
     val agentControls: Boolean = false,
     val plan: Boolean = false,
     val canBranch: Boolean = false,
+    val planAvailable: Boolean = true,
+    val canRetry: Boolean = true,
 ) {
     val isAgent: Boolean get() = family == REMOTE_FAMILY_AGENT
 
@@ -233,6 +235,8 @@ data class RemoteApprovalMode(
     /** 只作用于当前对话；为 false 时作用于电脑上的所有对话。 */
     val perConversation: Boolean = false,
     val fullSelectable: Boolean = true,
+    val manualHint: String? = null,
+    val fullHint: String? = null,
     val limited: Boolean = false,
 ) {
     val label: String get() = when (mode) {
@@ -242,7 +246,7 @@ data class RemoteApprovalMode(
     }
 }
 
-/** 外部 Agent（Claude Code / Codex）的 family。 */
+/** 外部 Agent 的 family。 */
 const val REMOTE_FAMILY_AGENT = "agent"
 
 /** 预览消息的原文字数，或仅问答工具被截短时的 question。 */

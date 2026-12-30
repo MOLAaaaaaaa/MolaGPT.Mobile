@@ -329,7 +329,7 @@ fun RemoteConversationScreen(
     val allowActions = settings?.agentControls == true && controlsReady && !state.busy &&
         state.pendingQuestion == null && state.approvals.isEmpty() && state.draft == null
     val retryMessage = state.messages.lastOrNull()?.takeIf {
-        allowActions && it.role == com.molagpt.app.core.model.Role.ASSISTANT && !it.isStreaming
+        allowActions && settings?.canRetry == true && it.role == com.molagpt.app.core.model.Role.ASSISTANT && !it.isStreaming
     }
     val listState = rememberLazyListState()
     val overlapPx = with(LocalDensity.current) { 24.dp.toPx() }
@@ -723,7 +723,7 @@ fun RemoteConversationScreen(
                                                 onSelect = vm::selectModel,
                                             )
                                         }
-                                        if (settings?.agentControls == true) {
+                                        if (settings?.agentControls == true && settings.planAvailable) {
                                             com.molagpt.app.core.render.ToolChip("计划", settings.plan, controlsReady && !state.busy,
                                                 { vm.setPlan(!settings.plan) })
                                         }

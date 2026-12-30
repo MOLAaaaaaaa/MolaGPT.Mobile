@@ -1,4 +1,4 @@
-Lobe Icons 1.94.0 (Codex cropped to mark, Claude Code) https://github.com/lobehub/lobe-icons  under the MIT License:
+Lobe Icons 1.94.0 (Codex cropped to mark, Claude Code, DeepSeek, Antigravity) https://github.com/lobehub/lobe-icons  under the MIT License:
 
 Copyright (c) 2023 LobeHub
 

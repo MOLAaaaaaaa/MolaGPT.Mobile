@@ -77,9 +77,9 @@ internal fun RemoteApprovalModeControl(
                     modifier = Modifier.padding(top = 6.dp, bottom = 12.dp),
                 )
                 val choices = listOf(
-                    Triple("approval", "按需审批", if (approval.perConversation) "运行命令、修改文件前需确认" else "需要授权的操作由你确认"),
+                    Triple("approval", "按需审批", if (approval.perConversation) approval.manualHint ?: "运行命令、修改文件前需确认" else "需要授权的操作由你确认"),
                     Triple("auto", "自动审批", if (approval.perConversation) "由 Agent 自动审查操作，存在风险时转为人工确认" else "由电脑上配置的审批模型判断"),
-                    Triple("full", "完全权限", if (approval.perConversation) "所有操作直接执行，不再确认" else "工具操作无需逐次确认"),
+                    Triple("full", "完全权限", if (approval.perConversation) approval.fullHint ?: "所有操作直接执行，不再确认" else "工具操作无需逐次确认"),
                 )
                 choices.forEach { (mode, title, description) ->
                     val selectable = enabled && !changing && (mode != "auto" || approval.autoSelectable || approval.mode == "auto")

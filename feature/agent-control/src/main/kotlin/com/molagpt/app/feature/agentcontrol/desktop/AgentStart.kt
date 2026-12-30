@@ -382,6 +382,10 @@ private fun StartRowTitle(text: String, modifier: Modifier = Modifier) {
     Text(text, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = modifier)
 }
 
+// 只有前缀等于模型 ID 时才是别名。DSH 的“模型名 · 登录方式”需要完整显示。
+private fun modelAlias(label: String, id: String): String? =
+    label.substringBefore(" · ", "").takeIf { it.isNotEmpty() && it.equals(id, ignoreCase = true) }
+
 /** 外部 Agent 内部使用的模型。Agent 本身在顶栏选择，这里只换它的模型。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -395,8 +399,7 @@ internal fun AgentModelControl(
 ) {
     var showSheet by remember { mutableStateOf(false) }
     ToolChip(
-        label = settings.model.substringAfter(" · "),
-        limitLabel = true,
+        label = if (modelAlias(settings.model, settings.modelId) != null) settings.model.substringAfter(" · ") else settings.model,
         checked = false,
         enabled = enabled,
         onClick = {
@@ -408,7 +411,7 @@ internal fun AgentModelControl(
         role = Role.Button,
     )
     if (!showSheet) return
-    val group = groups.firstOrNull { it.providerId == settings.providerId }
+    val group = groups.firstOrNull { it.providerId == settings.providerId && it.models.isNotEmpty() }
     ModalBottomSheet(
         onDismissRequest = { showSheet = false },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -446,9 +449,7 @@ internal fun AgentModelControl(
                     ).padding(vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val alias = model.label.substringBefore(" · ").takeIf {
-                        model.label.contains(" · ") && it.equals(model.id, ignoreCase = true)
-                    }
+                    val alias = modelAlias(model.label, model.id)
                     if (alias != null) {
                         Text(alias, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.clip(RoundedCornerShape(5.dp)).background(MaterialTheme.colorScheme.primaryContainer)
