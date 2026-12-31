@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.lifecycle.Lifecycle
@@ -21,10 +22,10 @@ import kotlinx.coroutines.launch
 private const val Tag = "StartupNotices"
 
 /**
- * 每次 App 进入前台（ON_START）检查一次更新、运营消息与本地 Promo；
+ * 每次启动 App 仅自动检查一次更新。每次进入前台时检查运营消息与本地 Promo。
  * 对话完成累计轮数达到里程碑阈值时也会评估一次未读的里程碑 Promo。
  * 优先级：运营消息（服务端下发）> 本地 Promo（功能介绍 / 里程碑引导）> 更新弹窗。
- * 三类各自按 id 只展示一次，互不抢占。
+ * 运营消息与本地 Promo 各自按 id 只展示一次。
  */
 @Composable
 fun StartupNoticesHost(
@@ -33,6 +34,7 @@ fun StartupNoticesHost(
     onOpenDesktops: () -> Unit = {},
     onOpenSupport: () -> Unit = {},
 ) {
+    var hasCheckedForUpdate by rememberSaveable { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var pendingOpsMessages by remember { mutableStateOf<List<OpsMessage>>(emptyList()) }
     var pendingPromos by remember { mutableStateOf<List<PromoCard>>(emptyList()) }
@@ -65,6 +67,8 @@ fun StartupNoticesHost(
                 Log.i(Tag, "ON_START check notices version=$versionName")
                 coroutineScope {
                     val updateJob = async {
+                        if (hasCheckedForUpdate) return@async null
+                        hasCheckedForUpdate = true
                         runCatching { checkForUpdate(versionName) }
                             .onFailure { Log.w(Tag, "checkForUpdate failed", it) }
                             .getOrNull()
