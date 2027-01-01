@@ -14,6 +14,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.molagpt.app.core.storage.SettingsStore
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -22,7 +23,7 @@ import kotlinx.coroutines.launch
 private const val Tag = "StartupNotices"
 
 /**
- * 每次启动 App 仅自动检查一次更新。每次进入前台时检查运营消息与本地 Promo。
+ * 自动检查更新失败时，下次进入前台重试。每次进入前台时检查运营消息与本地 Promo。
  * 对话完成累计轮数达到里程碑阈值时也会评估一次未读的里程碑 Promo。
  * 优先级：运营消息（服务端下发）> 本地 Promo（功能介绍 / 里程碑引导）> 更新弹窗。
  * 运营消息与本地 Promo 各自按 id 只展示一次。
@@ -34,7 +35,7 @@ fun StartupNoticesHost(
     onOpenDesktops: () -> Unit = {},
     onOpenSupport: () -> Unit = {},
 ) {
-    var hasCheckedForUpdate by rememberSaveable { mutableStateOf(false) }
+    var updateCheckComplete by rememberSaveable(versionName) { mutableStateOf(false) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var pendingOpsMessages by remember { mutableStateOf<List<OpsMessage>>(emptyList()) }
     var pendingPromos by remember { mutableStateOf<List<PromoCard>>(emptyList()) }
@@ -67,11 +68,13 @@ fun StartupNoticesHost(
                 Log.i(Tag, "ON_START check notices version=$versionName")
                 coroutineScope {
                     val updateJob = async {
-                        if (hasCheckedForUpdate) return@async null
-                        hasCheckedForUpdate = true
-                        runCatching { checkForUpdate(versionName) }
-                            .onFailure { Log.w(Tag, "checkForUpdate failed", it) }
-                            .getOrNull()
+                        if (updateCheckComplete) return@async null
+                        try {
+                            checkForUpdate(versionName).also { updateCheckComplete = it == null }
+                        } catch (e: IOException) {
+                            Log.w(Tag, "checkForUpdate failed", e)
+                            null
+                        }
                     }
                     val feedJob = async { fetchOpsMessages() }
                     val promoJob = async { loadEligiblePromos(completedTurns) }
@@ -133,7 +136,10 @@ fun StartupNoticesHost(
         updateInfo?.let { info ->
             UpdateAvailableDialog(
                 info = info,
-                onDismiss = { updateInfo = null },
+                onDismiss = {
+                    updateCheckComplete = true
+                    updateInfo = null
+                },
             )
         }
     }

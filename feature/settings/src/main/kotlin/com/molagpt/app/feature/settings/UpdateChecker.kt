@@ -8,6 +8,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.IOException
 import java.net.URL
 import com.molagpt.app.core.network.MolaPublicHttp
 
@@ -20,13 +21,13 @@ private const val ManifestUrl =
 
 internal val remoteFeedJson = Json { ignoreUnknownKeys = true }
 
-/** Returns [UpdateInfo] if a newer version is available than [current], null otherwise. */
+/** Returns null when up to date. Throws [IOException] if neither source responds with a version. */
 suspend fun checkForUpdate(current: String): UpdateInfo? = coroutineScope {
     val github = async { fetchGitHub() }
     val manifest = async { fetchManifest() }
     val candidates = listOfNotNull(github.await(), manifest.await())
     val best = candidates.maxWithOrNull { a, b -> compareAppVersion(a.version, b.version) }
-        ?: return@coroutineScope null
+        ?: throw IOException("No update source returned a version")
     if (compareAppVersion(best.version, current) <= 0) return@coroutineScope null
     // 同版本优先带上 GitHub Release notes（Markdown changelog）。
     val notes = candidates

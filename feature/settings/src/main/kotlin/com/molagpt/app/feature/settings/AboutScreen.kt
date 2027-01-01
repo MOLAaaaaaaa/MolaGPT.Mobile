@@ -62,6 +62,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.molagpt.app.core.render.MolaLogo
+import java.io.IOException
 import kotlinx.coroutines.launch
 
 private const val GitHubUrl = "https://github.com/MOLAaaaaaaa/MolaGPT.Mobile"
@@ -122,10 +123,19 @@ fun AboutScreen(
                 onCheckUpdate = {
                     scope.launch {
                         checking = true
-                        val info = checkForUpdate(versionName)
-                        checking = false
-                        if (info != null) updateInfo = info
-                        else snackbarHostState.showSnackbar("已是最新版本")
+                        val message = try {
+                            val info = checkForUpdate(versionName)
+                            if (info != null) {
+                                updateInfo = info
+                                return@launch
+                            }
+                            "已是最新版本"
+                        } catch (_: IOException) {
+                            "检查更新失败，请稍后重试"
+                        } finally {
+                            checking = false
+                        }
+                        snackbarHostState.showSnackbar(message)
                     }
                 },
                 onOpenGitHub = {
