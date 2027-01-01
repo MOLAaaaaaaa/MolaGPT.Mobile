@@ -1015,7 +1015,7 @@ fun MolaNavHost(
         }
     }
 
-    // 进入前台时检查更新、运营消息与本地 Promo（叠在 NavHost 之上）。
+    // 启动时检查更新，每次进入前台时检查运营消息与本地 Promo（叠在 NavHost 之上）。
     StartupNoticesHost(
         versionName = com.molagpt.app.BuildConfig.VERSION_NAME,
         settingsStore = container.settingsStore,
